@@ -33,6 +33,8 @@ struct FileEditorSheet: View {
                 }
                 Spacer()
                 
+                FileConnectionsMenu()
+                
                 Toggle("Create .bak", isOn: $createBackup)
                     .toggleStyle(.checkbox)
                     .font(STT.monoXs)

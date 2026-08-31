@@ -3,6 +3,7 @@ import AppKit
 
 struct ConnectView: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.openWindow) private var openWindow
     @FocusState private var focused: Field?
     enum Field { case name, host, port, user, password, sudoPassword }
 
@@ -46,6 +47,7 @@ struct ConnectView: View {
                     .shadow(color: .black.opacity(0.6), radius: 8, y: 1)
             }
             Spacer()
+            FileConnectionsMenu()
         }
     }
 
@@ -222,6 +224,15 @@ struct ConnectView: View {
                 Image(systemName: "key.fill").font(.system(size: 8)).foregroundStyle(STT.zinc600)
             }
             Button {
+                openWindow(value: server.id)
+            } label: {
+                Image(systemName: "square.on.square")
+                    .font(.system(size: 13))
+                    .foregroundStyle(STT.zinc400)
+            }
+            .buttonStyle(.plain)
+            .help("Open in New Window (Multiwindow)")
+            Button {
                 Task { await app.connect(to: server) }
             } label: {
                 Image(systemName: "arrow.right.circle.fill")
@@ -254,6 +265,7 @@ struct ConnectView: View {
         .contextMenu {
             Button("Fill details") { app.apply(server: server) }
             Button("Connect") { Task { await app.connect(to: server) } }
+            Button("Connect in New Window") { openWindow(value: server.id) }
             Divider()
             Button("Remove", role: .destructive) { app.removeServer(server) }
         }

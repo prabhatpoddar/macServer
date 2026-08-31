@@ -3,23 +3,45 @@ import AppKit
 
 @main
 struct ServerCTLApp: App {
-    @StateObject private var appState = AppState()
-
     var body: some Scene {
-        WindowGroup {
-            RootView()
-                .environmentObject(appState)
+        WindowGroup(for: String.self) { $serverId in
+            RootView(targetServerId: serverId)
                 .preferredColorScheme(.dark)
                 .background(STT.bg)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    appState.disconnect(quiet: true)
-                }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
         .defaultSize(width: 1280, height: 820)
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandMenu("File") {
+                FileMenuCommands()
+            }
+        }
+    }
+}
+
+struct FileMenuCommands: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("New Connection Window") {
+            openWindow(value: "new")
+        }
+        .keyboardShortcut("n", modifiers: [.command])
+
+        Divider()
+
+        Menu("Saved Networks") {
+            let servers = ServerStore.load()
+            if servers.isEmpty {
+                Button("No Saved Networks") {}.disabled(true)
+            } else {
+                ForEach(servers) { server in
+                    Button("\(server.displayName) (\(server.username)@\(server.host))") {
+                        openWindow(value: server.id)
+                    }
+                }
+            }
         }
     }
 }
@@ -36,7 +58,12 @@ extension EnvironmentValues {
 }
 
 struct RootView: View {
-    @EnvironmentObject var app: AppState
+    let targetServerId: String?
+    @StateObject private var app = AppState()
+
+    init(targetServerId: String? = nil) {
+        self.targetServerId = targetServerId
+    }
 
     var body: some View {
         ZStack {
@@ -49,6 +76,7 @@ struct RootView: View {
                 ConnectView()
             }
         }
+        .environmentObject(app)
         .overlay(alignment: .top) {
             if let toast = app.toast {
                 ToastBanner(text: toast.message, isError: toast.isError)
@@ -58,6 +86,18 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: app.toast?.message)
+        .task {
+            if let serverId = targetServerId {
+                if serverId == "new" {
+                    app.clearForm()
+                } else if let server = app.savedServers.first(where: { $0.id == serverId }) {
+                    await app.connect(to: server)
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            app.disconnect(quiet: true)
+        }
     }
 }
 

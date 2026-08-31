@@ -306,19 +306,93 @@ struct MetricBar: View {
     }
 }
 
+struct FileConnectionsMenu: View {
+    @EnvironmentObject var app: AppState
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Menu {
+            Button(action: {
+                openWindow(value: "new")
+            }) {
+                Label("New Connection Window", systemImage: "plus.square.on.square")
+            }
+
+            Divider()
+
+            Menu("Saved Networks (\(app.savedServers.count))") {
+                if app.savedServers.isEmpty {
+                    Button("No Saved Networks") {}.disabled(true)
+                } else {
+                    ForEach(app.savedServers) { server in
+                        Button(action: {
+                            openWindow(value: server.id)
+                        }) {
+                            Label(
+                                "\(server.displayName) (\(server.username)@\(server.host):\(server.port))",
+                                systemImage: server.useSudo ? "bolt.shield.fill" : "server.rack"
+                            )
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            ForEach(app.savedServers) { server in
+                Button(action: {
+                    openWindow(value: server.id)
+                }) {
+                    HStack {
+                        Image(systemName: server.useSudo ? "bolt.shield.fill" : "server.rack")
+                        Text(server.displayName)
+                        Spacer()
+                        Text("(\(server.username)@\(server.host))")
+                            .font(.caption)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "doc.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(STT.cyan)
+                Text("File")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(STT.zinc100)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(STT.zinc400)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(STT.zinc800)
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(STT.border, lineWidth: 1)
+            )
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("File options & multiwindow connections")
+    }
+}
+
 struct PageHeader: View {
     var title: String
     var subtitle: String
     var actions: AnyView? = nil
 
     var body: some View {
-        HStack(alignment: .top) {
+        HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 16, weight: .semibold)).foregroundStyle(STT.zinc100)
                 Text(subtitle).font(.system(size: 11)).foregroundStyle(STT.zinc500)
             }
             Spacer()
             if let actions { actions }
+            FileConnectionsMenu()
         }
         .padding(.horizontal, 24)
         .padding(.top, 22)
