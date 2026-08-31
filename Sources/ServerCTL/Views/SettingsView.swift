@@ -1,7 +1,10 @@
 import SwiftUI
+import UserNotifications
 
 struct SettingsView: View {
     @EnvironmentObject var app: AppState
+    @ObservedObject private var notifier = NotificationManager.shared
+    @State private var testingNotification = false
 
     // Diagnostics State
     @State private var diagnostics: ServerDiagnosticResult?
@@ -1158,8 +1161,72 @@ struct SettingsView: View {
                         }
                     }
                 }
+
+                Divider().background(STT.border)
+
+                // System & Push Notifications
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("System & Push Notifications")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(STT.zinc200)
+                            Text("Background task alerts, terminal completions, and server health triggers")
+                                .font(.system(size: 11))
+                                .foregroundStyle(STT.zinc500)
+                        }
+                        Spacer()
+
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(notifier.authorizationStatus == .authorized ? STT.emerald : (notifier.authorizationStatus == .denied ? STT.red : STT.amber))
+                                .frame(width: 7, height: 7)
+                            Text(notificationStatusText(notifier.authorizationStatus))
+                                .font(STT.monoXs)
+                                .foregroundStyle(notifier.authorizationStatus == .authorized ? STT.emerald : (notifier.authorizationStatus == .denied ? STT.red : STT.amber))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(STT.zinc900)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+
+                    HStack(spacing: 8) {
+                        STTButton(title: "Enable / Request Permission", symbol: "bell.badge.fill", kind: .primary) {
+                            NotificationManager.shared.requestAuthorization { granted in
+                                if granted {
+                                    app.showToast("Notification permission granted!", isError: false)
+                                } else {
+                                    app.showToast("Notification permission denied in macOS System Settings.", isError: true)
+                                }
+                            }
+                        }
+
+                        STTButton(title: testingNotification ? "Sending..." : "Send Test Notification", symbol: "paperplane.fill", kind: .normal, loading: testingNotification) {
+                            testingNotification = true
+                            NotificationManager.shared.sendTestNotification { success, msg in
+                                testingNotification = false
+                                app.showToast(msg, isError: !success)
+                            }
+                        }
+
+                        STTButton(title: "Open System Settings", symbol: "gearshape", kind: .outline) {
+                            NotificationManager.shared.openSystemNotificationSettings()
+                        }
+                    }
+                }
             }
             .padding(.top, 12)
+        }
+    }
+
+    private func notificationStatusText(_ status: UNAuthorizationStatus) -> String {
+        switch status {
+        case .authorized: return "Enabled"
+        case .denied: return "Disabled in macOS"
+        case .provisional: return "Provisional"
+        case .notDetermined: return "Not Requested"
+        @unknown default: return "Unknown"
         }
     }
 

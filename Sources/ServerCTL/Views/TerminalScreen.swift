@@ -824,18 +824,10 @@ struct TerminalScreen: View {
     }
 
     private func sendCompletionNotification(command: String, status: Int32, durationSeconds: Double) {
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = "Terminal Command Completed"
-            let statusStr = status == 0 ? "✅ Success" : "❌ Exit \(status)"
-            content.body = "'\(command)' finished in \(String(format: "%.1f", durationSeconds))s (\(statusStr))"
-            content.sound = .default
-
-            let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-            center.add(request)
-        }
+        let statusStr = status == 0 ? "✅ Success" : "❌ Exit \(status)"
+        let title = "Terminal Command Completed"
+        let body = "'\(command)' finished in \(String(format: "%.1f", durationSeconds))s (\(statusStr))"
+        NotificationManager.shared.sendNotification(title: title, body: body, cooldownSeconds: 0)
     }
 
     private func copyTerminalOutput() {

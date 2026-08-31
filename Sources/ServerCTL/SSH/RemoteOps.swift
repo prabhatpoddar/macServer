@@ -1577,7 +1577,6 @@ extension SSHSession {
         try:
             with open(p, "w") as f:
                 json.dump(data, f, indent=2)
-                f.write("\n")
         except Exception as e:
             sys.stderr.write("Failed writing central projects.json: " + str(e) + "\n")
 
@@ -1598,7 +1597,6 @@ extension SSHSession {
             try:
                 with open(stt_p, "w") as f:
                     json.dump(lmeta, f, indent=2)
-                    f.write("\n")
             except Exception as e:
                 sys.stderr.write("Failed writing local .stt-project.json: " + str(e) + "\n")
         print("ok")
@@ -1652,7 +1650,6 @@ extension SSHSession {
                 data.pop(name, None)
                 with open(meta, "w") as f:
                     json.dump(data, f, indent=2)
-                    f.write("\n")
                 print("cleared project meta")
         PY
         """
@@ -2170,7 +2167,6 @@ extension SSHSession {
         data[pid] = row
         with open(p, "w") as f:
             json.dump(data, f, indent=2)
-            f.write("\n")
         print("saved project meta")
         PY
         echo DONE

@@ -404,8 +404,9 @@ final class AppState: ObservableObject {
     func showToast(_ message: String, isError: Bool = false) {
         toastTask?.cancel()
         toast = Toast(message: message, isError: isError)
+        let nanos: UInt64 = isError ? 8_000_000_000 : 2_500_000_000
         toastTask = Task {
-            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
             if !Task.isCancelled { toast = nil }
         }
     }

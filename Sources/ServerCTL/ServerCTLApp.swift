@@ -143,23 +143,76 @@ enum STT {
 struct ToastBanner: View {
     let text: String
     let isError: Bool
+    var onCopy: (() -> Void)? = nil
+
+    @State private var copied = false
+    @State private var showDetails = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-            Text(text)
-                .font(.system(size: 12, weight: .medium))
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    .font(.system(size: 13, weight: .bold))
+                
+                Text(text)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(showDetails ? nil : 3)
+                    .textSelection(.enabled)
+
+                Spacer(minLength: 4)
+
+                if isError {
+                    if text.contains("\n") || text.count > 80 {
+                        Button(action: { withAnimation { showDetails.toggle() } }) {
+                            Image(systemName: showDetails ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .help(showDetails ? "Collapse error" : "Expand error details")
+                    }
+
+                    Button(action: copyToClipboard) {
+                        HStack(spacing: 3) {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 10, weight: .medium))
+                            Text(copied ? "Copied" : "Copy")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy full error message to clipboard")
+                }
+            }
         }
         .foregroundStyle(isError ? STT.red : STT.emerald)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        .frame(maxWidth: 680, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isError ? Color(red: 69 / 255, green: 10 / 255, blue: 10 / 255) : Color(red: 2 / 255, green: 44 / 255, blue: 34 / 255))
+                .fill(isError ? Color(red: 35 / 255, green: 10 / 255, blue: 10 / 255) : Color(red: 2 / 255, green: 44 / 255, blue: 34 / 255))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(isError ? Color(red: 153 / 255, green: 27 / 255, blue: 27 / 255) : Color(red: 6 / 255, green: 78 / 255, blue: 59 / 255), lineWidth: 1)
+                .stroke(isError ? Color(red: 185 / 255, green: 28 / 255, blue: 28 / 255) : Color(red: 6 / 255, green: 78 / 255, blue: 59 / 255), lineWidth: 1)
         )
+        .shadow(color: Color.black.opacity(0.4), radius: 6, x: 0, y: 3)
+    }
+
+    private func copyToClipboard() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        withAnimation {
+            copied = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            withAnimation {
+                copied = false
+            }
+        }
+        onCopy?()
     }
 }
