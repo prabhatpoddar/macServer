@@ -885,6 +885,9 @@ struct BenchmarkView: View {
                     }
                 }
             }
+
+            // Gemini AI Benchmark Insights Card
+            AIBenchmarkInsightCard(report: report)
         }
     }
 
@@ -1923,3 +1926,174 @@ private struct Sparkline: View {
         }
     }
 }
+
+struct AIBenchmarkInsightCard: View {
+    @EnvironmentObject var app: AppState
+    var report: HTTPBenchmarkReport
+    @State private var isAnalyzing = false
+    @State private var insight: GeminiInsightResponse? = nil
+    @State private var errorMessage: String? = nil
+    @State private var executingAction: String? = nil
+
+    var body: some View {
+        STTCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(STT.cyan)
+                    Text("GEMINI AI PERFORMANCE & TUNING INSIGHTS")
+                        .font(STT.monoXs)
+                        .tracking(1)
+                        .foregroundStyle(STT.zinc200)
+                    Spacer()
+                    STTButton(
+                        title: isAnalyzing ? "Analyzing..." : "Analyze with Gemini",
+                        symbol: "sparkles",
+                        kind: .primary,
+                        enabled: !isAnalyzing && app.hasGeminiApiKey,
+                        loading: isAnalyzing
+                    ) {
+                        runAIBenchmarkAnalysis()
+                    }
+                }
+
+                if !app.hasGeminiApiKey {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.fill").foregroundStyle(STT.amber)
+                        Text("Gemini API key missing. Please configure key in Settings > Gemini AI.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(STT.amber)
+                    }
+                    .padding(10)
+                    .background(STT.amber.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                if let err = errorMessage {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.rose)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(STT.rose.opacity(0.1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                if let res = insight {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(res.title)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(STT.emerald)
+
+                        Text(res.summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(STT.zinc200)
+
+                        Text(res.detailedAnalysis)
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc300)
+
+                        if !res.recommendedActions.isEmpty {
+                            Text("Recommended Kernel & Server Adjustments:")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(STT.amber)
+
+                            VStack(spacing: 8) {
+                                ForEach(res.recommendedActions) { action in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(action.actionTitle)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(STT.zinc100)
+                                        Text(action.reasoning)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(STT.zinc400)
+
+                                        if let cmd = action.command, !cmd.isEmpty {
+                                            HStack {
+                                                Text(cmd)
+                                                    .font(STT.monoXs)
+                                                    .foregroundStyle(STT.cyan)
+                                                    .padding(6)
+                                                    .background(STT.zinc950)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                                Spacer()
+                                                STTButton(
+                                                    title: executingAction == cmd ? "Applying..." : "Apply Tuning",
+                                                    symbol: "bolt.fill",
+                                                    kind: .primary,
+                                                    loading: executingAction == cmd
+                                                ) {
+                                                    executeCommand(cmd)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(STT.bg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func runAIBenchmarkAnalysis() {
+        guard app.hasGeminiApiKey else { return }
+        isAnalyzing = true
+        errorMessage = nil
+
+        let slow = report.slowest.prefix(5).map { "\($0.path): \($0.ms)ms" }.joined(separator: ", ")
+        let err5xx = report.status.filter { $0.key.hasPrefix("5") }.values.reduce(0, +)
+
+        let context = """
+        Total Hits: \(report.requestCount)
+        Requests Per Second (RPS): \(String(format: "%.1f", report.rps))
+        p95 Latency: \(String(format: "%.1f", report.p95Ms)) ms
+        p99 Latency: \(String(format: "%.1f", report.p99Ms)) ms
+        5xx Error Count: \(err5xx)
+        Slowest Endpoints: \(slow)
+        """
+
+        Task {
+            do {
+                let res = try await GeminiService.shared.analyzeBenchmarkOrHealth(
+                    contextText: context,
+                    analysisType: "Benchmark Performance",
+                    apiKey: app.geminiApiKey
+                )
+                await MainActor.run {
+                    self.insight = res
+                    self.isAnalyzing = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.errorMessage = error.localizedDescription
+                    self.isAnalyzing = false
+                }
+            }
+        }
+    }
+
+    private func executeCommand(_ command: String) {
+        executingAction = command
+        Task {
+            do {
+                let _ = try await app.session.exec(command)
+                await MainActor.run {
+                    self.executingAction = nil
+                    app.showToast("Tuning command executed successfully!")
+                }
+            } catch {
+                await MainActor.run {
+                    self.executingAction = nil
+                    app.showToast(error.localizedDescription, isError: true)
+                }
+            }
+        }
+    }
+}
+

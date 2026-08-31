@@ -55,6 +55,19 @@ struct NginxView: View {
         var id: String { rawValue }
     }
 
+    // AI Nginx Wizard State
+    @State private var showAISheet = false
+    @State private var aiTabMode: AINginxTabMode = .generate
+    @State private var aiPrompt = ""
+    @State private var isAIProcessing = false
+    @State private var aiResponse: GeminiNginxResponse? = nil
+    @State private var aiError: String? = nil
+
+    enum AINginxTabMode: String, CaseIterable {
+        case generate = "Generate Config"
+        case audit = "Audit Active Config"
+    }
+
     var dirty: Bool { editor != saved }
 
     var body: some View {
@@ -64,6 +77,9 @@ struct NginxView: View {
                 subtitle: "Web server & reverse proxy management",
                 actions: AnyView(
                     HStack(spacing: 8) {
+                        STTButton(title: "AI Wizard", symbol: "sparkles", kind: .outline) {
+                            showAISheet = true
+                        }
                         STTButton(title: "New Site", symbol: "plus", kind: .primary) {
                             showNewSiteSheet = true
                         }
@@ -243,6 +259,7 @@ struct NginxView: View {
         .task { await load() }
         .sheet(isPresented: $showNewSiteSheet) { newSiteSheet }
         .sheet(isPresented: $showSSLSheet) { sslSheet }
+        .sheet(isPresented: $showAISheet) { aiNginxWizardSheet }
     }
 
     private var sslManagementView: some View {
@@ -598,4 +615,192 @@ struct NginxView: View {
             app.showToast(error.localizedDescription, isError: true)
         }
     }
+
+    private var aiNginxWizardSheet: some View {
+        STTModal(
+            title: "Gemini AI Nginx Wizard & Auditor",
+            subtitle: "Generate production configs or audit active setup with Gemini AI",
+            width: 680,
+            height: 560,
+            onClose: { showAISheet = false }
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                Picker("Mode", selection: $aiTabMode) {
+                    ForEach(AINginxTabMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if !app.hasGeminiApiKey {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.fill").foregroundStyle(STT.amber)
+                        Text("Gemini API key is required. Please set it in Settings > Gemini AI.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(STT.amber)
+                    }
+                    .padding(10)
+                    .background(STT.amber.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                if aiTabMode == .generate {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Describe your web application layout / requirements:")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(STT.zinc200)
+
+                        TextField("e.g. Reverse proxy for Node.js app on port 3000 with SSL, gzip compression, and rate limiting", text: $aiPrompt)
+                            .textFieldStyle(.plain)
+                            .font(STT.monoSm)
+                            .padding(10)
+                            .background(STT.zinc900)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
+
+                        HStack {
+                            Spacer()
+                            STTButton(
+                                title: isAIProcessing ? "Generating..." : "Generate Nginx Config",
+                                symbol: "sparkles",
+                                kind: .primary,
+                                enabled: !aiPrompt.isEmpty && !isAIProcessing && app.hasGeminiApiKey
+                            ) {
+                                runAIGenerate()
+                            }
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Audit active configuration editor content:")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(STT.zinc200)
+                        Text("Gemini will scan the currently open Nginx config (\(selected ?? "Active")) for security vulnerabilities and performance tweaks.")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+
+                        HStack {
+                            Spacer()
+                            STTButton(
+                                title: isAIProcessing ? "Auditing..." : "Audit Current Config",
+                                symbol: "shield.checkerboard",
+                                kind: .primary,
+                                enabled: !editor.isEmpty && !isAIProcessing && app.hasGeminiApiKey
+                            ) {
+                                runAIAudit()
+                            }
+                        }
+                    }
+                }
+
+                if let err = aiError {
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.rose)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(STT.rose.opacity(0.1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                if let resp = aiResponse {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Explanation & Improvements:")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.emerald)
+                        Text(resp.explanation)
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc200)
+
+                        if !resp.recommendations.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(resp.recommendations, id: \.self) { item in
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(STT.emerald).font(.system(size: 10))
+                                        Text(item).font(.system(size: 11)).foregroundStyle(STT.zinc300)
+                                    }
+                                }
+                            }
+                        }
+
+                        Text("Generated Nginx Configuration:")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.cyan)
+
+                        ScrollView {
+                            Text(resp.configText)
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc200)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(STT.zinc950)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+
+                        HStack {
+                            Spacer()
+                            STTButton(title: "Apply to Editor", symbol: "square.and.arrow.down", kind: .primary) {
+                                editor = resp.configText
+                                showAISheet = false
+                                app.showToast("Applied AI Nginx config to editor")
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(STT.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func runAIGenerate() {
+        guard app.hasGeminiApiKey else { return }
+        isAIProcessing = true
+        aiError = nil
+        Task {
+            do {
+                let res = try await GeminiService.shared.generateNginxConfig(
+                    userPrompt: aiPrompt,
+                    existingConfig: editor.isEmpty ? nil : editor,
+                    apiKey: app.geminiApiKey
+                )
+                await MainActor.run {
+                    self.aiResponse = res
+                    self.isAIProcessing = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.aiError = error.localizedDescription
+                    self.isAIProcessing = false
+                }
+            }
+        }
+    }
+
+    private func runAIAudit() {
+        guard app.hasGeminiApiKey else { return }
+        isAIProcessing = true
+        aiError = nil
+        Task {
+            do {
+                let res = try await GeminiService.shared.auditNginxConfig(
+                    configText: editor,
+                    apiKey: app.geminiApiKey
+                )
+                await MainActor.run {
+                    self.aiResponse = res
+                    self.isAIProcessing = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.aiError = error.localizedDescription
+                    self.isAIProcessing = false
+                }
+            }
+        }
+    }
 }
+

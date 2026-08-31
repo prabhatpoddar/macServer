@@ -1249,8 +1249,11 @@ private struct AIAssistantRecipe: Identifiable {
 
 private struct AIAssistantPanel: View {
     var onSelectCommand: (String) -> Void
+    @EnvironmentObject var app: AppState
     @State private var userPrompt = ""
-    @State private var generatedCommand = ""
+    @State private var isGenerating = false
+    @State private var aiResult: GeminiTerminalCommandResponse? = nil
+    @State private var errorMessage: String? = nil
 
     private let recipes: [AIAssistantRecipe] = [
         .init(intent: "Find files larger than 100MB", command: "find / -type f -size +100M 2>/dev/null", explanation: "Scans file system for large files, suppressing permission denied warnings"),
@@ -1265,9 +1268,26 @@ private struct AIAssistantPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Describe what you want to achieve:")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(STT.zinc200)
+                HStack {
+                    Text("Describe what you want to achieve:")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(STT.zinc200)
+                    Spacer()
+                    if app.hasGeminiApiKey {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10))
+                                .foregroundStyle(STT.emerald)
+                            Text("Gemini AI Active")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.emerald)
+                        }
+                    } else {
+                        Text("Gemini API key missing (Using templates)")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.amber)
+                    }
+                }
 
                 HStack(spacing: 8) {
                     Image(systemName: "sparkles")
@@ -1278,7 +1298,12 @@ private struct AIAssistantPanel: View {
                         .font(STT.monoSm)
                         .onSubmit { generateFromPrompt() }
 
-                    STTButton(title: "Generate", symbol: "bolt.fill", kind: .primary, enabled: !userPrompt.isEmpty) {
+                    STTButton(
+                        title: isGenerating ? "Generating..." : "Generate",
+                        symbol: isGenerating ? "arrow.triangle.2.circlepath" : "bolt.fill",
+                        kind: .primary,
+                        enabled: !userPrompt.isEmpty && !isGenerating
+                    ) {
                         generateFromPrompt()
                     }
                 }
@@ -1290,13 +1315,32 @@ private struct AIAssistantPanel: View {
             .padding(.horizontal, 16)
             .padding(.top, 16)
 
-            if !generatedCommand.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Suggested Command:")
-                        .font(STT.monoXs)
-                        .foregroundStyle(STT.emerald)
+            if let err = errorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(STT.rose)
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.rose)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(STT.rose.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 16)
+            }
 
-                    Text(generatedCommand)
+            if let result = aiResult {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Suggested Command:")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.emerald)
+                        Spacer()
+                        riskBadge(result.riskLevel)
+                    }
+
+                    Text(result.command)
                         .font(STT.mono)
                         .foregroundStyle(STT.amber)
                         .padding(10)
@@ -1304,10 +1348,14 @@ private struct AIAssistantPanel: View {
                         .background(STT.zinc950)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
 
+                    Text(result.explanation)
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc300)
+
                     HStack {
                         Spacer()
                         STTButton(title: "Use Command", symbol: "arrow.right.circle.fill", kind: .primary) {
-                            onSelectCommand(generatedCommand)
+                            onSelectCommand(result.command)
                         }
                     }
                 }
@@ -1357,25 +1405,108 @@ private struct AIAssistantPanel: View {
         }
     }
 
-    private func generateFromPrompt() {
-        let p = userPrompt.lowercased()
-        if p.contains("log") && p.contains("large") {
-            generatedCommand = "find /var/log -type f -name \"*.log\" -size +50M -exec ls -lh {} \\; | sort -k 5 -hr"
-        } else if p.contains("port") || p.contains("listen") {
-            generatedCommand = "ss -tulpn | grep LISTEN"
-        } else if p.contains("disk") || p.contains("space") {
-            generatedCommand = "df -h && du -sh /* 2>/dev/null | sort -hr | head -n 10"
-        } else if p.contains("process") || p.contains("cpu") {
-            generatedCommand = "ps aux --sort=-%cpu | head -n 15"
-        } else if p.contains("memory") || p.contains("ram") {
-            generatedCommand = "ps aux --sort=-%mem | head -n 15"
-        } else if p.contains("kill") {
-            generatedCommand = "pkill -9 -f <process_name>"
-        } else if p.contains("docker") {
-            generatedCommand = "docker ps -a --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'"
+    @ViewBuilder
+    private func riskBadge(_ level: String) -> some View {
+        let l = level.lowercased()
+        if l == "destructive" || l == "danger" {
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.shield.fill")
+                Text("DESTRUCTIVE")
+            }
+            .font(STT.monoXs)
+            .foregroundStyle(STT.rose)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(STT.rose.opacity(0.15))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+        } else if l == "caution" || l == "warning" {
+            HStack(spacing: 4) {
+                Image(systemName: "triangle.fill")
+                Text("CAUTION")
+            }
+            .font(STT.monoXs)
+            .foregroundStyle(STT.amber)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(STT.amber.opacity(0.15))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
         } else {
-            generatedCommand = "grep -rnw '/var/log/' -e '\(userPrompt)' 2>/dev/null"
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.shield.fill")
+                Text("SAFE")
+            }
+            .font(STT.monoXs)
+            .foregroundStyle(STT.emerald)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(STT.emerald.opacity(0.15))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+        }
+    }
+
+    private func generateFromPrompt() {
+        guard !userPrompt.isEmpty else { return }
+        errorMessage = nil
+        
+        if app.hasGeminiApiKey {
+            isGenerating = true
+            Task {
+                do {
+                    let result = try await GeminiService.shared.generateTerminalCommand(
+                        userPrompt: userPrompt,
+                        osInfo: "Linux / macOS server",
+                        apiKey: app.geminiApiKey
+                    )
+                    await MainActor.run {
+                        self.aiResult = result
+                        self.isGenerating = false
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.errorMessage = error.localizedDescription
+                        self.isGenerating = false
+                    }
+                }
+            }
+        } else {
+            // Fallback offline heuristic matching if no key is supplied
+            let p = userPrompt.lowercased()
+            let cmd: String
+            let exp: String
+            let risk: String
+            
+            if p.contains("log") && p.contains("large") {
+                cmd = "find /var/log -type f -name \"*.log\" -size +50M -exec ls -lh {} \\; | sort -k 5 -hr"
+                exp = "Finds log files larger than 50MB and sorts them by size."
+                risk = "safe"
+            } else if p.contains("port") || p.contains("listen") {
+                cmd = "ss -tulpn | grep LISTEN"
+                exp = "Lists all listening TCP/UDP ports and assigned process PIDs."
+                risk = "safe"
+            } else if p.contains("disk") || p.contains("space") {
+                cmd = "df -h && du -sh /* 2>/dev/null | sort -hr | head -n 10"
+                exp = "Displays disk usage overview and top consumed root directories."
+                risk = "safe"
+            } else if p.contains("process") || p.contains("cpu") {
+                cmd = "ps aux --sort=-%cpu | head -n 15"
+                exp = "Lists top 15 CPU consuming processes."
+                risk = "safe"
+            } else if p.contains("memory") || p.contains("ram") {
+                cmd = "ps aux --sort=-%mem | head -n 15"
+                exp = "Lists top 15 memory consuming processes."
+                risk = "safe"
+            } else if p.contains("kill") {
+                cmd = "pkill -9 -f <process_name>"
+                exp = "Sends SIGKILL signal to matching processes."
+                risk = "destructive"
+            } else {
+                cmd = "grep -rnw '/var/log/' -e '\(userPrompt)' 2>/dev/null"
+                exp = "Searches for matching text pattern in log directory."
+                risk = "safe"
+            }
+            aiResult = GeminiTerminalCommandResponse(command: cmd, explanation: exp, riskLevel: risk)
         }
     }
 }
+
 

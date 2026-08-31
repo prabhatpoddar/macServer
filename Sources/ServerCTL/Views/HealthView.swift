@@ -168,6 +168,8 @@ struct HealthView: View {
                     .background(STT.card)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    // Gemini AI Health Diagnostics Section
+                    AIHealthDiagnosticsCard()
                 }
                 .padding(16)
             }
@@ -234,3 +236,194 @@ struct HealthMetricCard: View {
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
     }
 }
+
+struct AIHealthDiagnosticsCard: View {
+    @EnvironmentObject var app: AppState
+    @State private var isAnalyzing = false
+    @State private var insight: GeminiInsightResponse? = nil
+    @State private var errorMessage: String? = nil
+    @State private var executingAction: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(STT.cyan)
+                        Text("Gemini AI Health & Anomaly Diagnostics")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(STT.zinc200)
+                    }
+                    Text("Deep-dive AI analysis on live CPU, Memory, Disk thresholds, and uptime target health.")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+                }
+                Spacer()
+                STTButton(
+                    title: isAnalyzing ? "Diagnosing..." : "Analyze Health & Anomalies",
+                    symbol: "sparkles",
+                    kind: .primary,
+                    enabled: !isAnalyzing && app.hasGeminiApiKey,
+                    loading: isAnalyzing
+                ) {
+                    runDiagnostics()
+                }
+            }
+
+            if !app.hasGeminiApiKey {
+                HStack(spacing: 8) {
+                    Image(systemName: "key.fill").foregroundStyle(STT.amber)
+                    Text("Gemini API key missing. Please configure key in Settings > Gemini AI.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(STT.amber)
+                }
+                .padding(10)
+                .background(STT.amber.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            if let err = errorMessage {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.rose)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(STT.rose.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            if let res = insight {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(res.title)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(STT.emerald)
+
+                    Text(res.summary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(STT.zinc200)
+
+                    Divider()
+
+                    Text("Technical Breakdown:")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+
+                    Text(res.detailedAnalysis)
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc300)
+
+                    if !res.recommendedActions.isEmpty {
+                        Text("Recommended Remediation Steps:")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(STT.amber)
+
+                        VStack(spacing: 8) {
+                            ForEach(res.recommendedActions) { action in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(action.actionTitle)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(STT.zinc100)
+                                    Text(action.reasoning)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(STT.zinc400)
+
+                                    if let cmd = action.command, !cmd.isEmpty {
+                                        HStack {
+                                            Text(cmd)
+                                                .font(STT.monoXs)
+                                                .foregroundStyle(STT.cyan)
+                                                .padding(6)
+                                                .background(STT.zinc950)
+                                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            Spacer()
+                                            STTButton(
+                                                title: executingAction == cmd ? "Executing..." : "Execute Command",
+                                                symbol: "bolt.fill",
+                                                kind: .primary,
+                                                loading: executingAction == cmd
+                                            ) {
+                                                executeRemediation(cmd)
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(10)
+                                .background(STT.bg)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+                .background(STT.bg)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            }
+        }
+        .padding(16)
+        .background(STT.card)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+    }
+
+    private func runDiagnostics() {
+        guard app.hasGeminiApiKey else { return }
+        isAnalyzing = true
+        errorMessage = nil
+
+        let lastStat = app.healthHistory.last
+        let cpu = String(format: "%.1f%%", lastStat?.cpu ?? 0.0)
+        let ram = String(format: "%.1f%%", lastStat?.ram ?? 0.0)
+        let disk = String(format: "%.1f%%", lastStat?.disk ?? 0.0)
+        let alerts = app.healthAlertRules.filter { $0.isTriggered }.map { "\($0.metricName) triggered (\($0.thresholdPercent)%)" }.joined(separator: ", ")
+        let uptimeDown = app.uptimeTargets.filter { !$0.isUp }.map { "\($0.name) (\($0.url)) down" }.joined(separator: ", ")
+
+        let context = """
+        CPU Usage: \(cpu)
+        Memory Usage: \(ram)
+        Disk Usage: \(disk)
+        Triggered Alerts: \(alerts.isEmpty ? "None" : alerts)
+        Down Endpoints: \(uptimeDown.isEmpty ? "None" : uptimeDown)
+        """
+
+        Task {
+            do {
+                let res = try await GeminiService.shared.analyzeBenchmarkOrHealth(
+                    contextText: context,
+                    analysisType: "Server Health Anomaly",
+                    apiKey: app.geminiApiKey
+                )
+                await MainActor.run {
+                    self.insight = res
+                    self.isAnalyzing = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.errorMessage = error.localizedDescription
+                    self.isAnalyzing = false
+                }
+            }
+        }
+    }
+
+    private func executeRemediation(_ command: String) {
+        executingAction = command
+        Task {
+            do {
+                let _ = try await app.session.exec(command)
+                await MainActor.run {
+                    self.executingAction = nil
+                    app.showToast("Remediation command executed successfully!")
+                }
+            } catch {
+                await MainActor.run {
+                    self.executingAction = nil
+                    app.showToast(error.localizedDescription, isError: true)
+                }
+            }
+        }
+    }
+}
+
