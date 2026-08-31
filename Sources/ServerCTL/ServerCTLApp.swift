@@ -1,0 +1,165 @@
+import SwiftUI
+import AppKit
+
+@main
+struct ServerCTLApp: App {
+    @StateObject private var appState = AppState()
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(appState)
+                .preferredColorScheme(.dark)
+                .background(STT.bg)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    appState.disconnect(quiet: true)
+                }
+        }
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: true))
+        .defaultSize(width: 1280, height: 820)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
+    }
+}
+
+struct RootThemeKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var isRootTheme: Bool {
+        get { self[RootThemeKey.self] }
+        set { self[RootThemeKey.self] = newValue }
+    }
+}
+
+struct RootView: View {
+    @EnvironmentObject var app: AppState
+
+    var body: some View {
+        ZStack {
+            STT.bg.ignoresSafeArea()
+            if app.isConnected {
+                MainShell()
+                    .environment(\.isRootTheme, app.sudoActive)
+                    .environmentObject(app.dockerTasks)
+            } else {
+                ConnectView()
+            }
+        }
+        .overlay(alignment: .top) {
+            if let toast = app.toast {
+                ToastBanner(text: toast.message, isError: toast.isError)
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(10)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: app.toast?.message)
+    }
+}
+
+struct SceneBackdrop: View {
+    var dim: Double = 0.42
+    var vignette: Bool = true
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                STT.bg
+                if let image = NSImage.sceneBackground {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .overlay(Color.black.opacity(dim))
+                        .overlay(
+                            LinearGradient(
+                                colors: [
+                                    Color.black.opacity(vignette ? 0.62 : 0.55),
+                                    Color.black.opacity(vignette ? 0.18 : 0.22),
+                                    Color.black.opacity(vignette ? 0.72 : 0.6)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+    }
+}
+
+extension NSImage {
+    static var sceneBackground: NSImage? {
+        if let url = Bundle.main.url(forResource: "LoginBackground", withExtension: "png") {
+            return NSImage(contentsOf: url)
+        }
+        let fallback = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Resources/LoginBackground.png")
+        return NSImage(contentsOf: fallback)
+    }
+}
+
+enum STT {
+    static let bg = Color(red: 9 / 255, green: 9 / 255, blue: 11 / 255)
+    static let card = Color(red: 24 / 255, green: 24 / 255, blue: 27 / 255)
+    static let sidebar = Color(red: 12 / 255, green: 12 / 255, blue: 14 / 255)
+    static let border = Color(red: 39 / 255, green: 39 / 255, blue: 42 / 255)
+    static let cyan = Color(red: 6 / 255, green: 182 / 255, blue: 212 / 255)
+    static let cyanDim = Color(red: 34 / 255, green: 211 / 255, blue: 238 / 255)
+    static let zinc100 = Color(red: 244 / 255, green: 244 / 255, blue: 245 / 255)
+    static let zinc200 = Color(red: 228 / 255, green: 228 / 255, blue: 231 / 255)
+    static let zinc300 = Color(red: 212 / 255, green: 212 / 255, blue: 216 / 255)
+    static let zinc400 = Color(red: 161 / 255, green: 161 / 255, blue: 170 / 255)
+    static let zinc500 = Color(red: 113 / 255, green: 113 / 255, blue: 122 / 255)
+    static let zinc600 = Color(red: 82 / 255, green: 82 / 255, blue: 91 / 255)
+    static let zinc700 = Color(red: 63 / 255, green: 63 / 255, blue: 70 / 255)
+    static let zinc800 = Color(red: 39 / 255, green: 39 / 255, blue: 42 / 255)
+    static let zinc900 = Color(red: 24 / 255, green: 24 / 255, blue: 27 / 255)
+    static let zinc950 = Color(red: 12 / 255, green: 12 / 255, blue: 14 / 255)
+    static let emerald = Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255)
+    static let red = Color(red: 248 / 255, green: 113 / 255, blue: 113 / 255)
+    static let rose = Color(red: 244 / 255, green: 63 / 255, blue: 94 / 255)
+    static let amber = Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
+    static let violet = Color(red: 167 / 255, green: 139 / 255, blue: 250 / 255)
+    static let sky = Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255)
+    static let rootAccent = Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)
+    static let rootBg = Color(red: 9 / 255, green: 9 / 255, blue: 11 / 255)
+    static let rootSidebar = Color(red: 12 / 255, green: 12 / 255, blue: 14 / 255)
+    static let rootCard = Color(red: 24 / 255, green: 24 / 255, blue: 27 / 255)
+    static let rootBorder = Color(red: 39 / 255, green: 39 / 255, blue: 42 / 255)
+    static let mono: Font = .system(size: 12, weight: .regular, design: .monospaced)
+    static let monoSm: Font = .system(size: 11, weight: .regular, design: .monospaced)
+    static let monoSmBold: Font = .system(size: 11, weight: .bold, design: .monospaced)
+    static let monoXs: Font = .system(size: 10, weight: .medium, design: .monospaced)
+}
+
+struct ToastBanner: View {
+    let text: String
+    let isError: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+        }
+        .foregroundStyle(isError ? STT.red : STT.emerald)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isError ? Color(red: 69 / 255, green: 10 / 255, blue: 10 / 255) : Color(red: 2 / 255, green: 44 / 255, blue: 34 / 255))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isError ? Color(red: 153 / 255, green: 27 / 255, blue: 27 / 255) : Color(red: 6 / 255, green: 78 / 255, blue: 59 / 255), lineWidth: 1)
+        )
+    }
+}

@@ -1,0 +1,993 @@
+import Foundation
+
+struct SystemOverview: Equatable {
+    var osName: String = "—"
+    var kernel: String = "—"
+    var arch: String = "—"
+    var publicIP: String = "—"
+    var listeningPorts: [String] = []
+    var nginxRunning: Bool = false
+    var mongoRunning: Bool = false
+    var dockerRunning: Bool = false
+    var pm2Running: Bool = false
+    var ufwActive: Bool = false
+}
+
+struct ServerHealth: Equatable {
+    var cpu: Double = 0
+    var ram: Double = 0
+    var disk: Double = 0
+    var uptime: String = "—"
+    var load: [Double] = [0, 0, 0]
+    var connections: Int = 0
+    var hostname: String = ""
+    var overview: SystemOverview = SystemOverview()
+}
+
+struct PM2Process: Identifiable, Hashable {
+    var id: Int
+    var name: String
+    var status: String
+    var cpu: Double
+    var memory: Int
+    var uptime: TimeInterval
+    var restarts: Int
+    var pid: Int
+    var cwd: String = ""
+    var execMode: String = "fork"
+    var instances: Int = 1
+    var maxMemoryRestart: String = ""
+
+    var isRestartingLoop: Bool {
+        let st = status.lowercased()
+        return st.contains("errored") || st.contains("restarting") || (st.contains("stopped") && restarts > 0) || restarts >= 5
+    }
+}
+
+struct DiskUsageRow: Identifiable, Hashable {
+    var id: String { type }
+    var type: String
+    var size: String
+    var reclaimable: String
+    var reclaimableBytes: Int64 = 0
+    var kept: Bool = false
+}
+
+struct PM2DiskUsage: Equatable {
+    var home: String = ""
+    var totalBytes: Int64 = 0
+    var logsBytes: Int64 = 0
+    var extraBytes: Int64 = 0
+    var raw: String = ""
+
+    var junkBytes: Int64 { logsBytes + extraBytes }
+}
+
+struct DockerDiskUsage: Equatable {
+    var raw: String = ""
+    var junkBytes: Int64 = 0
+    var volumeBytes: Int64 = 0
+    var rows: [DiskUsageRow] = []
+}
+
+struct DockerImageInfo: Identifiable, Hashable {
+    var id: String
+    var imageID: String
+    var repository: String
+    var tag: String
+    var size: String
+    var created: String
+
+    var ref: String {
+        if repository.isEmpty || repository == "<none>" {
+            return imageID
+        }
+        return "\(repository):\(tag.isEmpty ? "latest" : tag)"
+    }
+
+    var dangling: Bool {
+        repository == "<none>" || tag == "<none>"
+    }
+}
+
+struct DockerContainer: Identifiable, Hashable {
+    var id: String
+    var name: String
+    var image: String
+    var status: String
+    var ports: [String]
+    var cpu: Double
+    var memory: Int
+    var created: String
+
+    var isMongo: Bool {
+        let hay = "\(name) \(image)".lowercased()
+        guard hay.contains("mongo") else { return false }
+        if hay.contains("express") || hay.contains("exporter") { return false }
+        return true
+    }
+
+    var isRestartingLoop: Bool {
+        let st = status.lowercased()
+        return st.contains("restarting") || (st.contains("exited") && !st.contains("exited (0)"))
+    }
+}
+
+struct MongoInstance: Identifiable, Hashable {
+    var id: String
+    var name: String
+    var image: String
+    var status: String
+    var ports: [String]
+    var username: String
+    var password: String
+    var authDB: String
+}
+
+struct MongoDatabase: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var size: Int64
+    var empty: Bool
+
+    var isSystem: Bool {
+        name == "admin" || name == "local" || name == "config"
+    }
+}
+
+struct MongoCollection: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var count: Int
+}
+
+struct MongoDocument: Identifiable, Hashable {
+    var id: String
+    var objectID: String
+    var pretty: String
+}
+
+struct MongoBackupItem: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var databaseName: String
+    var sizeBytes: Int64
+    var createdAt: String
+    var fullPath: String
+}
+
+struct MongoSlowQueryItem: Identifiable, Hashable {
+    var id: String { "\(timestamp)-\(op)-\(ns)" }
+    var op: String
+    var ns: String
+    var command: String
+    var millis: Int
+    var docsExamined: Int
+    var keysExamined: Int
+    var planSummary: String
+    var timestamp: String
+}
+
+struct MongoIndexInfo: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var keyPattern: String
+    var sizeBytes: Int64
+    var accesses: Int
+}
+
+struct MongoPerformanceStats: Hashable {
+    var currentConnections: Int = 0
+    var availableConnections: Int = 0
+    var totalOps: Int = 0
+    var memoryResidentMB: Int = 0
+    var memoryVirtualMB: Int = 0
+    var profilingLevel: Int = 0
+    var slowms: Int = 100
+    var slowQueries: [MongoSlowQueryItem] = []
+    var indexes: [MongoIndexInfo] = []
+}
+
+
+enum MongoCommandKind: String, Codable, CaseIterable, Identifiable {
+    case find, aggregate, shell
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .find: return "Find"
+        case .aggregate: return "Aggregate"
+        case .shell: return "Shell"
+        }
+    }
+}
+
+struct MongoAggStage: Identifiable, Hashable {
+    var id = UUID()
+    var op: String
+    var json: String
+
+    static let operators = [
+        "$match", "$project", "$group", "$sort", "$limit", "$skip",
+        "$unwind", "$lookup", "$addFields", "$count", "$sample"
+    ]
+
+    static func template(for op: String) -> String {
+        switch op {
+        case "$match", "$project", "$addFields": return "{}"
+        case "$group": return "{ \"_id\": null, \"count\": { \"$sum\": 1 } }"
+        case "$sort": return "{ \"_id\": -1 }"
+        case "$limit": return "20"
+        case "$skip": return "0"
+        case "$unwind": return "\"$field\""
+        case "$lookup": return "{ \"from\": \"\", \"localField\": \"\", \"foreignField\": \"\", \"as\": \"\" }"
+        case "$count": return "\"count\""
+        case "$sample": return "{ \"size\": 10 }"
+        default: return "{}"
+        }
+    }
+}
+
+struct MongoHistoryItem: Codable, Identifiable, Hashable {
+    var id: String
+    var kind: MongoCommandKind
+    var command: String
+    var database: String
+    var collection: String
+    var createdAt: Date
+
+    var mongosh: String {
+        MongoCommandStore.mongosh(kind: kind, collection: collection, payload: command)
+    }
+}
+
+struct MongoSavedCommand: Codable, Identifiable, Hashable {
+    var id: String
+    var title: String
+    var kind: MongoCommandKind
+    var command: String
+    var database: String
+    var collection: String
+    var createdAt: Date
+
+    var mongosh: String {
+        MongoCommandStore.mongosh(kind: kind, collection: collection, payload: command)
+    }
+}
+
+enum MongoCommandStore {
+    static func historyKey(_ server: String) -> String { "stt.mongo.history.\(server)" }
+    static func savedKey(_ server: String) -> String { "stt.mongo.saved.\(server)" }
+
+    static func mongosh(kind: MongoCommandKind, collection: String, payload: String) -> String {
+        let body = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch kind {
+        case .find:
+            let col = collection.isEmpty ? "collection" : collection
+            return "db.\(col).find(\(body.isEmpty ? "{}" : body))"
+        case .aggregate:
+            let col = collection.isEmpty ? "collection" : collection
+            return "db.\(col).aggregate(\(body.isEmpty ? "[]" : body))"
+        case .shell:
+            return body
+        }
+    }
+
+    static func loadHistory(_ key: String) -> [MongoHistoryItem] {
+        decode([MongoHistoryItem].self, key: key) ?? []
+    }
+
+    static func loadSaved(_ key: String) -> [MongoSavedCommand] {
+        decode([MongoSavedCommand].self, key: key) ?? []
+    }
+
+    static func saveHistory(_ items: [MongoHistoryItem], key: String) {
+        encode(items, key: key)
+    }
+
+    static func saveSaved(_ items: [MongoSavedCommand], key: String) {
+        encode(items, key: key)
+    }
+
+    static func pushHistory(
+        kind: MongoCommandKind,
+        command: String,
+        database: String,
+        collection: String,
+        onto items: inout [MongoHistoryItem],
+        key: String
+    ) {
+        let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cmd.isEmpty else { return }
+        items.removeAll { $0.kind == kind && $0.command == cmd && $0.database == database && $0.collection == collection }
+        items.insert(
+            MongoHistoryItem(
+                id: UUID().uuidString,
+                kind: kind,
+                command: cmd,
+                database: database,
+                collection: collection,
+                createdAt: Date()
+            ),
+            at: 0
+        )
+        if items.count > 200 { items = Array(items.prefix(200)) }
+        saveHistory(items, key: key)
+    }
+
+    static func upsertSaved(_ item: MongoSavedCommand, onto items: inout [MongoSavedCommand], key: String) {
+        items.removeAll { $0.id == item.id }
+        items.removeAll {
+            $0.title.caseInsensitiveCompare(item.title) == .orderedSame
+                && $0.kind == item.kind
+                && $0.command == item.command
+        }
+        items.insert(item, at: 0)
+        if items.count > 80 { items = Array(items.prefix(80)) }
+        saveSaved(items, key: key)
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, key: String) -> T? {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    private static func encode<T: Encodable>(_ value: T, key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
+struct NginxStatus: Equatable {
+    var installed = false
+    var running = false
+    var version: String?
+    var workers = 0
+    var configOk: Bool?
+    var configOutput: String?
+    var message: String?
+    var activeConnections: Int?
+}
+
+struct NginxSite: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var enabled: Bool
+    var path: String
+    var serverNames: [String] = []
+    var sslActive: Bool = false
+    var port: String = "80"
+}
+
+struct ProjectEntry: Identifiable, Hashable {
+    var id: String
+    var name: String
+    var kind: String
+    var type: String
+    var path: String
+    var relativePath: String
+    var branch: String?
+    var remote: String?
+    var status: String
+    var childCount: Int = 0
+    var stack: String = "unknown"
+    var pm2Target: String?
+    var pm2Name: String?
+    var dockerName: String?
+    var updatedAt: String?
+
+    var needsPm2: Bool {
+        let s = stack.lowercased()
+        return s == "next" || s == "node" || s == "nestjs" || type == "pm2"
+    }
+
+    var deployLabel: String {
+        switch stack.lowercased() {
+        case "react": return "Deploy (pull → build)"
+        case "next": return "Deploy (pull → build → pm2)"
+        case "nestjs", "node": return "Deploy (pull → pm2 restart)"
+        default: return "Deploy"
+        }
+    }
+
+    var pipelineHint: String {
+        switch stack.lowercased() {
+        case "react": return "Pipeline: git pull → npm i (if deps change) → npm run build"
+        case "next": return "Pipeline: git pull → npm i (if deps change) → npm run build → pm2 restart"
+        case "node", "nestjs": return "Pipeline: git pull → npm i (if deps change) → build (if present) → pm2 restart"
+        case "docker": return "Pipeline: git pull (containers managed separately)"
+        default: return "Pipeline: git pull"
+        }
+    }
+
+    var isGitHub: Bool {
+        (remote ?? "").localizedCaseInsensitiveContains("github.com")
+    }
+
+    var shortRemote: String? {
+        guard let remote, !remote.isEmpty else { return nil }
+        var s = remote
+        if let at = s.firstIndex(of: "@"), s.lowercased().contains("github.com") || s.contains("://") {
+            let rest = String(s[s.index(after: at)...])
+            if rest.contains("github.com") || rest.contains("/") { s = rest }
+        }
+        for prefix in ["git@github.com:", "ssh://git@github.com/", "https://github.com/", "http://github.com/"] {
+            if let range = s.range(of: prefix, options: .caseInsensitive) {
+                s.replaceSubrange(s.startIndex..<range.upperBound, with: "github.com/")
+                break
+            }
+        }
+        if s.hasSuffix(".git") { s = String(s.dropLast(4)) }
+        return s
+    }
+
+    mutating func applyRuntime(pm2: [PM2Process], docker: [DockerContainer]) {
+        guard kind == "project" else { return }
+        let pname = name.lowercased()
+        let pathNorm = path.hasSuffix("/") ? String(path.dropLast()) : path
+
+        if let hit = pm2.first(where: { p in
+            if let t = pm2Target, !t.isEmpty, String(p.id) == t || p.name == t { return true }
+            let cwd = p.cwd.hasSuffix("/") ? String(p.cwd.dropLast()) : p.cwd
+            if !cwd.isEmpty && (cwd == pathNorm || cwd.hasPrefix(pathNorm + "/")) { return true }
+            let n = p.name.lowercased()
+            return n == pname || n.contains(pname) || pname.contains(n)
+        }) {
+            pm2Name = hit.name
+            if pm2Target == nil || pm2Target?.isEmpty == true { pm2Target = hit.name }
+            status = (hit.status == "online") ? "running" : hit.status
+            if type != "docker" { type = "pm2" }
+            return
+        }
+
+        if let t = pm2Target, !t.isEmpty {
+            pm2Name = t
+            if type != "docker" { type = "pm2" }
+            if status == "unknown" { status = "stopped" }
+            return
+        }
+
+        if let hit = docker.first(where: { c in
+            "\(c.name) \(c.image)".lowercased().contains(pname)
+        }) {
+            dockerName = hit.name
+            type = "docker"
+            if stack == "unknown" || stack.isEmpty { stack = "docker" }
+            let st = hit.status.lowercased()
+            status = (st.contains("up") || st == "running") ? "running" : hit.status
+        }
+    }
+}
+
+struct ProjectScript: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var command: String
+}
+
+struct GitCommitItem: Identifiable, Hashable {
+    var id: String { hash }
+    var hash: String
+    var shortHash: String { String(hash.prefix(7)) }
+    var author: String
+    var dateString: String
+    var message: String
+}
+
+struct ProjectHealthResult: Hashable {
+    var statusCode: Int
+    var responseTimeMs: Int
+    var isUp: Bool
+    var statusText: String
+}
+
+
+struct RemoteFile: Identifiable, Hashable {
+    var id: String { path }
+    var name: String
+    var path: String
+    var isDirectory: Bool
+    var size: Int64
+    var modified: Date?
+    var mode: String
+}
+
+enum RemoteError: LocalizedError {
+    case notConnected
+    case failed(String)
+    case parse(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notConnected: return "Not connected"
+        case .failed(let m), .parse(let m): return m
+        }
+    }
+}
+
+enum Formatters {
+    static func uptime(_ ms: TimeInterval) -> String {
+        if ms <= 0 { return "—" }
+        let s = Int(ms / 1000)
+        let m = s / 60
+        let h = m / 60
+        let d = h / 24
+        if d > 0 { return "\(d)d \(h % 24)h" }
+        if h > 0 { return "\(h)h \(m % 60)m" }
+        return "\(m)m \(s % 60)s"
+    }
+
+    static func relative(_ date: Date) -> String {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .abbreviated
+        return f.localizedString(for: date, relativeTo: Date())
+    }
+
+    static func bytes(_ n: Int64) -> String {
+        if n < 1024 { return "\(n) B" }
+        let kb = Double(n) / 1024
+        if kb < 1024 { return String(format: "%.1f KB", kb) }
+        let mb = kb / 1024
+        if mb < 1024 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.1f GB", mb / 1024)
+    }
+}
+
+struct DockerHubImage: Hashable {
+    var name: String
+    var description: String
+    var stars: Int
+    var official: Bool
+}
+
+struct DockerImageSuggestion: Identifiable, Hashable {
+    var name: String
+    var hint: String
+    var source: Source = .catalog
+    enum Source: String, Hashable { case catalog, local, hub }
+    var id: String { source.rawValue + ":" + name }
+}
+
+enum DockerImageCatalog {
+    static let popular: [DockerImageSuggestion] = {
+        var rows: [DockerImageSuggestion] = []
+        func add(_ name: String, _ hint: String) {
+            rows.append(.init(name: name, hint: hint))
+        }
+        func tagged(_ base: String, tags: [String], hint: String) {
+            add(base, hint)
+            for tag in tags {
+                add("\(base):\(tag)", "\(hint) \(tag)")
+            }
+        }
+
+        tagged("mongo", tags: ["latest", "7", "7.0", "6", "6.0", "5", "4.4"], hint: "Official MongoDB")
+        add("mongo-express", "MongoDB web UI")
+        add("mongo-express:latest", "MongoDB web UI")
+        add("mongodb/mongodb-community-server", "MongoDB Community")
+        add("mongodb/mongodb-community-server:latest", "MongoDB Community")
+        add("mongodb/mongodb-community-server:7.0-ubi8", "MongoDB Community 7")
+        add("bitnami/mongodb", "Bitnami MongoDB")
+
+        tagged("nginx", tags: ["latest", "alpine", "stable"], hint: "Official Nginx")
+        tagged("postgres", tags: ["latest", "16", "15", "14", "alpine"], hint: "Official PostgreSQL")
+        tagged("redis", tags: ["latest", "7", "alpine"], hint: "Official Redis")
+        tagged("mysql", tags: ["latest", "8", "8.0"], hint: "Official MySQL")
+        tagged("mariadb", tags: ["latest", "11"], hint: "Official MariaDB")
+        tagged("node", tags: ["latest", "22", "20", "lts", "alpine"], hint: "Official Node.js")
+        tagged("python", tags: ["latest", "3.12", "3.11", "alpine"], hint: "Official Python")
+        tagged("php", tags: ["latest", "8.3-fpm", "8.2-fpm", "apache"], hint: "Official PHP")
+        tagged("golang", tags: ["latest", "1.22", "alpine"], hint: "Official Go")
+        tagged("rabbitmq", tags: ["latest", "3-management"], hint: "Official RabbitMQ")
+        tagged("httpd", tags: ["latest", "alpine"], hint: "Official Apache")
+        tagged("ubuntu", tags: ["latest", "24.04", "22.04"], hint: "Official Ubuntu")
+        tagged("debian", tags: ["latest", "bookworm", "slim"], hint: "Official Debian")
+        tagged("alpine", tags: ["latest", "3.20"], hint: "Official Alpine")
+        add("adminer", "Database admin UI")
+        add("memcached", "Official Memcached")
+        add("traefik", "Cloud native proxy")
+        add("caddy", "HTTP server")
+        add("portainer/portainer-ce", "Portainer CE")
+        add("minio/minio", "S3-compatible storage")
+        add("elasticsearch", "Elasticsearch")
+        add("kibana", "Kibana")
+        return rows
+    }()
+
+    static func matches(
+        _ query: String,
+        local: [String] = [],
+        hub: [DockerHubImage] = []
+    ) -> [DockerImageSuggestion] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return [] }
+
+        var seen = Set<String>()
+        var rows: [DockerImageSuggestion] = []
+
+        func add(_ name: String, hint: String, source: DockerImageSuggestion.Source) {
+            let key = name.lowercased()
+            guard seen.insert(key).inserted else { return }
+            rows.append(.init(name: name, hint: hint, source: source))
+        }
+
+        for img in local where img.lowercased().contains(q) {
+            add(img, hint: "On this host", source: .local)
+        }
+        for item in popular {
+            let n = item.name.lowercased()
+            if n.hasPrefix(q) || n.contains(q) || item.hint.lowercased().contains(q) {
+                add(item.name, hint: item.hint, source: .catalog)
+            }
+        }
+        for hit in hub {
+            let hint: String
+            if hit.official {
+                hint = hit.stars > 0 ? "Official · \(hit.stars)★" : "Official"
+            } else if !hit.description.isEmpty {
+                hint = String(hit.description.prefix(42))
+            } else {
+                hint = hit.stars > 0 ? "Docker Hub · \(hit.stars)★" : "Docker Hub"
+            }
+            add(hit.name, hint: hint, source: .hub)
+        }
+
+        rows.sort { a, b in
+            let sa = rank(a.name, hint: a.hint, query: q, source: a.source)
+            let sb = rank(b.name, hint: b.hint, query: q, source: b.source)
+            if sa != sb { return sa < sb }
+            return a.name.count < b.name.count
+        }
+        return Array(rows.prefix(8))
+    }
+
+    private static func rank(
+        _ name: String,
+        hint: String,
+        query: String,
+        source: DockerImageSuggestion.Source
+    ) -> (Int, Int) {
+        let n = name.lowercased()
+        let sourceBoost = source == .local ? 0 : (source == .catalog ? 1 : 2)
+        if n == query { return (0, sourceBoost) }
+        if n.hasPrefix(query) { return (1, sourceBoost) }
+        if n.contains(query) { return (2, sourceBoost) }
+        if hint.lowercased().contains(query) { return (3, sourceBoost) }
+        return (4, sourceBoost)
+    }
+}
+
+struct ServerProcess: Identifiable, Hashable {
+    var pid: Int
+    var ppid: Int
+    var user: String
+    var stat: String
+    var cpu: Double
+    var memoryPercent: Double
+    var rssBytes: Int64
+    var vszBytes: Int64
+    var threads: Int
+    var name: String
+    var command: String
+    var readBytes: Int64 = 0
+    var writeBytes: Int64 = 0
+    var netSockets: Int = 0
+
+    var id: Int { pid }
+
+    var isZombie: Bool {
+        let st = stat.uppercased()
+        let cmd = command.lowercased()
+        let n = name.lowercased()
+        return st.contains("Z") || cmd.contains("<defunct>") || cmd.contains("(defunct)") || n.contains("defunct")
+    }
+
+    var memoryMB: Double {
+        Double(rssBytes) / (1024.0 * 1024.0)
+    }
+
+    var statusDisplay: String {
+        if isZombie { return "Zombie (Defunct)" }
+        let s = stat.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("R") { return "Running" }
+        if s.hasPrefix("S") { return "Sleeping" }
+        if s.hasPrefix("D") { return "Disk Wait" }
+        if s.hasPrefix("T") { return "Stopped" }
+        if s.hasPrefix("I") { return "Idle" }
+        return s.isEmpty ? "Active" : s
+    }
+}
+
+struct TaskManagerSnapshot: Equatable {
+    var processes: [ServerProcess] = []
+    var totalCpu: Double = 0
+    var totalRamPercent: Double = 0
+    var ramUsedBytes: Int64 = 0
+    var ramTotalBytes: Int64 = 0
+    var diskReadBytesPerSec: Double = 0
+    var diskWriteBytesPerSec: Double = 0
+    var netRxBytesPerSec: Double = 0
+    var netTxBytesPerSec: Double = 0
+    var totalProcessesCount: Int = 0
+    var zombieCount: Int = 0
+    var timestamp: Date = Date()
+}
+
+struct GitCommit: Identifiable, Hashable {
+    var id: String { hash }
+    var hash: String
+    var shortHash: String
+    var author: String
+    var date: String
+    var message: String
+    var isHEAD: Bool = false
+}
+
+struct MergeConflictInfo: Equatable {
+    var hasConflicts: Bool
+    var conflictedFiles: [String]
+    var rawOutput: String
+}
+
+enum ConflictStrategy: String, CaseIterable, Identifiable {
+    case acceptTheirs = "Accept Remote (Theirs)"
+    case acceptOurs = "Accept Local (Ours)"
+    case stashAndPull = "Stash Local & Pull"
+    case abort = "Abort Merge"
+
+    var id: String { rawValue }
+    var description: String {
+        switch self {
+        case .acceptTheirs: return "Overwrites local files with remote changes from origin"
+        case .acceptOurs: return "Keeps local files and completes merge commit"
+        case .stashAndPull: return "Stashes uncommitted changes, pulls remote, then reapplies stash"
+        case .abort: return "Cancels current merge state and reverts to pre-merge commit"
+        }
+    }
+}
+
+enum FixAction: Equatable {
+    case installPackage(String)
+    case increaseNodeMemory
+    case cleanCacheAndReinstall
+    case editEnv
+    case none
+}
+
+struct BuildDiagnosticIssue: Identifiable, Equatable {
+    var id = UUID()
+    var title: String
+    var description: String
+    var suggestedFix: String
+    var fixAction: FixAction
+    var snippet: String
+}
+
+struct ContainerCrashDiagnostic: Identifiable, Equatable {
+    var id: String
+    var name: String
+    var type: String // "docker" or "pm2"
+    var status: String
+    var restarts: Int
+    var exitCode: String
+    var lastLogTail: String
+    var possibleCause: String
+    var recommendedFix: String
+}
+
+struct IdentifiableString: Identifiable, Hashable {
+    var id: String { value }
+    var value: String
+}
+
+struct CronJob: Identifiable, Hashable, Codable {
+    var id: String
+    var schedule: String
+    var command: String
+    var comment: String
+    var isEnabled: Bool
+    var rawLine: String
+    var isEnvVar: Bool
+
+    init(id: String = UUID().uuidString, schedule: String, command: String, comment: String = "", isEnabled: Bool = true, rawLine: String = "", isEnvVar: Bool = false) {
+        self.id = id
+        self.schedule = schedule
+        self.command = command
+        self.comment = comment
+        self.isEnabled = isEnabled
+        self.rawLine = rawLine
+        self.isEnvVar = isEnvVar
+    }
+
+    var humanSchedule: String {
+        let trimmed = schedule.trimmingCharacters(in: .whitespaces)
+        switch trimmed {
+        case "* * * * *": return "Every minute"
+        case "*/2 * * * *": return "Every 2 minutes"
+        case "*/5 * * * *": return "Every 5 minutes"
+        case "*/10 * * * *": return "Every 10 minutes"
+        case "*/15 * * * *": return "Every 15 minutes"
+        case "*/30 * * * *": return "Every 30 minutes"
+        case "0 * * * *": return "Every hour (at :00)"
+        case "0 0 * * *", "@daily", "@midnight": return "Every day at 00:00 (midnight)"
+        case "0 12 * * *": return "Every day at 12:00 (noon)"
+        case "0 0 * * 0", "@weekly": return "Every Sunday at 00:00"
+        case "0 0 1 * *", "@monthly": return "1st of every month at 00:00"
+        case "@reboot": return "On system reboot"
+        case "@hourly": return "Every hour"
+        case "@yearly", "@annually": return "Every year on Jan 1st"
+        default:
+            let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+            if parts.count == 5 {
+                let min = parts[0], hr = parts[1], dom = parts[2], mon = parts[3], dow = parts[4]
+                var desc = ""
+                if hr != "*" { desc += "At \(hr):\(min.count == 1 ? "0" + min : min)" }
+                else if min != "*" { desc += "At minute \(min)" }
+                else { desc += "Every minute" }
+                if dom != "*" { desc += " on day \(dom)" }
+                if mon != "*" { desc += " of month \(mon)" }
+                if dow != "*" { desc += " (day-of-week \(dow))" }
+                return desc
+            }
+            return schedule
+        }
+    }
+}
+
+struct CronRunResult: Identifiable {
+    let id = UUID()
+    let command: String
+    let durationMs: Int
+    let exitCode: Int
+    let output: String
+    let timestamp: Date
+}
+
+// MARK: - Health & Uptime Monitoring Models
+struct HealthAlertRule: Identifiable, Hashable, Codable {
+    var id: String
+    var metricName: String // "CPU Usage", "Memory Usage", "Disk Usage"
+    var thresholdPercent: Double
+    var isEnabled: Bool
+    var isTriggered: Bool = false
+    var lastTriggeredAt: Date? = nil
+
+    init(id: String = UUID().uuidString, metricName: String, thresholdPercent: Double, isEnabled: Bool = true) {
+        self.id = id
+        self.metricName = metricName
+        self.thresholdPercent = thresholdPercent
+        self.isEnabled = isEnabled
+    }
+}
+
+struct UptimeTarget: Identifiable, Hashable, Codable {
+    var id: String
+    var name: String
+    var url: String
+    var intervalSeconds: Int
+    var isUp: Bool = true
+    var statusCode: Int = 200
+    var latencyMs: Int = 0
+    var lastChecked: Date? = nil
+    var sslValid: Bool = true
+    var errorMessage: String = ""
+
+    init(id: String = UUID().uuidString, name: String, url: String, intervalSeconds: Int = 30) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.intervalSeconds = intervalSeconds
+    }
+}
+
+struct HealthHistoryPoint: Identifiable, Hashable {
+    var id = UUID()
+    var timestamp: Date
+    var cpu: Double
+    var ram: Double
+    var disk: Double
+}
+
+// MARK: - Deployments & Webhooks Models
+struct DeploymentPipeline: Identifiable, Hashable, Codable {
+    var id: String
+    var name: String
+    var projectPath: String
+    var gitBranch: String
+    var deployScript: String
+    var webhookSecret: String
+    var autoDeployOnPush: Bool
+    var lastStatus: String // "success", "failed", "running", "never"
+    var lastDeployedAt: Date?
+    var lastCommitSHA: String
+
+    init(id: String = UUID().uuidString, name: String, projectPath: String, gitBranch: String = "main", deployScript: String = "git pull origin main && npm install && pm2 reload all", webhookSecret: String = UUID().uuidString.prefix(12).lowercased(), autoDeployOnPush: Bool = true, lastStatus: String = "never", lastDeployedAt: Date? = nil, lastCommitSHA: String = "—") {
+        self.id = id
+        self.name = name
+        self.projectPath = projectPath
+        self.gitBranch = gitBranch
+        self.deployScript = deployScript
+        self.webhookSecret = webhookSecret
+        self.autoDeployOnPush = autoDeployOnPush
+        self.lastStatus = lastStatus
+        self.lastDeployedAt = lastDeployedAt
+        self.lastCommitSHA = lastCommitSHA
+    }
+}
+
+struct DeploymentRecord: Identifiable, Hashable {
+    var id: String = UUID().uuidString
+    var pipelineId: String
+    var pipelineName: String
+    var commitSHA: String
+    var commitMessage: String
+    var status: String // "success", "failed", "running"
+    var durationSeconds: Int
+    var logOutput: String
+    var timestamp: Date = Date()
+}
+
+// MARK: - Security, Firewall & SSL Models
+struct ListeningPortInfo: Identifiable, Hashable {
+    var id: String { "\(protocolType):\(port):\(pid)" }
+    var port: Int
+    var protocolType: String
+    var processName: String
+    var pid: Int
+    var user: String
+    var bindAddress: String
+}
+
+struct UFWRuleInfo: Identifiable, Hashable {
+    var id: String { "\(ruleNumber)_\(toPort)_\(action)" }
+    var ruleNumber: Int
+    var toPort: String
+    var action: String // "ALLOW", "DENY", "REJECT", "LIMIT"
+    var fromIP: String
+    var v6: Bool
+}
+
+struct SSLCertInfo: Identifiable, Hashable {
+    var id: String { domain }
+    var domain: String
+    var issuer: String
+    var expiryDate: Date
+    var daysRemaining: Int
+    var certPath: String
+
+    var isExpired: Bool { daysRemaining <= 0 }
+    var isWarning: Bool { daysRemaining > 0 && daysRemaining <= 14 }
+}
+
+// MARK: - Redis Manager Models
+struct RedisServerInfo: Equatable {
+    var isRunning: Bool = false
+    var version: String = "—"
+    var usedMemoryHuman: String = "—"
+    var connectedClients: Int = 0
+    var totalKeys: Int = 0
+    var hitRate: Double = 0.0
+    var opsPerSec: Int = 0
+    var uptimeDays: Int = 0
+    var role: String = "master"
+    var rawInfo: String = ""
+}
+
+struct RedisKeyItem: Identifiable, Hashable {
+    var id: String { key }
+    var key: String
+    var type: String // string, hash, list, set, zset, stream
+    var ttl: Int // seconds, -1 for no expire, -2 for missing
+    var valueSummary: String
+    var sizeBytes: Int
+}
+
+struct RedisSlowLogEntry: Identifiable, Hashable {
+    var id: Int
+    var timestamp: Date
+    var durationMicros: Int
+    var command: String
+}
+
+

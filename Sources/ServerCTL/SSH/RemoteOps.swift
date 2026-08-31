@@ -1,0 +1,3381 @@
+import Foundation
+
+extension SSHSession {
+    func fetchHealth() async throws -> ServerHealth {
+        let script = #"""
+        set +e
+        hostname=$(hostname 2>/dev/null || echo unknown)
+        os_name=$(cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | cut -d= -f2 | tr -d '"' || uname -s)
+        kernel=$(uname -r 2>/dev/null || echo unknown)
+        arch=$(uname -m 2>/dev/null || echo unknown)
+        public_ip=$(curl -s --connect-timeout 2 https://api.ipify.org 2>/dev/null || echo "—")
+
+        if [ -r /proc/stat ]; then
+          read -r _ u1 n1 s1 i1 w1 irq1 sirq1 st1 rest1 < /proc/stat
+          idle1=$((i1 + w1))
+          tot1=$((u1 + n1 + s1 + i1 + w1 + irq1 + sirq1 + st1))
+          sleep 0.4
+          read -r _ u2 n2 s2 i2 w2 irq2 sirq2 st2 rest2 < /proc/stat
+          idle2=$((i2 + w2))
+          tot2=$((u2 + n2 + s2 + i2 + w2 + irq2 + sirq2 + st2))
+          dt=$((tot2 - tot1))
+          di=$((idle2 - idle1))
+          if [ "$dt" -gt 0 ]; then
+            cpu=$(awk -v dt="$dt" -v di="$di" 'BEGIN { printf "%.1f", (1 - di / dt) * 100 }')
+          else
+            cpu=0
+          fi
+        else
+          cpu=0
+        fi
+        if [ -r /proc/meminfo ]; then
+          mt=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+          ma=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
+          ram=$(awk -v t="$mt" -v a="$ma" 'BEGIN { if (t>0) printf "%.1f", ((t-a)/t)*100; else print 0 }')
+        else
+          ram=0
+        fi
+        disk=$(df -P / 2>/dev/null | awk 'NR==2 { gsub("%","",$5); print $5 }')
+        disk=${disk:-0}
+        if [ -r /proc/uptime ]; then
+          us=$(awk '{print int($1)}' /proc/uptime)
+          d=$((us/86400)); h=$(((us%86400)/3600)); m=$(((us%3600)/60))
+          if [ "$d" -gt 0 ]; then uptime="${d}d ${h}h ${m}m"
+          elif [ "$h" -gt 0 ]; then uptime="${h}h ${m}m"
+          else uptime="${m}m"; fi
+        else
+          uptime=$(uptime 2>/dev/null | sed 's/.*up //;s/,.*//')
+        fi
+        if [ -r /proc/loadavg ]; then
+          read -r l1 l5 l15 rest < /proc/loadavg
+        else
+          l1=0; l5=0; l15=0
+        fi
+        conn=0
+        if [ -r /proc/net/snmp ]; then
+          conn=$(awk '/^Tcp:/{if(h){print $v; exit} for(i=1;i<=NF;i++) if($i=="CurrEstab"){h=1; v=i}}' /proc/net/snmp)
+          conn=${conn:-0}
+        fi
+
+        # Listening ports
+        ports=$(ss -tulpn 2>/dev/null | awk 'NR>1 {print $5}' | sed -E 's/.*://' | sort -n -u | tr '\n' ',' | sed 's/,$//')
+        if [ -z "$ports" ]; then
+          ports=$(netstat -tulpn 2>/dev/null | awk 'NR>2 {print $4}' | sed -E 's/.*://' | sort -n -u | tr '\n' ',' | sed 's/,$//')
+        fi
+
+        # Daemon statuses
+        nginx_st=$(pgrep nginx >/dev/null && echo 1 || echo 0)
+        mongo_st=$( (pgrep mongod >/dev/null || docker ps --format '{{.Image}}' 2>/dev/null | grep -qi mongo) && echo 1 || echo 0)
+        docker_st=$(pgrep dockerd >/dev/null && echo 1 || echo 0)
+        pm2_st=$(pgrep pm2 >/dev/null && echo 1 || echo 0)
+        ufw_st=$(ufw status 2>/dev/null | grep -qi "active" && echo 1 || echo 0)
+
+        printf 'HOST=%s\nCPU=%s\nRAM=%s\nDISK=%s\nUPTIME=%s\nLOAD=%s %s %s\nCONN=%s\nOS=%s\nKERNEL=%s\nARCH=%s\nIP=%s\nPORTS=%s\nNGINX=%s\nMONGO=%s\nDOCKER=%s\nPM2=%s\nUFW=%s\n' \
+          "$hostname" "$cpu" "$ram" "$disk" "$uptime" "$l1" "$l5" "$l15" "$conn" "$os_name" "$kernel" "$arch" "$public_ip" "$ports" "$nginx_st" "$mongo_st" "$docker_st" "$pm2_st" "$ufw_st"
+        """#
+        let out = try await exec(script, timeout: 14)
+        return Self.parseHealth(out)
+    }
+
+    func fetchPM2() async throws -> [PM2Process] {
+        let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        list_pm2() {
+          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+          [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+          [ -s "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1
+          command -v pm2 >/dev/null 2>&1 || return 1
+          pm2 jlist
+        }
+        OUT=$(list_pm2)
+        if echo "$OUT" | grep -q '^\\['; then
+          echo "$OUT"
+          exit 0
+        fi
+        if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+          OUT=$(su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; command -v pm2 >/dev/null && pm2 jlist')
+          if echo "$OUT" | grep -q '^\\['; then
+            echo "$OUT"
+            exit 0
+          fi
+        fi
+        echo "ERR=${OUT:-pm2 not found in PATH}"
+        exit 1
+        """
+        let result = await execAllowFail(script, timeout: 20)
+        let combined = result.stdout + "\n" + result.stderr
+        if combined.contains("ERR=") && !combined.contains("[") {
+            let msg = combined.split(separator: "\n").first(where: { $0.hasPrefix("ERR=") }).map { String($0.dropFirst(4)) }
+            throw RemoteError.failed(msg ?? "PM2 is not installed or not in PATH")
+        }
+        let parsed = Self.parsePM2(combined)
+        if parsed.isEmpty, result.status != 0 {
+            throw RemoteError.failed("PM2 is not installed or not in PATH")
+        }
+        return parsed
+    }
+
+    func pm2Action(target: String, action: String) async throws -> String {
+        let allowed = Set(["start", "stop", "restart", "reload", "delete"])
+        guard allowed.contains(action) else { throw RemoteError.failed("Invalid PM2 action") }
+        let safe = target.replacingOccurrences(of: "'", with: "'\\''")
+        let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        run_pm2() {
+          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+          [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+          command -v pm2 >/dev/null 2>&1 && pm2 \(action) '\(safe)' && return 0
+          return 1
+        }
+        run_pm2 && exit 0
+        if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+          su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; pm2 \(action) '\''\(safe)'\'''
+          exit $?
+        fi
+        exit 1
+        """
+        let result = await execAllowFail(script, timeout: 20)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "PM2 \(action) failed" : output) }
+        return output
+    }
+
+    func pm2Scale(target: String, instances: String) async throws -> String {
+        let safeTarget = target.replacingOccurrences(of: "'", with: "'\\''")
+        let safeInst = instances.replacingOccurrences(of: "'", with: "'\\''")
+        let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        run_pm2() {
+          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+          [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+          command -v pm2 >/dev/null 2>&1 && pm2 scale '\(safeTarget)' '\(safeInst)' && return 0
+          return 1
+        }
+        run_pm2 && exit 0
+        if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+          su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; pm2 scale '\''\(safeTarget)'\'' '\''\(safeInst)'\'''
+          exit $?
+        fi
+        exit 1
+        """
+        let result = await execAllowFail(script, timeout: 20)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "PM2 scale failed" : output) }
+        return output
+    }
+
+    func pm2SetMaxMemory(target: String, limit: String) async throws -> String {
+        let safeTarget = target.replacingOccurrences(of: "'", with: "'\\''")
+        let safeLimit = limit.replacingOccurrences(of: "'", with: "'\\''")
+        let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        run_pm2() {
+          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+          [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+          command -v pm2 >/dev/null 2>&1 && pm2 restart '\(safeTarget)' --max-memory-restart '\(safeLimit)' && return 0
+          return 1
+        }
+        run_pm2 && exit 0
+        if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+          su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; pm2 restart '\''\(safeTarget)'\'' --max-memory-restart '\''\(safeLimit)'\'''
+          exit $?
+        fi
+        exit 1
+        """
+        let result = await execAllowFail(script, timeout: 20)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "PM2 set max memory failed" : output) }
+        return output
+    }
+
+    func fetchPM2DiskUsage() async -> PM2DiskUsage {
+        let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        python3 - '\(orig)' << 'PY'
+        import json, os, sys
+        orig = sys.argv[1] if len(sys.argv) > 1 else ""
+        homes = [os.path.expanduser("~/.pm2"), "/root/.pm2"]
+        if orig and orig != "root":
+            homes.append("/home/%s/.pm2" % orig)
+        seen, rows = set(), []
+        def du(path):
+            total = 0
+            if os.path.isfile(path):
+                try:
+                    return os.path.getsize(path)
+                except OSError:
+                    return 0
+            if not os.path.isdir(path):
+                return 0
+            for root, dirs, files in os.walk(path):
+                for f in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, f))
+                    except OSError:
+                        pass
+            return total
+        for h in homes:
+            h = os.path.realpath(h)
+            if h in seen or not os.path.isdir(h):
+                continue
+            seen.add(h)
+            logs = du(os.path.join(h, "logs"))
+            extra = 0
+            for name in ("pm2.log", "pm2.pid", "agent.log"):
+                extra += du(os.path.join(h, name))
+            extra += du(os.path.join(h, "pids"))
+            rows.append({"home": h, "total": du(h), "logs": logs, "extra": extra})
+        pick = max(rows, key=lambda r: r["total"]) if rows else {"home": "", "total": 0, "logs": 0, "extra": 0}
+        print(json.dumps(pick))
+        PY
+        """
+        let result = await execAllowFail(script, timeout: 20)
+        let text = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.status == 0,
+              let data = text.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }).map(String.init)?.data(using: .utf8),
+              let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return PM2DiskUsage(raw: text.isEmpty ? "Could not read PM2 storage" : text)
+        }
+        let home = String(describing: row["home"] ?? "")
+        let logs = int64(row["logs"])
+        let extra = int64(row["extra"])
+        let total = int64(row["total"])
+        var lines: [String] = []
+        if !home.isEmpty { lines.append("PM2 home: \(home)") }
+        lines.append("Total: \(Formatters.bytes(total))")
+        lines.append("Logs: \(Formatters.bytes(logs))")
+        lines.append("Other (pm2.log, pids): \(Formatters.bytes(extra))")
+        lines.append("Junk (logs + temp): \(Formatters.bytes(logs + extra))")
+        return PM2DiskUsage(home: home, totalBytes: total, logsBytes: logs, extraBytes: extra, raw: lines.joined(separator: "\n"))
+    }
+
+    func flushPM2Logs() async throws -> String {
+        let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        run_pm2() {
+          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+          [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+          command -v pm2 >/dev/null 2>&1 && pm2 flush && return 0
+          return 1
+        }
+        run_pm2 && ST=0 || ST=1
+        if [ $ST -ne 0 ] && [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+          su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; pm2 flush'
+          ST=$?
+        fi
+        python3 - '\(orig)' << 'PY'
+        import os, sys
+        orig = sys.argv[1] if len(sys.argv) > 1 else ""
+        homes = [os.path.expanduser("~/.pm2"), "/root/.pm2"]
+        if orig and orig != "root":
+            homes.append("/home/%s/.pm2" % orig)
+        for h in homes:
+            if not os.path.isdir(h):
+                continue
+            for name in ("pm2.log", "agent.log"):
+                p = os.path.join(h, name)
+                if os.path.isfile(p):
+                    open(p, "w").close()
+            logs = os.path.join(h, "logs")
+            if os.path.isdir(logs):
+                for f in os.listdir(logs):
+                    fp = os.path.join(logs, f)
+                    if os.path.isfile(fp):
+                        open(fp, "w").close()
+        print("flushed PM2 logs")
+        PY
+        exit 0
+        """
+        let result = await execAllowFail(script, timeout: 30)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "PM2 flush failed" : output) }
+        return output
+    }
+
+    private func int64(_ value: Any?) -> Int64 {
+        Self.int64Value(value)
+    }
+
+    func fetchDocker() async throws -> [DockerContainer] {
+        let list = await execAllowFail(#"docker ps -a --format '{{json .}}'"#, timeout: 20)
+        if list.status != 0 {
+            let msg = [list.stderr, list.stdout].joined(separator: "\n")
+            if msg.localizedCaseInsensitiveContains("not found") || msg.contains("command not found") {
+                throw RemoteError.failed("Docker is not installed or not in PATH")
+            }
+            if msg.localizedCaseInsensitiveContains("cannot connect") || msg.localizedCaseInsensitiveContains("daemon") {
+                throw RemoteError.failed("Docker daemon is not running")
+            }
+            throw RemoteError.failed(msg.isEmpty ? "Docker list failed" : msg)
+        }
+        var stats: [String: (Double, Int)] = [:]
+        let statsOut = await execAllowFail(#"docker stats --no-stream --format '{{json .}}'"#, timeout: 25)
+        if statsOut.status == 0 {
+            stats = Self.parseDockerStats(statsOut.stdout)
+        }
+        return Self.parseDocker(list.stdout, stats: stats)
+    }
+
+    func dockerAction(id: String, action: String) async throws -> String {
+        let allowed = Set(["start", "stop", "restart", "pause", "unpause", "kill", "rm", "rm-force"])
+        guard allowed.contains(action) else { throw RemoteError.failed("Invalid Docker action") }
+        let safe = id.replacingOccurrences(of: "'", with: "'\\''")
+        let cmd: String
+        if action == "rm-force" {
+            cmd = "docker rm -f '\(safe)'"
+        } else {
+            cmd = "docker \(action) '\(safe)'"
+        }
+        let result = await execAllowFail(cmd, timeout: 30)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "Docker \(action) failed" : output) }
+        return output
+    }
+
+    func dockerInspect(id: String) async throws -> String {
+        let safe = id.replacingOccurrences(of: "'", with: "'\\''")
+        let result = await execAllowFail("docker inspect '\(safe)'", timeout: 15)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "Docker inspect failed" : output) }
+        return output
+    }
+
+    func fetchDockerImages() async -> [String] {
+        await fetchDockerImageList()
+            .map(\.ref)
+            .filter { !$0.isEmpty && !$0.hasPrefix("<none>") }
+    }
+
+    func fetchDockerImageList() async -> [DockerImageInfo] {
+        let result = await execAllowFail(#"docker images --format '{{json .}}'"#, timeout: 20)
+        guard result.status == 0 else { return [] }
+        return Self.parseDockerImages(result.stdout)
+    }
+
+    func fetchDockerDiskUsage() async -> DockerDiskUsage {
+        let script = #"""
+        set +e
+        if ! command -v docker >/dev/null 2>&1; then
+          echo 'ERR=Docker is not installed or not in PATH'
+          exit 1
+        fi
+        python3 << 'PY'
+        import json, re, subprocess, sys
+        def to_bytes(s):
+            s = (s or "").strip().upper().replace(" ", "")
+            m = re.match(r"([0-9]*\.?[0-9]+)([KMGTPE]I?)?B?", s)
+            if not m:
+                return 0
+            n = float(m.group(1) or 0)
+            u = (m.group(2) or "").replace("I", "")
+            mul = {"": 1, "K": 1000, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15}.get(u, 1)
+            return int(n * mul)
+        try:
+            raw = subprocess.check_output(["docker", "system", "df"], stderr=subprocess.STDOUT, text=True, timeout=18)
+        except Exception as e:
+            print("ERR=" + str(e))
+            sys.exit(1)
+        print(raw.rstrip())
+        print("---JSON---")
+        rows = []
+        for line in raw.splitlines():
+            t = line.strip()
+            if not t or t.upper().startswith("TYPE"):
+                continue
+            kept = False
+            kind = None
+            for name in ("Build Cache", "Local Volumes", "Containers", "Images"):
+                if t.startswith(name):
+                    kind = name
+                    rest = t[len(name):].split()
+                    if name == "Local Volumes":
+                        kept = True
+                    break
+            if not kind:
+                continue
+            if len(rest) < 3:
+                continue
+            size = rest[2]
+            reclaim = rest[3] if len(rest) > 3 else "0B"
+            rows.append({
+                "type": kind,
+                "size": size,
+                "reclaimable": " ".join(rest[3:]) if len(rest) > 3 else reclaim,
+                "bytes": to_bytes(reclaim),
+                "kept": kept,
+            })
+        junk = sum(r["bytes"] for r in rows if not r["kept"])
+        vols = sum(r["bytes"] for r in rows if r["kept"])
+        print(json.dumps({"junk": junk, "volumes": vols, "rows": rows}))
+        PY
+        """#
+        let result = await execAllowFail(script, timeout: 25)
+        let text = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 || text.contains("ERR=") {
+            let msg = text.split(separator: "\n").first(where: { $0.hasPrefix("ERR=") }).map { String($0.dropFirst(4)) }
+            return DockerDiskUsage(raw: msg ?? (text.isEmpty ? "Could not read Docker disk usage" : text))
+        }
+        return Self.parseDockerDiskUsage(text)
+    }
+
+    func dockerRemoveImage(_ ref: String) async throws -> String {
+        let img = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isDockerImageRef(img) else { throw RemoteError.failed("Invalid image name") }
+        let result = await execAllowFail("docker rmi '\(quoted(img))'", timeout: 60)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "Failed to remove image" : output) }
+        return output
+    }
+
+    func quoted(_ value: String) -> String {
+        value.replacingOccurrences(of: "'", with: "'\\''")
+    }
+
+    func dockerJobCommand(body: String, jobID: UUID) -> String {
+        let pidFile = "/tmp/stt-docker-\(jobID.uuidString).pid"
+        return """
+        set +e
+        pidfile='\(pidFile)'
+        cleanup() { rm -f "$pidfile"; }
+        trap cleanup EXIT
+        (
+        \(body)
+        ) &
+        echo $! > "$pidfile"
+        wait "$(cat "$pidfile")"
+        status=$?
+        exit "$status"
+        """
+    }
+
+    func dockerInterrupt(jobID: UUID) async {
+        let pidFile = "/tmp/stt-docker-\(jobID.uuidString).pid"
+        _ = await execAllowFail(
+            """
+            if [ -f '\(pidFile)' ]; then
+              pid=$(cat '\(pidFile)' 2>/dev/null || true)
+              if [ -n "$pid" ]; then
+                kill -INT -"$pid" 2>/dev/null || kill -INT "$pid" 2>/dev/null || true
+                sleep 0.3
+                kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+                sleep 0.2
+                kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+              fi
+              rm -f '\(pidFile)'
+            fi
+            """,
+            timeout: 10
+        )
+    }
+
+    func dockerSearch(query: String) async -> [DockerHubImage] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2, q.count < 80 else { return [] }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_/"))
+        guard q.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return [] }
+        let safe = q.replacingOccurrences(of: "'", with: "'\\''")
+        let result = await execAllowFail(
+            "docker search --limit 15 --format '{{.Name}}|{{.StarCount}}|{{.IsOfficial}}|{{.Description}}' '\(safe)'",
+            timeout: 20
+        )
+        guard result.status == 0 else { return [] }
+        return result.stdout
+            .split(whereSeparator: \.isNewline)
+            .compactMap { line in
+                let parts = line.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+                guard let rawName = parts.first else { return nil }
+                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return nil }
+                let stars = parts.count > 1 ? Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0 : 0
+                let officialFlag = parts.count > 2 ? parts[2].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : ""
+                let official = officialFlag == "true" || officialFlag == "[ok]" || officialFlag == "ok"
+                let description = parts.count > 3 ? parts[3].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                return DockerHubImage(name: name, description: description, stars: stars, official: official)
+            }
+    }
+
+    func dockerPull(image: String) async throws -> String {
+        let img = image.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isDockerImageRef(img) else { throw RemoteError.failed("Invalid image name") }
+        let safe = img.replacingOccurrences(of: "'", with: "'\\''")
+        let result = await execAllowFail("docker pull '\(safe)'", timeout: 300)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "docker pull failed" : output) }
+        return output
+    }
+
+    func dockerRun(
+        image: String,
+        name: String,
+        ports: [String],
+        env: [String],
+        restart: String,
+        detach: Bool,
+        extraArgs: String
+    ) async throws -> String {
+        let img = image.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isDockerImageRef(img) else { throw RemoteError.failed("Invalid image name") }
+
+        let restartValue = restart.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowedRestart = Set(["no", "always", "unless-stopped", "on-failure"])
+        if !restartValue.isEmpty && !allowedRestart.contains(restartValue) {
+            throw RemoteError.failed("Invalid restart policy")
+        }
+
+        var parts = ["docker run"]
+        if detach { parts.append("-d") }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            guard Self.isDockerName(trimmedName) else { throw RemoteError.failed("Invalid container name") }
+            parts.append("--name '\(trimmedName)'")
+        }
+        if !restartValue.isEmpty && restartValue != "no" {
+            parts.append("--restart \(restartValue)")
+        }
+        for port in ports {
+            let p = port.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty else { continue }
+            guard Self.isDockerPort(p) else { throw RemoteError.failed("Invalid port mapping: \(p)") }
+            parts.append("-p '\(p)'")
+        }
+        for pair in env {
+            let e = pair.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !e.isEmpty else { continue }
+            guard Self.isEnvPair(e) else { throw RemoteError.failed("Invalid env var: \(e)") }
+            let safe = e.replacingOccurrences(of: "'", with: "'\\''")
+            parts.append("-e '\(safe)'")
+        }
+
+        let safeImage = img.replacingOccurrences(of: "'", with: "'\\''")
+        parts.append("'\(safeImage)'")
+
+        let extra = extraArgs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !extra.isEmpty {
+            guard extra.range(of: "[;&|`$]", options: .regularExpression) == nil else {
+                throw RemoteError.failed("Command args contain unsupported characters")
+            }
+            parts.append(extra)
+        }
+
+        let result = await execAllowFail(parts.joined(separator: " "), timeout: 120)
+        let output = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(output.isEmpty ? "docker run failed" : output) }
+        return output
+    }
+
+    private static func isDockerImageRef(_ s: String) -> Bool {
+        guard !s.isEmpty, s.count < 256, !s.contains("..") else { return false }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_/:@"))
+        return s.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    func acceptsDockerImage(_ s: String) -> Bool {
+        Self.isDockerImageRef(s.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func isDockerName(_ s: String) -> Bool {
+        s.range(of: "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$", options: .regularExpression) != nil
+    }
+
+    private static func isDockerPort(_ s: String) -> Bool {
+        let allowed = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: ".:"))
+        return !s.isEmpty && s.count < 64 && s.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private static func isEnvPair(_ s: String) -> Bool {
+        guard let eq = s.firstIndex(of: "=") else { return false }
+        let key = String(s[..<eq])
+        return key.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil
+    }
+
+    func fetchPM2LogSnapshot(target: String?, lines: Int = 4000) async throws -> String {
+        let n = max(100, min(lines, 20_000))
+        let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        let rawTarget = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawTarget.isEmpty {
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+            guard rawTarget.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+                throw RemoteError.failed("Invalid PM2 process name")
+            }
+        }
+        let safe = rawTarget.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        PYTHONUNBUFFERED=1 python3 -u - '\(orig)' '\(safe)' '\(n)' << 'PY'
+        import os, re, sys
+        orig = sys.argv[1] if len(sys.argv) > 1 else ""
+        target = sys.argv[2] if len(sys.argv) > 2 else ""
+        limit = int(sys.argv[3]) if len(sys.argv) > 3 else 4000
+        homes = [os.path.expanduser("~/.pm2"), "/root/.pm2"]
+        if orig and orig != "root":
+            homes.append("/home/%s/.pm2" % orig)
+        seen = set()
+        files = []
+        name_re = re.compile(r"^(.*?)(?:-out|-error)(?:-\\d+)?\\.log$")
+        for h in homes:
+            logs = os.path.join(os.path.realpath(h), "logs")
+            if logs in seen or not os.path.isdir(logs):
+                continue
+            seen.add(logs)
+            try:
+                names = os.listdir(logs)
+            except OSError:
+                continue
+            for name in names:
+                if not name.endswith(".log"):
+                    continue
+                m = name_re.match(name)
+                if not m:
+                    continue
+                proc = m.group(1)
+                if target and proc != target and not name.startswith(target + "-"):
+                    continue
+                path = os.path.join(logs, name)
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                files.append((size, proc, path))
+        files.sort(key=lambda t: (0 if "-out" in os.path.basename(t[2]) else 1, -t[0]))
+        files = files[:16]
+        if not files:
+            print("SCTL_EMPTY=1")
+            sys.exit(2)
+        per = limit if target else max(250, limit // max(1, len(files)))
+        def tail_lines(path, n, cap=2_000_000):
+            try:
+                with open(path, "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    start = max(0, size - cap)
+                    f.seek(start)
+                    data = f.read()
+                    if start:
+                        i = data.find(b"\\n")
+                        if i != -1:
+                            data = data[i + 1:]
+                    lines = data.splitlines()[-n:]
+                    return [ln.decode("utf-8", "replace") for ln in lines]
+            except OSError:
+                return []
+        printed = 0
+        for _, proc, path in files:
+            rows = tail_lines(path, per)
+            if not rows:
+                continue
+            print("SCTL_PROC=%s" % proc)
+            print("SCTL_FILE=%s" % os.path.basename(path))
+            for row in rows:
+                print(row)
+                printed += 1
+        if printed == 0:
+            print("SCTL_EMPTY=1")
+            sys.exit(2)
+        print("SCTL_END=%d" % printed)
+        PY
+        ST=$?
+        [ $ST -eq 0 ] && exit 0
+        FOUND=0
+        for dir in "$HOME/.pm2/logs" /root/.pm2/logs /home/'\(orig)'/.pm2/logs; do
+          [ -d "$dir" ] || continue
+          for f in "$dir"/*-out*.log "$dir"/*-error*.log; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            proc=${base%-error*}
+            proc=${proc%-out*}
+            if [ -n '\(safe)' ] && [ "$proc" != '\(safe)' ]; then
+              continue
+            fi
+            echo "SCTL_PROC=$proc"
+            echo "SCTL_FILE=$base"
+            tail -n \(n) "$f" 2>/dev/null
+            FOUND=1
+          done
+        done
+        [ $FOUND -eq 1 ] && exit 0
+        export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+        [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+        if command -v pm2 >/dev/null 2>&1; then
+          echo 'SCTL_PROC=\(safe)'
+          if [ -n '\(safe)' ]; then
+            pm2 logs '\(safe)' --lines \(n) --nostream --timestamp --raw 2>/dev/null || pm2 logs '\(safe)' --lines \(n) --nostream --timestamp
+          else
+            pm2 logs --lines \(n) --nostream --timestamp --raw 2>/dev/null || pm2 logs --lines \(n) --nostream --timestamp
+          fi
+          exit 0
+        fi
+        if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+          echo 'SCTL_PROC=\(safe)'
+          if [ -n '\(safe)' ]; then
+            su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; pm2 logs '\''\(safe)'\'' --lines \(n) --nostream --timestamp'
+          else
+            su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; pm2 logs --lines \(n) --nostream --timestamp'
+          fi
+          exit $?
+        fi
+        echo "Could not read PM2 logs" >&2
+        exit 1
+        """
+        let result = await execAllowFail(script, timeout: 75)
+        let output = [result.stdout, result.stderr].joined(separator: "\n")
+        let dump = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? result.stderr
+            : result.stdout
+        if dump.contains("SCTL_PROC=") || dump.contains("[") || HTTPLogParser.looksLikeRequest(dump) {
+            return dump
+        }
+        if result.status != 0 {
+            let msg = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw RemoteError.failed(msg.isEmpty ? "Could not read PM2 logs" : msg)
+        }
+        return dump
+    }
+
+    func pm2LogsCommand(target: String?, lines: Int = 200, mode: String? = nil) -> String {
+        let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
+        let n = max(0, min(lines, 2000))
+        let modeFlag = mode == "err" ? " --err" : mode == "out" ? " --out" : ""
+        let nameArg: String
+        let suNameArg: String
+        if let target, !target.isEmpty {
+            let safe = target.replacingOccurrences(of: "'", with: "'\\''")
+            nameArg = " '\(safe)'"
+            suNameArg = " '\\''\(safe)\\''"
+        } else {
+            nameArg = ""
+            suNameArg = ""
+        }
+        return """
+        set +e
+        run_logs() {
+          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+          [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+          [ -s "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1
+          command -v pm2 >/dev/null 2>&1 || return 1
+          if command -v stdbuf >/dev/null 2>&1; then
+            exec stdbuf -oL -eL pm2 logs\(nameArg)\(modeFlag) --lines \(n) --timestamp
+          fi
+          exec pm2 logs\(nameArg)\(modeFlag) --lines \(n) --timestamp
+        }
+        run_logs
+        if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+          if command -v stdbuf >/dev/null 2>&1; then
+            exec su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; command -v pm2 >/dev/null && exec stdbuf -oL -eL pm2 logs\(suNameArg)\(modeFlag) --lines \(n) --timestamp; exit 1'
+          fi
+          exec su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; command -v pm2 >/dev/null && exec pm2 logs\(suNameArg)\(modeFlag) --lines \(n) --timestamp; exit 1'
+        fi
+        echo "pm2 not found in PATH" >&2
+        exit 1
+        """
+    }
+
+    func dockerLogsCommand(id: String, lines: Int = 200) -> String {
+        let safe = id.replacingOccurrences(of: "'", with: "'\\''")
+        let n = max(20, min(lines, 2000))
+        return "docker logs -f --tail \(n) --timestamps '\(safe)'"
+    }
+
+    func hasRunningMongo() async -> Bool {
+        let result = await execAllowFail("docker ps --format '{{.Image}} {{.Names}}'", timeout: 12)
+        guard result.status == 0 else { return false }
+        for line in result.stdout.split(separator: "\n") {
+            let hay = line.lowercased()
+            if hay.contains("mongo"), !hay.contains("express"), !hay.contains("exporter") {
+                return true
+            }
+        }
+        return false
+    }
+
+    func fetchMongoInstances() async throws -> [MongoInstance] {
+        let containers = try await fetchDocker()
+        var instances: [MongoInstance] = []
+        for c in containers where c.isMongo && c.status == "running" {
+            let env = await inspectContainerEnv(id: c.id)
+            let user = env["MONGO_INITDB_ROOT_USERNAME"]
+                ?? env["MONGODB_ROOT_USER"]
+                ?? env["MONGO_INITDB_ROOT_USER"]
+                ?? env["MONGO_USERNAME"]
+                ?? env["MONGODB_USERNAME"]
+                ?? env["MONGO_USER"]
+                ?? ""
+            let pass = env["MONGO_INITDB_ROOT_PASSWORD"]
+                ?? env["MONGODB_ROOT_PASSWORD"]
+                ?? env["MONGO_PASSWORD"]
+                ?? env["MONGODB_PASSWORD"]
+                ?? env["MONGO_PASS"]
+                ?? ""
+            instances.append(MongoInstance(
+                id: c.id,
+                name: c.name,
+                image: c.image,
+                status: c.status,
+                ports: c.ports,
+                username: user,
+                password: pass,
+                authDB: "admin"
+            ))
+        }
+        return instances
+    }
+
+    func mongoListDatabases(container: String, username: String, password: String, authDB: String) async throws -> [MongoDatabase] {
+        let js = """
+        \(Self.mongoDumpJS)
+        dump(db.adminCommand({ listDatabases: 1 }));
+        """
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        guard let map = obj as? [String: Any],
+              let arr = map["databases"] as? [[String: Any]] else {
+            throw RemoteError.parse("Could not list MongoDB databases")
+        }
+        return arr.compactMap { row in
+            let name = String(describing: row["name"] ?? "")
+            guard !name.isEmpty else { return nil }
+            return MongoDatabase(
+                name: name,
+                size: Int64(Self.jsonInt(row["sizeOnDisk"])),
+                empty: (row["empty"] as? Bool) ?? false
+            )
+        }.sorted { $0.name < $1.name }
+    }
+
+    func mongoListCollections(container: String, database: String, username: String, password: String, authDB: String) async throws -> [MongoCollection] {
+        let dbName = Self.jsString(database)
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const names = d.getCollectionNames().sort();
+        const cols = names.map(n => {
+          let count = 0;
+          try { count = d.getCollection(n).estimatedDocumentCount(); } catch (e) {}
+          return { name: n, count: count };
+        });
+        dump(cols);
+        """
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        guard let arr = obj as? [[String: Any]] else {
+            throw RemoteError.parse("Could not list collections")
+        }
+        return arr.compactMap { row in
+            let name = String(describing: row["name"] ?? "")
+            guard !name.isEmpty else { return nil }
+            return MongoCollection(name: name, count: Self.jsonInt(row["count"]))
+        }
+    }
+
+    func mongoFind(
+        container: String,
+        database: String,
+        collection: String,
+        query: String,
+        skip: Int,
+        limit: Int,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> (total: Int, docs: [MongoDocument]) {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            guard let data = q.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: data)) != nil else {
+                throw RemoteError.failed("Query must be valid JSON, e.g. {\"status\":\"active\"}")
+            }
+        }
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let qJSON = Self.jsString(q.isEmpty ? "{}" : q)
+        let lim = max(1, min(limit, 200))
+        let sk = max(0, skip)
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        const q = (typeof EJSON !== 'undefined' ? EJSON.parse : JSON.parse)("\(qJSON)");
+        let total = 0;
+        try { total = c.estimatedDocumentCount(); } catch (e) {}
+        const docs = c.find(q).sort({ _id: -1 }).skip(\(sk)).limit(\(lim)).toArray();
+        dump({ total: total, docs: docs });
+        """
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        guard let map = obj as? [String: Any] else {
+            throw RemoteError.parse("Could not read documents")
+        }
+        let total = Self.jsonInt(map["total"])
+        let rawDocs = map["docs"] as? [Any] ?? []
+        let docs: [MongoDocument] = rawDocs.enumerated().map { idx, item in
+            let pretty = Self.prettyJSON(item)
+            let objectID = Self.mongoDocID(item) ?? "doc-\(idx)"
+            return MongoDocument(id: "\(objectID)-\(idx)", objectID: objectID, pretty: pretty)
+        }
+        return (total, docs)
+    }
+
+    func mongoAggregate(
+        container: String,
+        database: String,
+        collection: String,
+        pipeline: String,
+        skip: Int,
+        limit: Int,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> (total: Int, docs: [MongoDocument]) {
+        let raw = pipeline.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = raw.isEmpty ? "[]" : raw
+        guard let data = body.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data),
+              parsed is [Any] else {
+            throw RemoteError.failed("Pipeline must be a JSON array, e.g. [{ \"$match\": {} }]")
+        }
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let pipeJSON = Self.jsString(body)
+        let lim = max(1, min(limit, 200))
+        let sk = max(0, skip)
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        const pipeline = (typeof EJSON !== 'undefined' ? EJSON.parse : JSON.parse)("\(pipeJSON)");
+        if (!Array.isArray(pipeline)) throw new Error("Pipeline must be an array");
+        const out = c.aggregate(pipeline.concat([
+          { $facet: { total: [{ $count: "n" }], docs: [{ $skip: \(sk) }, { $limit: \(lim) }] } }
+        ])).toArray();
+        const row = out[0] || { total: [], docs: [] };
+        const total = (row.total && row.total[0] && row.total[0].n) ? row.total[0].n : 0;
+        dump({ total: total, docs: row.docs || [] });
+        """
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB, timeout: 60)
+        guard let map = obj as? [String: Any] else {
+            throw RemoteError.parse("Could not run aggregation")
+        }
+        let total = Self.jsonInt(map["total"])
+        let rawDocs = map["docs"] as? [Any] ?? []
+        let docs: [MongoDocument] = rawDocs.enumerated().map { idx, item in
+            let pretty = Self.prettyJSON(item)
+            let objectID = Self.mongoDocID(item) ?? "row-\(idx)"
+            return MongoDocument(id: "\(objectID)-\(idx)", objectID: objectID, pretty: pretty)
+        }
+        return (total, docs)
+    }
+
+    func mongoCreateDatabase(
+        container: String,
+        name: String,
+        collection: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws {
+        let db = try Self.validateMongoDBName(name)
+        let col = try Self.validateMongoCollectionName(collection)
+        let dbName = Self.jsString(db)
+        let colName = Self.jsString(col)
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        try { d.createCollection("\(colName)"); }
+        catch (e) {
+          const m = String(e && e.message ? e.message : e);
+          if (m.indexOf("already exists") === -1) throw e;
+        }
+        dump({ ok: 1, db: "\(dbName)", collection: "\(colName)" });
+        """
+        _ = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+    }
+
+    func mongoCreateCollection(
+        container: String,
+        database: String,
+        name: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws {
+        let db = try Self.validateMongoDBName(database)
+        let col = try Self.validateMongoCollectionName(name)
+        let dbName = Self.jsString(db)
+        let colName = Self.jsString(col)
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        d.createCollection("\(colName)");
+        dump({ ok: 1, collection: "\(colName)" });
+        """
+        _ = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+    }
+
+    func mongoShellEval(
+        container: String,
+        database: String,
+        code: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> String {
+        let db = database.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dbName = Self.jsString(db.isEmpty ? "admin" : db)
+        let encoded = Self.jsString(code)
+        let js = """
+        \(Self.mongoDumpJS)
+        \(Self.mongoUnwrapJS)
+        db = db.getSiblingDB("\(dbName)");
+        try {
+          const __r = eval("\(encoded)");
+          dump(__sctl_unwrap(__r));
+        } catch (e) {
+          print("ERR=" + (e && e.message ? e.message : String(e)));
+        }
+        """
+        let raw = try await mongoRunJS(container: container, javascript: js, username: username, password: password, authDB: authDB, timeout: 60)
+        if raw.hasPrefix("ERR=") {
+            throw RemoteError.failed(String(raw.dropFirst(4)))
+        }
+        if let obj = try? Self.extractJSON(raw) {
+            if let s = obj as? String { return s }
+            return Self.prettyJSON(obj)
+        }
+        return raw
+    }
+
+    private func inspectContainerEnv(id: String) async -> [String: String] {
+        let safe = id.replacingOccurrences(of: "'", with: "'\\''")
+        let result = await execAllowFail("docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' '\(safe)'", timeout: 12)
+        var map: [String: String] = [:]
+        for line in result.stdout.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                map[String(parts[0])] = String(parts[1])
+            }
+        }
+        return map
+    }
+
+    private func mongoEval(
+        container: String,
+        javascript: String,
+        username: String,
+        password: String,
+        authDB: String,
+        timeout: TimeInterval = 45
+    ) async throws -> Any {
+        let raw = try await mongoRunJS(
+            container: container,
+            javascript: javascript,
+            username: username,
+            password: password,
+            authDB: authDB,
+            timeout: timeout
+        )
+        return try Self.extractJSON(raw)
+    }
+
+    private func mongoRunJS(
+        container: String,
+        javascript: String,
+        username: String,
+        password: String,
+        authDB: String,
+        timeout: TimeInterval = 45
+    ) async throws -> String {
+        let cid = container.replacingOccurrences(of: "'", with: "'\\''")
+        let user = username.replacingOccurrences(of: "'", with: "'\\''")
+        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
+        let adb = (authDB.isEmpty ? "admin" : authDB).replacingOccurrences(of: "'", with: "'\\''")
+        let jsB64 = Data(javascript.utf8).base64EncodedString()
+        let script = """
+        set +e
+        echo \(jsB64) | docker exec -i -e SCTL_MONGO_USER='\(user)' -e SCTL_MONGO_PASS='\(pass)' -e SCTL_MONGO_AUTH='\(adb)' '\(cid)' sh -c '
+          base64 -d > /tmp/sctl-mongo.js || exit 1
+          CLIENT=$(command -v mongosh || command -v mongo)
+          if [ -z "$CLIENT" ]; then
+            echo "ERR=No mongosh or mongo client inside this container"
+            exit 1
+          fi
+          if echo "$CLIENT" | grep -q mongosh; then EXTRA="--quiet --norc"; else EXTRA="--quiet"; fi
+          if [ -n "$SCTL_MONGO_USER" ]; then
+            "$CLIENT" $EXTRA -u "$SCTL_MONGO_USER" -p "$SCTL_MONGO_PASS" --authenticationDatabase "$SCTL_MONGO_AUTH" --file /tmp/sctl-mongo.js
+          else
+            "$CLIENT" $EXTRA --file /tmp/sctl-mongo.js
+          fi
+          STATUS=$?
+          rm -f /tmp/sctl-mongo.js
+          exit $STATUS
+        '
+        """
+        let result = await execAllowFail(script, timeout: timeout)
+        let combined = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 {
+            let errLine = combined.split(separator: "\n").first(where: { $0.hasPrefix("ERR=") }).map { String($0.dropFirst(4)) }
+            var msg = errLine ?? combined
+            if msg.localizedCaseInsensitiveContains("authentication failed") {
+                msg = "Authentication failed — check username, password, and auth database"
+            } else if msg.localizedCaseInsensitiveContains("No mongosh") {
+                msg = "No mongosh or mongo client inside this container"
+            } else if msg.isEmpty {
+                msg = "MongoDB command failed"
+            }
+            throw RemoteError.failed(msg)
+        }
+        if combined.hasPrefix("ERR=") {
+            let first = combined.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? combined
+            throw RemoteError.failed(String(first.dropFirst(4)))
+        }
+        return combined
+    }
+
+    private static let mongoDumpJS = """
+    function dump(x) {
+      if (typeof EJSON !== 'undefined') { print(EJSON.stringify(x)); }
+      else { print(JSON.stringify(x)); }
+    }
+    """
+
+    private static let mongoUnwrapJS = """
+    function __sctl_unwrap(r) {
+      if (typeof r === 'undefined') return { ok: 1 };
+      if (r == null) return r;
+      if (typeof r.toArray === 'function') {
+        try { return r.toArray(); } catch (e) { return r; }
+      }
+      if (typeof r.hasNext === 'function') {
+        const out = [];
+        while (r.hasNext() && out.length < 200) out.push(r.next());
+        return out;
+      }
+      if (r && typeof r.getName === 'function' && typeof r.getCollectionNames === 'function') {
+        return { db: r.getName() };
+      }
+      return r;
+    }
+    """
+
+    private static func validateMongoDBName(_ name: String) throws -> String {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { throw RemoteError.failed("Database name is required") }
+        guard t.count <= 64 else { throw RemoteError.failed("Database name is too long") }
+        let banned = CharacterSet(charactersIn: "/\\. \"$*<>:|?")
+        if t.unicodeScalars.contains(where: { banned.contains($0) }) {
+            throw RemoteError.failed("Database name contains invalid characters")
+        }
+        return t
+    }
+
+    private static func validateMongoCollectionName(_ name: String) throws -> String {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { throw RemoteError.failed("Collection name is required") }
+        if t.contains("$") || t.contains("\0") {
+            throw RemoteError.failed("Collection name contains invalid characters")
+        }
+        if t.lowercased().hasPrefix("system.") {
+            throw RemoteError.failed("Cannot create a system collection")
+        }
+        return t
+    }
+
+    private static func jsString(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "")
+    }
+
+    private static func extractJSON(_ text: String) throws -> Any {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.hasPrefix("ERR=") {
+            throw RemoteError.failed(String(raw.dropFirst(4)))
+        }
+        if let data = raw.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+            return obj
+        }
+        if let i = raw.firstIndex(of: "{"), let j = raw.lastIndex(of: "}"), i <= j {
+            let slice = String(raw[i...j])
+            if let data = slice.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) {
+                return obj
+            }
+        }
+        if let i = raw.firstIndex(of: "["), let j = raw.lastIndex(of: "]"), i <= j {
+            let slice = String(raw[i...j])
+            if let data = slice.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) {
+                return obj
+            }
+        }
+        throw RemoteError.parse(raw.isEmpty ? "Empty MongoDB response" : raw)
+    }
+
+    private static func prettyJSON(_ value: Any) -> String {
+        let opts: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys, .fragmentsAllowed]
+        if let data = try? JSONSerialization.data(withJSONObject: value, options: opts),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return String(describing: value)
+    }
+
+    private static func mongoDocID(_ value: Any) -> String? {
+        guard let map = value as? [String: Any], let oid = map["_id"] else { return nil }
+        if let s = oid as? String { return s }
+        if let nested = oid as? [String: Any] {
+            if let s = nested["$oid"] as? String { return s }
+            if let s = nested["$id"] as? String { return s }
+        }
+        return String(describing: oid)
+    }
+
+    private static func jsonInt(_ any: Any?) -> Int {
+        if let n = any as? Int { return n }
+        if let n = any as? Int64 { return Int(n) }
+        if let n = any as? Double { return Int(n) }
+        if let n = any as? NSNumber { return n.intValue }
+        if let s = any as? String { return Int(s) ?? 0 }
+        return 0
+    }
+
+    func fetchNginx() async throws -> NginxStatus {
+        let script = #"""
+        set +e
+        ver=$(nginx -v 2>&1)
+        if echo "$ver" | grep -qi 'not found\|No such'; then
+          echo 'INSTALLED=0'
+          echo 'RUNNING=0'
+          echo 'VERSION='
+          echo 'WORKERS=0'
+          echo 'CONFIG_OK='
+          echo 'CONFIG_OUT=Nginx is not installed or not in PATH'
+          exit 0
+        fi
+        echo "INSTALLED=1"
+        echo "VERSION=$(echo "$ver" | sed -n 's/.*nginx\/\([0-9.]*\).*/\1/p')"
+        workers=$(pgrep -x nginx 2>/dev/null | wc -l | tr -d ' ')
+        echo "WORKERS=$workers"
+        if [ "${workers:-0}" -gt 0 ]; then echo 'RUNNING=1'; else echo 'RUNNING=0'; fi
+        testout=$(nginx -t 2>&1; echo EXIT:$?)
+        echo "CONFIG_OUT=$(echo "$testout" | tr '\n' '|' )"
+        if echo "$testout" | grep -q 'EXIT:0'; then echo 'CONFIG_OK=1'; else echo 'CONFIG_OK=0'; fi
+        """#
+        let out = await execAllowFail(script, timeout: 12)
+        return Self.parseNginx(out.stdout + "\n" + out.stderr)
+    }
+
+    func nginxTest() async throws -> (ok: Bool, message: String) {
+        let result = await execAllowFail("nginx -t 2>&1 || sudo -n nginx -t 2>&1", timeout: 12)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (result.status == 0, msg)
+    }
+
+    func nginxReload() async throws -> String {
+        let result = await execAllowFail("nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1", timeout: 12)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Nginx reload failed" : msg) }
+        return msg.isEmpty ? "Nginx reloaded" : msg
+    }
+
+    func fetchNginxSites() async throws -> [NginxSite] {
+        let script = #"""
+        en=/etc/nginx/sites-enabled
+        av=/etc/nginx/sites-available
+        [ -d "$av" ] || av=/etc/nginx/conf.d
+        [ -d "$en" ] || en="$av"
+        echo "ENABLED_DIR=$en"
+        echo "AVAILABLE_DIR=$av"
+        echo '---ENABLED---'
+        ls -1 "$en" 2>/dev/null
+        echo '---AVAILABLE---'
+        ls -1 "$av" 2>/dev/null
+        """#
+        let out = try await exec(script, timeout: 10)
+        return Self.parseSites(out)
+    }
+
+    func readNginxSite(name: String) async throws -> (path: String, content: String) {
+        let safe = name.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        for p in /etc/nginx/sites-enabled/'\(safe)' /etc/nginx/sites-available/'\(safe)' /etc/nginx/conf.d/'\(safe)'; do
+          if [ -f "$p" ]; then echo "PATH=$p"; echo '---'; cat "$p"; exit 0; fi
+        done
+        echo 'PATH='
+        echo '---'
+        echo 'File not found'
+        exit 1
+        """
+        let result = await execAllowFail(script, timeout: 10)
+        let text = result.stdout
+        guard let range = text.range(of: "---") else {
+            throw RemoteError.failed("Could not read site \(name)")
+        }
+        let header = String(text[..<range.lowerBound])
+        let path = header.split(separator: "\n").first(where: { $0.hasPrefix("PATH=") })
+            .map { String($0.dropFirst(5)).trimmingCharacters(in: .whitespaces) } ?? ""
+        let content = String(text[range.upperBound...]).trimmingCharacters(in: .newlines)
+        if result.status != 0 { throw RemoteError.failed(content) }
+        return (path, content)
+    }
+
+    func saveNginxSite(name: String, content: String, reload: Bool) async throws -> String {
+        let safe = name.replacingOccurrences(of: "'", with: "'\\''")
+        let b64 = Data(content.utf8).base64EncodedString()
+        let script = """
+        dest=/etc/nginx/sites-available/'\(safe)'
+        [ -d /etc/nginx/sites-available ] || dest=/etc/nginx/conf.d/'\(safe)'
+        echo \(b64) | base64 -d | tee "$dest" >/dev/null 2>/tmp/sctl-tee.err || echo \(b64) | base64 -d | sudo -n tee "$dest" >/dev/null
+        nginx -t 2>&1 || sudo -n nginx -t 2>&1
+        """ + (reload ? "\nnginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1\n" : "")
+        let result = await execAllowFail(script, timeout: 20)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Save failed" : msg) }
+        return msg.isEmpty ? "Saved \(name)" : msg
+    }
+
+    func toggleNginxSite(name: String, enable: Bool) async throws -> String {
+        let safe = name.replacingOccurrences(of: "'", with: "'\\''")
+        let script = enable ? """
+        if [ -f "/etc/nginx/sites-available/'\(safe)'" ]; then
+          ln -sf "/etc/nginx/sites-available/'\(safe)'" "/etc/nginx/sites-enabled/'\(safe)'" 2>/dev/null || sudo -n ln -sf "/etc/nginx/sites-available/'\(safe)'" "/etc/nginx/sites-enabled/'\(safe)'"
+        fi
+        nginx -t 2>&1 || sudo -n nginx -t 2>&1
+        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1
+        """ : """
+        rm -f "/etc/nginx/sites-enabled/'\(safe)'" 2>/dev/null || sudo -n rm -f "/etc/nginx/sites-enabled/'\(safe)'"
+        nginx -t 2>&1 || sudo -n nginx -t 2>&1
+        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1
+        """
+        let result = await execAllowFail(script, timeout: 15)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Failed to toggle site" : msg) }
+        return enable ? "Enabled \(name)" : "Disabled \(name)"
+    }
+
+    func deleteNginxSite(name: String) async throws -> String {
+        let safe = name.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        rm -f "/etc/nginx/sites-enabled/'\(safe)'" "/etc/nginx/sites-available/'\(safe)'" "/etc/nginx/conf.d/'\(safe)'" 2>/dev/null || sudo -n rm -f "/etc/nginx/sites-enabled/'\(safe)'" "/etc/nginx/sites-available/'\(safe)'" "/etc/nginx/conf.d/'\(safe)'"
+        nginx -t 2>&1 || sudo -n nginx -t 2>&1
+        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1
+        """
+        let result = await execAllowFail(script, timeout: 15)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Failed to delete site" : msg) }
+        return "Deleted site \(name)"
+    }
+
+    func issueNginxSSL(domain: String, email: String) async throws -> String {
+        let safeDom = domain.replacingOccurrences(of: "'", with: "'\\''")
+        let safeMail = email.replacingOccurrences(of: "'", with: "'\\''")
+        let mailFlag = safeMail.isEmpty ? "--register-unsafely-without-email" : "-m '\(safeMail)'"
+        let script = """
+        certbot --nginx -d '\(safeDom)' \(mailFlag) --non-interactive --agree-tos 2>&1 || sudo -n certbot --nginx -d '\(safeDom)' \(mailFlag) --non-interactive --agree-tos 2>&1
+        """
+        let result = await execAllowFail(script, timeout: 60)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Certbot execution failed" : msg) }
+        return msg
+    }
+
+    func fetchNginxLogs(lines: Int = 100) async throws -> (access: String, error: String) {
+        let script = """
+        echo "===ACCESS==="
+        tail -n \(lines) /var/log/nginx/access.log 2>/dev/null || sudo -n tail -n \(lines) /var/log/nginx/access.log 2>/dev/null
+        echo "===ERROR==="
+        tail -n \(lines) /var/log/nginx/error.log 2>/dev/null || sudo -n tail -n \(lines) /var/log/nginx/error.log 2>/dev/null
+        """
+        let result = await execAllowFail(script, timeout: 10)
+        let text = result.stdout
+        let accessPart = text.components(separatedBy: "===ERROR===").first?.replacingOccurrences(of: "===ACCESS===", with: "").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let errorPart = text.components(separatedBy: "===ERROR===").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (accessPart, errorPart)
+    }
+
+    func browseProjects(root: String, path: String) async throws -> (parent: String?, entries: [ProjectEntry]) {
+        let rootSafe = root.replacingOccurrences(of: "'", with: "'\\''")
+        let pathSafe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        ROOT='\(rootSafe)'
+        REL='\(pathSafe)'
+        ROOT=${ROOT%/}
+        if [ -n "$REL" ]; then DIR="$ROOT/$REL"; else DIR="$ROOT"; fi
+        if [ ! -d "$DIR" ]; then echo 'ERR=not a directory'; exit 1; fi
+        echo "DIR=$DIR"
+        echo "REL=$REL"
+        python3 - "$DIR" "$REL" "$ROOT" << 'PY'
+        import os, sys, json, subprocess
+        dirpath, rel, root = sys.argv[1], sys.argv[2], sys.argv[3]
+        skip = {"node_modules",".git","dist","build","vendor",".next","coverage","__pycache__",".cache","tmp","temp","logs",".turbo",".venv","venv","serverLogs"}
+        def git(cmd, cwd):
+            try:
+                return subprocess.check_output(["git","-C",cwd]+cmd, stderr=subprocess.DEVNULL, timeout=4, text=True).strip()
+            except Exception:
+                return ""
+        def detect_stack(p):
+            pkgp = os.path.join(p, "package.json")
+            compose = any(os.path.isfile(os.path.join(p, f)) for f in ("docker-compose.yml","docker-compose.yaml","compose.yml","compose.yaml"))
+            if not os.path.isfile(pkgp):
+                if compose: return "docker", "docker"
+                if os.path.isfile(os.path.join(p,"index.html")) or os.path.isfile(os.path.join(p,"dist","index.html")):
+                    return "static", "static"
+                return "unknown", "static"
+            try:
+                pkg = json.load(open(pkgp))
+            except Exception:
+                return "node", "pm2"
+            deps = {}
+            deps.update(pkg.get("dependencies") or {})
+            deps.update(pkg.get("devDependencies") or {})
+            scripts = pkg.get("scripts") or {}
+            build = str(scripts.get("build") or "")
+            has_server = any(k in deps for k in ("express","fastify","koa","hapi","moleculer"))
+            if "next" in deps: return "next", "pm2"
+            if "@nestjs/core" in deps: return "nestjs", "pm2"
+            if "vite" in deps or "@vitejs/plugin-react" in deps or "react-scripts" in deps or "vite" in build or "vite" in str(scripts.get("dev") or ""):
+                return "react", "static"
+            if (any(k in deps for k in ("react","react-dom","vue","svelte")) and not has_server):
+                return "react", "static"
+            if has_server: return "node", "pm2"
+            if any(k in deps for k in ("react","react-dom","vue","svelte")): return "react", "static"
+            if scripts.get("start") and (scripts.get("build") or scripts.get("start:prod")): return "node", "pm2"
+            if scripts.get("build") and not scripts.get("start"): return "react", "static"
+            return "node", "pm2"
+        SETTINGS = {}
+        try:
+            sp = "/var/www/serverLogs/projects.json"
+            if os.path.isfile(sp):
+                SETTINGS = json.load(open(sp)) or {}
+        except Exception:
+            SETTINGS = {}
+        if not isinstance(SETTINGS, dict):
+            SETTINGS = {}
+        entries = []
+        try:
+            names = sorted(os.listdir(dirpath))
+        except Exception as e:
+            print(json.dumps({"error": str(e)}))
+            sys.exit(1)
+        for name in names:
+            if name.startswith('.') and name != '.git':
+                continue
+            p = os.path.join(dirpath, name)
+            if not os.path.isdir(p):
+                continue
+            rel_p = name if not rel else rel.rstrip('/') + '/' + name
+            gid = rel_p.replace('/', '--')
+            gitdir = os.path.join(p, '.git')
+            is_git = os.path.isdir(gitdir) or os.path.isfile(gitdir)
+            pkgp = os.path.join(p, "package.json")
+            compose = any(os.path.isfile(os.path.join(p, f)) for f in ("docker-compose.yml","docker-compose.yaml","compose.yml","compose.yaml"))
+            stt_file = os.path.join(p, ".stt-project.json")
+            local_meta = {}
+            if os.path.isfile(stt_file):
+                try:
+                    local_meta = json.load(open(stt_file)) or {}
+                except Exception:
+                    local_meta = {}
+            settings = dict(SETTINGS.get(gid) or SETTINGS.get(name) or {})
+            if isinstance(local_meta, dict):
+                settings.update(local_meta)
+
+            is_project = is_git or os.path.isfile(pkgp) or compose or bool(settings) or os.path.isfile(stt_file)
+
+            if is_project:
+                branch = git(["rev-parse","--abbrev-ref","HEAD"], p) if is_git else ""
+                remote = git(["config","--get","remote.origin.url"], p) if is_git else ""
+                stack, typ = detect_stack(p)
+                if settings.get("runtime") in ("pm2","docker"):
+                    typ = settings["runtime"]
+                pm2_target = settings.get("pm2Target") or ""
+                updated_at = git(["log","-1","--format=%cI"], p) if is_git else settings.get("updatedAt") or ""
+                entries.append({"id": gid, "name": name, "kind": "project", "type": typ, "stack": stack, "path": p, "relativePath": rel_p, "branch": branch, "remote": remote, "status": "unknown", "childCount": 0, "pm2Target": pm2_target, "updatedAt": updated_at})
+            else:
+                try:
+                    child = len([x for x in os.listdir(p) if os.path.isdir(os.path.join(p, x)) and x not in skip])
+                except Exception:
+                    child = 0
+                entries.append({"id": gid, "name": name, "kind": "folder", "type": "folder", "path": p, "relativePath": rel_p, "branch": "", "remote": "", "status": "running", "childCount": child})
+        print(json.dumps(entries))
+        PY
+        """
+        let result = await execAllowFail(script, timeout: 20)
+        if result.status != 0 {
+            throw RemoteError.failed([result.stderr, result.stdout].joined(separator: "\n"))
+        }
+        let jsonLine = result.stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") })
+            .map(String.init) ?? result.stdout
+        guard let data = jsonLine.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw RemoteError.parse("Could not list projects")
+        }
+        let parent: String?
+        if path.isEmpty {
+            parent = nil
+        } else if let r = path.lastIndex(of: "/") {
+            parent = String(path[..<r])
+        } else {
+            parent = ""
+        }
+        let entries: [ProjectEntry] = arr.map { row in
+            ProjectEntry(
+                id: String(describing: row["id"] ?? ""),
+                name: String(describing: row["name"] ?? ""),
+                kind: String(describing: row["kind"] ?? "folder"),
+                type: String(describing: row["type"] ?? "folder"),
+                path: String(describing: row["path"] ?? ""),
+                relativePath: String(describing: row["relativePath"] ?? ""),
+                branch: (row["branch"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                remote: (row["remote"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                status: String(describing: row["status"] ?? "unknown"),
+                childCount: (row["childCount"] as? Int) ?? Int(String(describing: row["childCount"] ?? "0")) ?? 0,
+                stack: String(describing: row["stack"] ?? "unknown"),
+                pm2Target: (row["pm2Target"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                updatedAt: (row["updatedAt"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            )
+        }
+        return (parent, entries)
+    }
+
+    func saveProjectMeta(id: String, path: String? = nil, pm2Target: String?, runtime: String?) async throws {
+        let idSafe = id.replacingOccurrences(of: "'", with: "'\\''")
+        let pathSafe = (path ?? "").replacingOccurrences(of: "'", with: "'\\''")
+        let pm2 = (pm2Target ?? "").replacingOccurrences(of: "'", with: "'\\''")
+        let rt = (runtime ?? "").replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        mkdir -p /var/www/serverLogs
+        python3 - '\(idSafe)' '\(pm2)' '\(rt)' '\(pathSafe)' <<'PY'
+        import json, os, sys, datetime
+        pid, tgt, rt, proj_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else ""
+        p = "/var/www/serverLogs/projects.json"
+        data = {}
+        if os.path.isfile(p):
+            try:
+                data = json.load(open(p))
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        row = data.get(pid) or {}
+        if tgt:
+            row["pm2Target"] = tgt
+        if rt:
+            row["runtime"] = rt
+        now_iso = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        row["updatedAt"] = now_iso
+        data[pid] = row
+        folder_name = pid.split("--")[-1]
+        if folder_name and folder_name != pid:
+            data[folder_name] = row
+        try:
+            open(p, "w").write(json.dumps(data, indent=2) + "\n")
+        except Exception as e:
+            sys.stderr.write("Failed writing central projects.json: " + str(e) + "\n")
+
+        if proj_path and os.path.isdir(proj_path):
+            stt_p = os.path.join(proj_path, ".stt-project.json")
+            lmeta = {}
+            if os.path.isfile(stt_p):
+                try:
+                    lmeta = json.load(open(stt_p)) or {}
+                except Exception:
+                    lmeta = {}
+            if tgt:
+                lmeta["pm2Target"] = tgt
+            if rt:
+                lmeta["runtime"] = rt
+            lmeta["updatedAt"] = now_iso
+            try:
+                open(stt_p, "w").write(json.dumps(lmeta, indent=2) + "\n")
+            except Exception as e:
+                sys.stderr.write("Failed writing local .stt-project.json: " + str(e) + "\n")
+        print("ok")
+        PY
+        """
+        let result = await execAllowFail(script, timeout: 15)
+        if result.status != 0 {
+            throw RemoteError.failed({
+                let m = [result.stderr, result.stdout].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                return m.isEmpty ? "Could not save project metadata" : m
+            }())
+        }
+    }
+
+    func deleteProject(path: String, id: String, projectsRoot: String) async throws {
+        let rootSafe = projectsRoot.replacingOccurrences(of: "'", with: "'\\''")
+        let pathSafe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let idSafe = id.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        python3 - '\(rootSafe)' '\(pathSafe)' '\(idSafe)' <<'PY'
+        import json, os, shutil, sys
+        root, path, pid = sys.argv[1], sys.argv[2], sys.argv[3]
+        root = os.path.realpath(root)
+        path = os.path.realpath(path)
+        unsafe = {"/", "/var", "/home", "/usr", "/etc", "/opt", "/root", "/bin", "/sbin", "/lib", "/boot", "/dev", "/proc", "/sys", "/tmp"}
+        if not root or root in unsafe:
+            print("Refusing to delete from an unsafe projects root")
+            sys.exit(1)
+        try:
+            inside = os.path.commonpath([root, path]) == root
+        except ValueError:
+            inside = False
+        if not inside or path == root:
+            print("Path is outside the projects root" if path != root else "Refusing to delete the projects root")
+            sys.exit(1)
+        if not os.path.isdir(path):
+            print("Not a directory: " + path)
+            sys.exit(1)
+        shutil.rmtree(path)
+        print("removed " + path)
+        meta = "/var/www/serverLogs/projects.json"
+        if os.path.isfile(meta):
+            try:
+                data = json.load(open(meta))
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                data.pop(pid, None)
+                name = os.path.basename(path)
+                data.pop(name, None)
+                open(meta, "w").write(json.dumps(data, indent=2) + "\n")
+                print("cleared project meta")
+        PY
+        """
+        let result = await execAllowFail(script, timeout: 60)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Could not delete project" : msg) }
+    }
+
+    func readTextFile(_ path: String, maxBytes: Int = 800_000) async throws -> String {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let result = await execAllowFail(
+            "python3 -c 'import sys; p=sys.argv[1]; n=int(sys.argv[2]); sys.stdout.write(open(p,\"rb\").read()[:n].decode(\"utf-8\",\"replace\"))' '\(safe)' '\(maxBytes)'",
+            timeout: 20
+        )
+        if result.status != 0 {
+            throw RemoteError.failed(result.stderr.isEmpty ? "Could not read file" : result.stderr)
+        }
+        return result.stdout
+    }
+
+    func writeTextFile(_ path: String, content: String) async throws {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let b64 = Data(content.utf8).base64EncodedString()
+        let result = await execAllowFail("echo \(b64) | base64 -d > '\(safe)'", timeout: 20)
+        if result.status != 0 {
+            throw RemoteError.failed(result.stderr.isEmpty ? "Could not write file" : result.stderr)
+        }
+    }
+
+    func gitPullCommand(path: String, githubToken: String? = nil) -> String {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        return """
+        set +e
+        cd '\(safe)' || exit 1
+        \(Self.gitPrelude(token: githubToken))
+        echo "== git pull =="
+        echo "path: $(pwd)"
+        do_git_pull
+        ST=$?
+        if [ $ST -ne 0 ]; then
+          echo "git pull failed (exit $ST)"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "If this is a private repo, add a GitHub token in Settings."
+          fi
+        fi
+        exit $ST
+        """
+    }
+
+    func gitPushCommand(path: String, githubToken: String? = nil) -> String {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        return """
+        set +e
+        cd '\(safe)' || exit 1
+        \(Self.gitPrelude(token: githubToken))
+        echo "== git push =="
+        echo "path: $(pwd)"
+        do_git_push
+        ST=$?
+        if [ $ST -ne 0 ]; then
+          echo "git push failed (exit $ST)"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "If this is a private repo, add a GitHub token in Settings."
+          fi
+        fi
+        exit $ST
+        """
+    }
+
+    func deployCommand(path: String, stack: String, pm2Target: String?, githubToken: String? = nil) -> String {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let st = stack.lowercased()
+        let needsBuild = st == "react" || st == "next" || st == "static"
+        let maybeBuild = st == "node" || st == "nestjs"
+        let needsPm2 = st == "next" || st == "node" || st == "nestjs"
+        let pm2 = (pm2Target ?? "").replacingOccurrences(of: "'", with: "'\\''")
+
+        var script = """
+        set +e
+        cd '\(safe)' || exit 1
+        \(Self.gitPrelude(token: githubToken))
+        echo "== git pull =="
+        echo "path: $(pwd)"
+        echo "stack: \(st)"
+        PKG_BEFORE=$(pkg_fingerprint)
+        do_git_pull
+        ST=$?
+        if [ $ST -ne 0 ]; then
+          echo "git pull failed (exit $ST)"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "If this is a private repo, add a GitHub token in Settings."
+          fi
+          exit $ST
+        fi
+        PKG_AFTER=$(pkg_fingerprint)
+        if [ -f package.json ]; then
+          if [ "$PKG_BEFORE" != "$PKG_AFTER" ]; then
+            echo "== npm install =="
+            run_live npm install --no-audit --no-fund
+            ST=$?
+            [ $ST -eq 0 ] || exit $ST
+          else
+            echo "== npm install == skipped (lockfile unchanged)"
+          fi
+        fi
+        """
+
+        if needsBuild || maybeBuild {
+            script.appendBash("""
+            if grep -q '"build"' package.json 2>/dev/null; then
+              echo "== npm run build =="
+              run_live npm run build
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+            else
+              echo "== npm run build == skipped (no build script)"
+            fi
+            """)
+        }
+
+        if needsPm2 {
+            if pm2.isEmpty {
+                script.appendBash("""
+                echo "NEEDS_PM2_TARGET=1"
+                echo "No PM2 process linked. Choose one — it will be saved in /var/www/serverLogs."
+                exit 78
+                """)
+            } else {
+                script.appendBash("""
+                echo "== pm2 restart \(pm2) =="
+                run_pm2 restart '\(pm2)' --update-env
+                ST=$?
+                [ $ST -eq 0 ] || exit $ST
+                """)
+            }
+        }
+
+        script += "\necho DONE\n"
+        return script
+    }
+
+    func checkGitConflicts(path: String) async throws -> MergeConflictInfo {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        cd '\(safe)' || exit 1
+        conflicts=$(git diff --name-only --diff-filter=U 2>/dev/null)
+        status=$(git status --porcelain 2>/dev/null)
+        is_merge=$(test -f .git/MERGE_HEAD && echo "yes" || echo "no")
+        echo "MERGE_STATE=$is_merge"
+        echo "=== CONFLICT_FILES ==="
+        echo "$conflicts"
+        echo "=== RAW_STATUS ==="
+        echo "$status"
+        """
+        let res = await execAllowFail(script, timeout: 15)
+        let out = res.stdout + "\n" + res.stderr
+        var files: [String] = []
+        var inFiles = false
+        for line in out.split(separator: "\n") {
+            if line == "=== CONFLICT_FILES ===" { inFiles = true; continue }
+            if line == "=== RAW_STATUS ===" { inFiles = false; continue }
+            if inFiles {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { files.append(trimmed) }
+            }
+        }
+        let hasMergeState = out.contains("MERGE_STATE=yes") || !files.isEmpty
+        return MergeConflictInfo(hasConflicts: hasMergeState, conflictedFiles: files, rawOutput: out)
+    }
+
+    func resolveGitConflict(path: String, strategy: ConflictStrategy) async throws -> String {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script: String
+        switch strategy {
+        case .acceptTheirs:
+            script = """
+            set +e
+            cd '\(safe)' || exit 1
+            git checkout --theirs .
+            git add -A
+            git commit -m "Resolved merge conflicts (accepted remote theirs)" 2>&1
+            exit $?
+            """
+        case .acceptOurs:
+            script = """
+            set +e
+            cd '\(safe)' || exit 1
+            git checkout --ours .
+            git add -A
+            git commit -m "Resolved merge conflicts (accepted local ours)" 2>&1
+            exit $?
+            """
+        case .stashAndPull:
+            script = """
+            set +e
+            cd '\(safe)' || exit 1
+            git merge --abort 2>/dev/null
+            git stash 2>&1
+            git pull --ff-only 2>&1
+            git stash pop 2>&1
+            exit $?
+            """
+        case .abort:
+            script = """
+            set +e
+            cd '\(safe)' || exit 1
+            git merge --abort 2>&1
+            exit $?
+            """
+        }
+        let res = await execAllowFail(script, timeout: 30)
+        let msg = [res.stdout, res.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if res.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Failed to resolve merge conflict" : msg) }
+        return msg
+    }
+
+    func fetchGitCommitHistory(path: String, limit: Int = 15) async throws -> [GitCommit] {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        cd '\(safe)' || exit 1
+        git log -n \(limit) --format='%H|%h|%an|%cr|%s' 2>/dev/null
+        """
+        let res = await execAllowFail(script, timeout: 15)
+        guard res.status == 0 else { return [] }
+        let headScript = "cd '\(safe)' && git rev-parse HEAD 2>/dev/null"
+        let headRes = await execAllowFail(headScript, timeout: 10)
+        let currentHead = headRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var commits: [GitCommit] = []
+        for line in res.stdout.split(separator: "\n") {
+            let parts = line.split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+            if parts.count >= 5 {
+                let fullHash = parts[0]
+                commits.append(GitCommit(
+                    hash: fullHash,
+                    shortHash: parts[1],
+                    author: parts[2],
+                    date: parts[3],
+                    message: parts[4],
+                    isHEAD: fullHash == currentHead
+                ))
+            }
+        }
+        return commits
+    }
+
+    func rollbackDeployCommand(path: String, targetCommit: String, stack: String, pm2Target: String?, githubToken: String? = nil) -> String {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let safeCommit = targetCommit.replacingOccurrences(of: "'", with: "'\\''")
+        let st = stack.lowercased()
+        let needsBuild = st == "react" || st == "next" || st == "static"
+        let maybeBuild = st == "node" || st == "nestjs"
+        let needsPm2 = st == "next" || st == "node" || st == "nestjs"
+        let pm2 = (pm2Target ?? "").replacingOccurrences(of: "'", with: "'\\''")
+
+        var script = """
+        set +e
+        cd '\(safe)' || exit 1
+        \(Self.gitPrelude(token: githubToken))
+        echo "== Rollback Deployment =="
+        echo "path: $(pwd)"
+        echo "rolling back to commit: \(safeCommit)"
+        git reset --hard '\(safeCommit)'
+        ST=$?
+        if [ $ST -ne 0 ]; then
+          echo "git reset failed (exit $ST)"
+          exit $ST
+        fi
+        if [ -f package.json ]; then
+          echo "== npm install =="
+          run_live npm install --no-audit --no-fund
+          ST=$?
+          [ $ST -eq 0 ] || exit $ST
+        fi
+        """
+
+        if needsBuild || maybeBuild {
+            script.appendBash("""
+            if grep -q '"build"' package.json 2>/dev/null; then
+              echo "== npm run build =="
+              run_live npm run build
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+            fi
+            """)
+        }
+
+        if needsPm2 && !pm2.isEmpty {
+            script.appendBash("""
+            echo "== pm2 restart \(pm2) =="
+            run_pm2 restart '\(pm2)' --update-env
+            ST=$?
+            [ $ST -eq 0 ] || exit $ST
+            """)
+        }
+
+        script += "\necho ROLLBACK COMPLETE\n"
+        return script
+    }
+
+    func fetchContainerCrashLogs(id: String, type: String) async -> ContainerCrashDiagnostic {
+        let safe = id.replacingOccurrences(of: "'", with: "'\\''")
+        var logs = ""
+        var status = "unknown"
+        var restarts = 0
+
+        if type == "docker" {
+            let logRes = await execAllowFail("docker logs --tail 100 '\(safe)' 2>&1", timeout: 15)
+            logs = logRes.stdout + "\n" + logRes.stderr
+            let inspRes = await execAllowFail("docker inspect --format '{{.State.Status}}|{{.RestartCount}}' '\(safe)' 2>/dev/null", timeout: 10)
+            let parts = inspRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|")
+            if parts.count >= 1 { status = String(parts[0]) }
+            if parts.count >= 2 { restarts = Int(parts[1]) ?? 0 }
+        } else {
+            let logRes = await execAllowFail("pm2 logs '\(safe)' --err --lines 100 --nostream 2>&1", timeout: 15)
+            logs = logRes.stdout + "\n" + logRes.stderr
+            if logs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let allLogs = await execAllowFail("pm2 logs '\(safe)' --lines 100 --nostream 2>&1", timeout: 15)
+                logs = allLogs.stdout + "\n" + allLogs.stderr
+            }
+            if let pm2List = try? await fetchPM2(), let proc = pm2List.first(where: { $0.name == id || String($0.id) == id }) {
+                status = proc.status
+                restarts = proc.restarts
+            }
+        }
+
+        return BuildDiagnostics.analyzeContainerCrash(name: id, type: type, status: status, restarts: restarts, logs: logs)
+    }
+
+    func cloneProjectCommand(
+        parent: String,
+        folder: String,
+        url: String,
+        githubToken: String? = nil,
+        envContent: String = "",
+        runtime: String,
+        projectId: String,
+        pm2Name: String? = nil,
+        pm2Start: String? = nil
+    ) -> String {
+        let parentSafe = parent.replacingOccurrences(of: "'", with: "'\\''")
+        let folderSafe = folder.replacingOccurrences(of: "'", with: "'\\''")
+        let urlSafe = url.replacingOccurrences(of: "'", with: "'\\''")
+        let idSafe = projectId.replacingOccurrences(of: "'", with: "'\\''")
+        let rt = runtime.lowercased() == "docker" ? "docker" : "pm2"
+        let name = (pm2Name?.isEmpty == false ? pm2Name! : folder)
+            .replacingOccurrences(of: "'", with: "'\\''")
+        let startRaw = (pm2Start ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let startSafe = startRaw.range(of: #"[;&|`$<>\\]"#, options: .regularExpression) == nil
+            ? startRaw.replacingOccurrences(of: "'", with: "'\\''")
+            : ""
+        let envB64 = Data(envContent.utf8).base64EncodedString()
+
+        var script = """
+        set +e
+        PARENT='\(parentSafe)'
+        FOLDER='\(folderSafe)'
+        URL='\(urlSafe)'
+        DEST="$PARENT/$FOLDER"
+        \(Self.gitPrelude(token: githubToken))
+        echo "== git clone =="
+        echo "remote: $(sanitize_remote "$URL")"
+        echo "dest: $DEST"
+        if [ -z "$FOLDER" ] || [ "$FOLDER" = "." ] || [ "$FOLDER" = ".." ]; then
+          echo "Invalid folder name"
+          exit 1
+        fi
+        if [ -e "$DEST" ]; then
+          echo "Destination already exists: $DEST"
+          exit 1
+        fi
+        mkdir -p "$PARENT" || exit 1
+        cd "$PARENT" || exit 1
+        AUTH=$(auth_url "$URL")
+        git -c safe.directory='*' clone -- "$AUTH" "$FOLDER" 2>&1 | redact_line
+        ST=$?
+        if [ $ST -ne 0 ]; then
+          echo "git clone failed (exit $ST)"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "If this is a private repo, add a GitHub token on the Token step."
+          fi
+          rm -rf "$DEST"
+          exit $ST
+        fi
+        git -C "$DEST" -c safe.directory="$DEST" remote set-url origin "$(sanitize_remote "$URL")" >/dev/null 2>&1
+        cd "$DEST" || exit 1
+        echo "cloned: $(pwd)"
+        """
+
+        if !envContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            script.appendBash("""
+            echo "== write .env =="
+            echo \(envB64) | base64 -d > "$DEST/.env"
+            echo "wrote $DEST/.env"
+            """)
+        }
+
+        if rt == "docker" {
+            script.appendBash("""
+            echo "== runtime: docker =="
+            if [ -f docker-compose.yml ] || [ -f docker-compose.yaml ] || [ -f compose.yml ] || [ -f compose.yaml ]; then
+              echo "== docker compose up =="
+              if command -v docker >/dev/null 2>&1; then
+                run_live docker compose -p '$folderSafe' up -d --build 2>&1 || run_live docker-compose -p '$folderSafe' up -d --build 2>&1
+                ST=$?
+                [ $ST -eq 0 ] || exit $ST
+              else
+                echo "Docker is not installed or not in PATH"
+                exit 1
+              fi
+            elif [ -f Dockerfile ]; then
+              echo "== docker build =="
+              run_live docker build -t '$folderSafe' .
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+              echo "== docker run =="
+              ENVFILE=""
+              [ -f .env ] && ENVFILE="--env-file .env"
+              run_live docker run -d --name '$folderSafe' --restart unless-stopped $ENVFILE '$folderSafe'
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+            else
+              echo "No docker-compose or Dockerfile found — repo cloned. Start a container from the Docker tab."
+            fi
+            """)
+        } else {
+            script.appendBash("""
+            echo "== runtime: pm2 =="
+            if [ -f package.json ]; then
+              echo "== npm install =="
+              run_live npm install --no-audit --no-fund
+              ST=$?
+              [ $ST -eq 0 ] || exit $ST
+              if grep -q '"build"' package.json 2>/dev/null; then
+                echo "== npm run build =="
+                run_live npm run build
+                ST=$?
+                [ $ST -eq 0 ] || exit $ST
+              fi
+            fi
+            """)
+            if !startSafe.isEmpty {
+                let parts = startRaw.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                let launch: String
+                if let first = parts.first, ["npm", "yarn", "pnpm", "node", "bun"].contains(first), parts.count > 1 {
+                    let rest = parts.dropFirst().map { $0.replacingOccurrences(of: "'", with: "'\\''") }.joined(separator: " ")
+                    launch = "run_pm2 start \(first) --name '\(name)' -- \(rest)"
+                } else {
+                    launch = "run_pm2 start '\(startSafe)' --name '\(name)'"
+                }
+                script.appendBash("""
+                echo "== pm2 start \(startSafe) =="
+                \(launch)
+                ST=$?
+                [ $ST -eq 0 ] || exit $ST
+                """)
+            } else {
+                script.appendBash("""
+                if [ -f ecosystem.config.js ] || [ -f ecosystem.config.cjs ] || [ -f ecosystem.config.mjs ]; then
+                  ECO=$(ls ecosystem.config.js ecosystem.config.cjs ecosystem.config.mjs 2>/dev/null | head -n 1)
+                  echo "== pm2 start $ECO =="
+                  run_pm2 start "$ECO"
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                elif [ -f package.json ] && grep -q '"start"' package.json; then
+                  echo "== pm2 start npm --name \(name) -- start =="
+                  run_pm2 start npm --name '\(name)' -- start
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                elif [ -f dist/main.js ]; then
+                  echo "== pm2 start dist/main.js =="
+                  run_pm2 start dist/main.js --name '\(name)'
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                elif [ -f server.js ]; then
+                  echo "== pm2 start server.js =="
+                  run_pm2 start server.js --name '\(name)'
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                elif [ -f index.js ]; then
+                  echo "== pm2 start index.js =="
+                  run_pm2 start index.js --name '\(name)'
+                  ST=$?
+                  [ $ST -eq 0 ] || exit $ST
+                else
+                  echo "Cloned. No start script found — assign PM2 from the project page."
+                fi
+                """)
+            }
+        }
+
+        script.appendBash("""
+        python3 - '\(idSafe)' '\(rt == "pm2" ? name : "")' '\(rt)' <<'PY'
+        import json, os, sys, datetime
+        pid, tgt, rt = sys.argv[1], sys.argv[2], sys.argv[3]
+        os.makedirs("/var/www/serverLogs", exist_ok=True)
+        p = "/var/www/serverLogs/projects.json"
+        data = {}
+        if os.path.isfile(p):
+            try:
+                data = json.load(open(p))
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        row = data.get(pid) or {}
+        if tgt:
+            row["pm2Target"] = tgt
+        if rt:
+            row["runtime"] = rt
+        row["updatedAt"] = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        data[pid] = row
+        open(p, "w").write(json.dumps(data, indent=2) + "\n")
+        print("saved project meta")
+        PY
+        echo DONE
+        """)
+        return script
+    }
+
+    func gitPull(path: String, githubToken: String? = nil) async throws -> String {
+        let result = await execAllowFail(gitPullCommand(path: path, githubToken: githubToken), timeout: 90)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "git pull failed" : msg) }
+        return msg
+    }
+
+    func gitPush(path: String, githubToken: String? = nil) async throws -> String {
+        let result = await execAllowFail(gitPushCommand(path: path, githubToken: githubToken), timeout: 90)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "git push failed" : msg) }
+        return msg
+    }
+
+    func deploy(path: String, stack: String, pm2Target: String?, githubToken: String? = nil) async throws -> String {
+        let result = await execAllowFail(deployCommand(path: path, stack: stack, pm2Target: pm2Target, githubToken: githubToken), timeout: 240)
+        let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Deploy failed" : msg) }
+        return msg
+    }
+
+    /// GitHub PAT as a one-shot pull/push URL (same as the web dashboard). Never written into origin.
+    private static func gitPrelude(token: String?) -> String {
+        let tokenSafe = (token ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "'", with: "'\\''")
+        return """
+        set -o pipefail
+        export GIT_TERMINAL_PROMPT=0
+        export GIT_ASKPASS=echo
+        export GIT_FLUSH=1
+        export PYTHONUNBUFFERED=1
+        export npm_config_progress=false
+        export GH_TOKEN='\(tokenSafe)'
+        if [ -n "$GH_TOKEN" ]; then
+          export GITHUB_TOKEN="$GH_TOKEN"
+          export NODE_AUTH_TOKEN="$GH_TOKEN"
+        fi
+        export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+        [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+        redact_line() {
+          python3 -u -c 'import os,sys; tok=os.environ.get("GH_TOKEN") or ""; exec("for line in sys.stdin:\\n    sys.stdout.write(line.replace(tok, chr(42)*3) if tok else line)\\n    sys.stdout.flush()")'
+        }
+        sanitize_remote() {
+          python3 -c 'import re,sys; s=sys.argv[1]; s=re.sub(r"https://[^/@]+@","https://",s); print(s)' "$1"
+        }
+        auth_url() {
+          python3 -c 'import os,re,sys; from urllib.parse import urlparse; url=sys.argv[1]; tok=os.environ.get("GH_TOKEN") or ""; https=url.strip(); m=re.match(r"^git@([^:]+):(.+)$", https); https=("https://%s/%s"%(m.group(1), m.group(2).lstrip("/"))) if m else https; p=urlparse(https); host=p.hostname or ""; path=p.path or ""; print(("https://x-access-token:%s@%s%s"%(tok, host, path)) if (tok and host) else url)' "$1"
+        }
+        run_live() {
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@"
+          else
+            "$@"
+          fi
+        }
+        gitx() {
+          run_live git -c safe.directory="$(pwd)" -c safe.directory='*' "$@"
+        }
+        pkg_fingerprint() {
+          python3 -c 'import hashlib,os; h=hashlib.sha256(); [h.update(open(f,"rb").read() if os.path.isfile(f) else b"-") for f in ("package.json","package-lock.json","yarn.lock","pnpm-lock.yaml")]; print(h.hexdigest())'
+        }
+        run_pm2() {
+          command -v pm2 >/dev/null 2>&1 && pm2 "$@" && return 0
+          return 1
+        }
+        do_git_pull() {
+          if ! gitx rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "Not a git repository"
+            return 1
+          fi
+          BRANCH=$(gitx rev-parse --abbrev-ref HEAD)
+          ORIGIN=$(gitx remote get-url origin 2>/dev/null || true)
+          echo "branch: $BRANCH"
+          if [ -n "$ORIGIN" ]; then
+            echo "remote: $(sanitize_remote "$ORIGIN")"
+          fi
+          PULL_OUT=""
+          if [ -z "$ORIGIN" ]; then
+            PULL_OUT=$(gitx pull --ff-only 2>&1)
+            ST=$?
+          elif [ -n "$GH_TOKEN" ]; then
+            AUTH=$(auth_url "$ORIGIN")
+            PULL_OUT=$(gitx pull --ff-only "$AUTH" "$BRANCH" 2>&1)
+            ST=$?
+          else
+            PULL_OUT=$(gitx pull --ff-only origin "$BRANCH" 2>&1 || gitx pull --ff-only 2>&1)
+            ST=$?
+          fi
+          echo "$PULL_OUT" | redact_line
+          if [ $ST -ne 0 ]; then
+            if echo "$PULL_OUT" | grep -qiE "conflict|unmerged|merge failed|Not possible to fast-forward"; then
+              echo "MERGE_CONFLICT_DETECTED=1"
+              echo "Merge conflicts detected during pull."
+              return 79
+            fi
+          fi
+          return $ST
+        }
+        do_git_push() {
+          if ! gitx rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "Not a git repository"
+            return 1
+          fi
+          BRANCH=$(gitx rev-parse --abbrev-ref HEAD)
+          ORIGIN=$(gitx remote get-url origin 2>/dev/null || true)
+          echo "branch: $BRANCH"
+          if [ -n "$ORIGIN" ]; then
+            echo "remote: $(sanitize_remote "$ORIGIN")"
+          fi
+          if [ -z "$ORIGIN" ]; then
+            echo "No remote.origin.url"
+            return 1
+          fi
+          if [ -n "$GH_TOKEN" ]; then
+            AUTH=$(auth_url "$ORIGIN")
+            gitx push "$AUTH" "HEAD:refs/heads/$BRANCH" 2>&1 | redact_line
+            return $?
+          fi
+          gitx push origin "HEAD:refs/heads/$BRANCH" 2>&1 | redact_line
+        }
+        """
+    }
+
+    private static func parseHealth(_ text: String) -> ServerHealth {
+        var map: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 { map[String(parts[0])] = String(parts[1]).trimmingCharacters(in: .whitespaces) }
+        }
+        let load = (map["LOAD"] ?? "0 0 0").split(separator: " ").compactMap { Double($0) }
+        let rawPorts = map["PORTS"] ?? ""
+        let portsList = rawPorts.isEmpty ? [] : rawPorts.split(separator: ",").map(String.init)
+
+        let overview = SystemOverview(
+            osName: map["OS"] ?? "—",
+            kernel: map["KERNEL"] ?? "—",
+            arch: map["ARCH"] ?? "—",
+            publicIP: map["IP"] ?? "—",
+            listeningPorts: portsList,
+            nginxRunning: map["NGINX"] == "1",
+            mongoRunning: map["MONGO"] == "1",
+            dockerRunning: map["DOCKER"] == "1",
+            pm2Running: map["PM2"] == "1",
+            ufwActive: map["UFW"] == "1"
+        )
+
+        return ServerHealth(
+            cpu: Double(map["CPU"] ?? "0") ?? 0,
+            ram: Double(map["RAM"] ?? "0") ?? 0,
+            disk: Double(map["DISK"] ?? "0") ?? 0,
+            uptime: map["UPTIME"] ?? "—",
+            load: [load.first ?? 0, load.dropFirst().first ?? 0, load.dropFirst(2).first ?? 0],
+            connections: Int(map["CONN"] ?? "0") ?? 0,
+            hostname: map["HOST"] ?? "",
+            overview: overview
+        )
+    }
+
+    private static func parsePM2(_ text: String) -> [PM2Process] {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = raw.firstIndex(of: "["),
+              let data = String(raw[start...]).data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        let now = Date().timeIntervalSince1970 * 1000
+        return arr.map { proc in
+            let env = proc["pm2_env"] as? [String: Any] ?? [:]
+            let monit = proc["monit"] as? [String: Any] ?? [:]
+            let started = (env["pm_uptime"] as? Double) ?? Double(env["pm_uptime"] as? Int ?? 0)
+            let mem = (monit["memory"] as? Double) ?? Double(monit["memory"] as? Int ?? 0)
+            let status = String(describing: env["status"] ?? "stopped").lowercased()
+            let mapped = (status == "online" || status == "launching") ? "online" : (status == "errored" || status == "error") ? "errored" : "stopped"
+            let execModeRaw = String(describing: env["exec_mode"] ?? "fork_mode").replacingOccurrences(of: "_mode", with: "")
+            let instancesVal = (env["instances"] as? Int) ?? Int(String(describing: env["instances"] ?? "1")) ?? 1
+            let maxMem = String(describing: env["max_memory_restart"] ?? "")
+            return PM2Process(
+                id: (proc["pm_id"] as? Int) ?? (env["pm_id"] as? Int) ?? 0,
+                name: String(describing: proc["name"] ?? env["name"] ?? "unknown"),
+                status: mapped,
+                cpu: (monit["cpu"] as? Double) ?? Double(monit["cpu"] as? Int ?? 0),
+                memory: Int((mem / (1024 * 1024)).rounded()),
+                uptime: started > 0 ? max(0, now - started) : 0,
+                restarts: (env["restart_time"] as? Int) ?? 0,
+                pid: (proc["pid"] as? Int) ?? 0,
+                cwd: String(describing: env["pm_cwd"] ?? ""),
+                execMode: execModeRaw,
+                instances: instancesVal,
+                maxMemoryRestart: maxMem
+            )
+        }
+    }
+
+    private static func parseDocker(_ text: String, stats: [String: (Double, Int)]) -> [DockerContainer] {
+        var rows: [DockerContainer] = []
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+                  let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            let fullId = String(describing: row["ID"] ?? row["Id"] ?? "")
+            let id = String(fullId.prefix(12))
+            let name = String(describing: row["Names"] ?? row["Name"] ?? "")
+                .split(separator: ",").first.map(String.init)?
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+            let stateRaw = String(describing: row["State"] ?? "").lowercased()
+            let status: String
+            if stateRaw == "running" { status = "running" }
+            else if stateRaw == "paused" { status = "paused" }
+            else if stateRaw == "exited" || stateRaw == "dead" { status = "exited" }
+            else { status = "stopped" }
+            let st = stats[id] ?? stats[name] ?? (0, 0)
+            rows.append(DockerContainer(
+                id: id,
+                name: name,
+                image: String(describing: row["Image"] ?? ""),
+                status: status,
+                ports: parsePorts(String(describing: row["Ports"] ?? "")),
+                cpu: status == "running" ? st.0 : 0,
+                memory: status == "running" ? st.1 : 0,
+                created: String(describing: row["CreatedAt"] ?? row["RunningFor"] ?? "").prefix(19).description
+            ))
+        }
+        return rows
+    }
+
+    private static func parseDockerImages(_ text: String) -> [DockerImageInfo] {
+        var rows: [DockerImageInfo] = []
+        var seen = Set<String>()
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+                  let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            let fullID = String(describing: row["ID"] ?? row["Id"] ?? "")
+            let imageID = fullID.replacingOccurrences(of: "sha256:", with: "")
+            let shortID = String(imageID.prefix(12))
+            let repository = String(describing: row["Repository"] ?? "")
+            let tag = String(describing: row["Tag"] ?? "")
+            let key = "\(shortID):\(repository):\(tag)"
+            guard seen.insert(key).inserted else { continue }
+            rows.append(DockerImageInfo(
+                id: key,
+                imageID: shortID.isEmpty ? key : shortID,
+                repository: repository,
+                tag: tag,
+                size: String(describing: row["Size"] ?? "—"),
+                created: String(describing: row["CreatedSince"] ?? row["CreatedAt"] ?? "—")
+            ))
+        }
+        return rows
+    }
+
+    private static func parseDockerDiskUsage(_ text: String) -> DockerDiskUsage {
+        let parts = text.components(separatedBy: "---JSON---")
+        let raw = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? text
+        let jsonPart = parts.dropFirst().joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = jsonPart.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return DockerDiskUsage(raw: raw.isEmpty ? text : raw)
+        }
+        var rows: [DiskUsageRow] = []
+        if let arr = obj["rows"] as? [[String: Any]] {
+            for r in arr {
+                rows.append(DiskUsageRow(
+                    type: String(describing: r["type"] ?? ""),
+                    size: String(describing: r["size"] ?? "—"),
+                    reclaimable: String(describing: r["reclaimable"] ?? "—"),
+                    reclaimableBytes: int64Value(r["bytes"]),
+                    kept: (r["kept"] as? Bool) ?? ((r["kept"] as? NSNumber)?.boolValue ?? false)
+                ))
+            }
+        }
+        return DockerDiskUsage(
+            raw: raw,
+            junkBytes: int64Value(obj["junk"]),
+            volumeBytes: int64Value(obj["volumes"]),
+            rows: rows
+        )
+    }
+
+    private static func int64Value(_ value: Any?) -> Int64 {
+        if let n = value as? Int64 { return n }
+        if let n = value as? Int { return Int64(n) }
+        if let n = value as? Double { return Int64(n) }
+        if let n = value as? NSNumber { return n.int64Value }
+        if let s = value as? String { return Int64(s) ?? 0 }
+        return 0
+    }
+
+    private static func parseDockerStats(_ text: String) -> [String: (Double, Int)] {
+        var map: [String: (Double, Int)] = [:]
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+                  let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            let id = String(describing: row["ID"] ?? row["Container"] ?? "").prefix(12).description
+            let name = String(describing: row["Name"] ?? row["Names"] ?? "").replacingOccurrences(of: "/", with: "")
+            let cpuStr = String(describing: row["CPUPerc"] ?? row["CPUPercentage"] ?? "0").replacingOccurrences(of: "%", with: "")
+            let cpu = Double(cpuStr) ?? 0
+            let mem = parseMemMiB(String(describing: row["MemUsage"] ?? row["MemoryUsage"] ?? ""))
+            if !id.isEmpty { map[id] = (cpu, mem) }
+            if !name.isEmpty { map[name] = (cpu, mem) }
+        }
+        return map
+    }
+
+    private static func parseMemMiB(_ raw: String) -> Int {
+        let used = raw.split(separator: "/").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+        guard let match = used.range(of: #"^([\d.]+)\s*([KMGT]?i?B)$"#, options: .regularExpression) else { return 0 }
+        let s = String(used[match])
+        let num = Double(s.split(whereSeparator: { $0.isLetter || $0.isWhitespace }).first.map(String.init) ?? "0") ?? 0
+        let unit = s.uppercased()
+        if unit.contains("G") { return Int((num * 1024).rounded()) }
+        if unit.contains("K") { return Int((num / 1024).rounded()) }
+        if unit.contains("T") { return Int((num * 1024 * 1024).rounded()) }
+        return Int(num.rounded())
+    }
+
+    private static func parsePorts(_ ports: String) -> [String] {
+        var out: [String] = []
+        for part in ports.split(separator: ",") {
+            let p = part.trimmingCharacters(in: .whitespaces)
+            if p.isEmpty { continue }
+            if let r = p.range(of: #"(\d+)->(\d+)"#, options: .regularExpression) {
+                let m = String(p[r]).split(separator: ">")
+                if m.count == 2 {
+                    let left = m[0].filter(\.isNumber)
+                    let right = m[1].filter(\.isNumber)
+                    out.append("\(left):\(right)")
+                    continue
+                }
+            }
+            out.append(p)
+        }
+        return Array(Set(out)).sorted()
+    }
+
+    private static func parseNginx(_ text: String) -> NginxStatus {
+        var map: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 { map[String(parts[0])] = String(parts[1]) }
+        }
+        let out = (map["CONFIG_OUT"] ?? "").replacingOccurrences(of: "|", with: "\n")
+        return NginxStatus(
+            installed: map["INSTALLED"] == "1",
+            running: map["RUNNING"] == "1",
+            version: map["VERSION"].flatMap { $0.isEmpty ? nil : $0 },
+            workers: Int(map["WORKERS"] ?? "0") ?? 0,
+            configOk: map["CONFIG_OK"].map { $0 == "1" },
+            configOutput: out.isEmpty ? nil : out,
+            message: map["INSTALLED"] == "0" ? out : nil
+        )
+    }
+
+    private static func parseSites(_ text: String) -> [NginxSite] {
+        var section = ""
+        var enabled: Set<String> = []
+        var available: [String] = []
+        for line in text.split(separator: "\n").map({ $0.trimmingCharacters(in: .whitespaces) }) {
+            if line == "---ENABLED---" { section = "en"; continue }
+            if line == "---AVAILABLE---" { section = "av"; continue }
+            if line.hasPrefix("ENABLED_DIR=") || line.hasPrefix("AVAILABLE_DIR=") || line.isEmpty { continue }
+            if section == "en" { enabled.insert(line) }
+            if section == "av" { available.append(line) }
+        }
+        var names = available
+        for e in enabled where !names.contains(e) { names.append(e) }
+        return names.filter { $0 != "." && $0 != ".." }.map { name in
+            NginxSite(
+                name: name,
+                enabled: enabled.contains(name),
+                path: enabled.contains(name) ? "/etc/nginx/sites-enabled/\(name)" : "/etc/nginx/sites-available/\(name)"
+            )
+        }
+    }
+
+    func fetchTaskManagerSnapshot() async throws -> TaskManagerSnapshot {
+        let script = #"""
+        set +e
+        echo "===SYS==="
+        if [ -r /proc/meminfo ]; then
+          RAM_TOT=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+          RAM_AVAIL=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
+          echo "RAM_TOTAL=${RAM_TOT:-0}"
+          echo "RAM_AVAIL=${RAM_AVAIL:-0}"
+        else
+          echo "RAM_TOTAL=0"
+          echo "RAM_AVAIL=0"
+        fi
+
+        NET_RX=0; NET_TX=0
+        if [ -r /proc/net/dev ]; then
+          eval $(awk 'NR>2 { if ($1 !~ /lo:/) { rx+=$2; tx+=$10 } } END { printf "NET_RX=%s\nNET_TX=%s\n", rx+0, tx+0 }' /proc/net/dev 2>/dev/null)
+        fi
+        echo "NET_RX=${NET_RX:-0}"
+        echo "NET_TX=${NET_TX:-0}"
+
+        DISK_R=0; DISK_W=0
+        if [ -r /proc/diskstats ]; then
+          eval $(awk '{ r+=$6; w+=$10 } END { printf "DISK_R=%s\nDISK_W=%s\n", (r*512)+0, (w*512)+0 }' /proc/diskstats 2>/dev/null)
+        fi
+        echo "DISK_READ=${DISK_R:-0}"
+        echo "DISK_WRITE=${DISK_W:-0}"
+
+        echo "===PROCS==="
+        ps -eo pid,ppid,user,stat,%cpu,%mem,rss,vsz,nlwp,comm,args --no-headers 2>/dev/null || ps -eo pid,ppid,user,stat,%cpu,%mem,rss,vsz,nlwp,comm,args 2>/dev/null
+        """#
+
+        let out = try await exec(script, timeout: 15)
+        return Self.parseTaskManagerSnapshot(out)
+    }
+
+    func killProcess(pid: Int, signal: String = "9") async throws -> String {
+        let script = "kill -\(signal) \(pid) 2>&1 || sudo kill -\(signal) \(pid) 2>&1"
+        let out = try await exec(script, timeout: 10)
+        return out
+    }
+
+    func killZombieProcess(pid: Int, ppid: Int) async throws -> String {
+        let script = """
+        set +e
+        kill -CHLD \(ppid) 2>/dev/null || true
+        sleep 0.1
+        kill -9 \(pid) 2>/dev/null || true
+        if [ "\(ppid)" -gt 1 ]; then
+          kill -9 \(ppid) 2>/dev/null || true
+        fi
+        echo "OK"
+        """
+        let out = try await exec(script, timeout: 10)
+        return out
+    }
+
+    func batchKillZombies(zombies: [ServerProcess]) async throws -> String {
+        guard !zombies.isEmpty else { return "No zombie processes to kill" }
+        var script = "set +e\n"
+        for z in zombies {
+            script += "kill -CHLD \(z.ppid) 2>/dev/null || true\n"
+            script += "kill -9 \(z.pid) 2>/dev/null || true\n"
+            if z.ppid > 1 {
+                script += "kill -9 \(z.ppid) 2>/dev/null || true\n"
+            }
+        }
+        script += "echo \"Done\"\n"
+        let out = try await exec(script, timeout: 15)
+        return out
+    }
+
+    private static func parseTaskManagerSnapshot(_ text: String) -> TaskManagerSnapshot {
+        var snapshot = TaskManagerSnapshot()
+        var section = ""
+        var sysMap: [String: String] = [:]
+        var procs: [ServerProcess] = []
+
+        for line in text.split(separator: "\n") {
+            let str = String(line).trimmingCharacters(in: .whitespaces)
+            if str == "===SYS===" { section = "sys"; continue }
+            if str == "===PROCS===" { section = "procs"; continue }
+
+            if section == "sys" {
+                let parts = str.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 {
+                    sysMap[String(parts[0])] = String(parts[1])
+                }
+            } else if section == "procs" {
+                let tokens = str.split(separator: " ", omittingEmptySubsequences: true)
+                guard tokens.count >= 10 else { continue }
+                guard let pid = Int(tokens[0]), let ppid = Int(tokens[1]) else { continue }
+                let user = String(tokens[2])
+                let stat = String(tokens[3])
+                let cpu = Double(tokens[4]) ?? 0.0
+                let memPct = Double(tokens[5]) ?? 0.0
+                let rss = Int64(tokens[6]) ?? 0
+                let vsz = Int64(tokens[7]) ?? 0
+                let threads = Int(tokens[8]) ?? 1
+                let comm = String(tokens[9])
+                let args = tokens.count > 10 ? tokens[10...].joined(separator: " ") : comm
+
+                let proc = ServerProcess(
+                    pid: pid,
+                    ppid: ppid,
+                    user: user,
+                    stat: stat,
+                    cpu: cpu,
+                    memoryPercent: memPct,
+                    rssBytes: rss * 1024,
+                    vszBytes: vsz * 1024,
+                    threads: threads,
+                    name: comm,
+                    command: args
+                )
+                procs.append(proc)
+            }
+        }
+
+        let ramTotalKB = Int64(sysMap["RAM_TOTAL"] ?? "0") ?? 0
+        let ramAvailKB = Int64(sysMap["RAM_AVAIL"] ?? "0") ?? 0
+        let ramTotalBytes = ramTotalKB * 1024
+        let ramAvailBytes = ramAvailKB * 1024
+        let ramUsedBytes = max(0, ramTotalBytes - ramAvailBytes)
+        let ramPct = ramTotalBytes > 0 ? (Double(ramUsedBytes) / Double(ramTotalBytes)) * 100.0 : 0.0
+
+        let totalCpu = procs.reduce(0.0) { $0 + $1.cpu }
+        let zombieCount = procs.filter { $0.isZombie }.count
+
+        snapshot.processes = procs
+        snapshot.totalCpu = min(100.0, totalCpu)
+        snapshot.totalRamPercent = ramPct
+        snapshot.ramTotalBytes = ramTotalBytes
+        snapshot.ramUsedBytes = ramUsedBytes
+        snapshot.totalProcessesCount = procs.count
+        snapshot.zombieCount = zombieCount
+        snapshot.timestamp = Date()
+
+        return snapshot
+    }
+
+    // MARK: - MongoDB Backup & Restore Operations
+
+    func backupMongoDatabase(containerID: String, dbName: String, username: String, password: String, authDB: String) async throws -> String {
+        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
+        let db = dbName.replacingOccurrences(of: "'", with: "'\\''")
+        let user = username.replacingOccurrences(of: "'", with: "'\\''")
+        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
+        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
+
+        let script = """
+        set +e
+        mkdir -p /var/www/serverLogs/mongo_backups
+        TS=$(date +%Y%m%d_%H%M%S)
+        FILE="dump_${DB:-\(db)}_${TS}.tar.gz"
+        OUTPATH="/var/www/serverLogs/mongo_backups/$FILE"
+        AUTH=""
+        if [ -n "\(user)" ] && [ -n "\(pass)" ]; then
+            AUTH="-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
+        fi
+        
+        DBFLAG=""
+        if [ -n "\(db)" ]; then
+            DBFLAG="--db '\(db)'"
+        fi
+
+        echo "Creating MongoDB backup..."
+        docker exec '\(cid)' bash -c "mongodump $AUTH $DBFLAG --archive" | gzip > "$OUTPATH"
+        ST=${PIPESTATUS[0]}
+        if [ $ST -ne 0 ]; then
+            docker exec '\(cid)' mongodump $AUTH $DBFLAG --archive | gzip > "$OUTPATH"
+            ST=$?
+        fi
+
+        if [ $ST -eq 0 ] && [ -s "$OUTPATH" ]; then
+            echo "BACKUP_SUCCESS=$OUTPATH"
+        else
+            rm -f "$OUTPATH" 2>/dev/null
+            echo "BACKUP_FAILED"
+            exit 1
+        fi
+        """
+
+        let res = try await exec(script, timeout: 120)
+        if res.contains("BACKUP_SUCCESS=") {
+            let path = res.components(separatedBy: "BACKUP_SUCCESS=").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return path
+        }
+        throw RemoteError.failed("Backup failed: \(res)")
+    }
+
+    func restoreMongoDatabase(containerID: String, backupPath: String, targetDB: String, username: String, password: String, authDB: String) async throws -> String {
+        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
+        let path = backupPath.replacingOccurrences(of: "'", with: "'\\''")
+        let db = targetDB.replacingOccurrences(of: "'", with: "'\\''")
+        let user = username.replacingOccurrences(of: "'", with: "'\\''")
+        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
+        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
+
+        let script = """
+        set +e
+        if [ ! -f '\(path)' ]; then
+            echo "Backup file not found at \(path)"
+            exit 1
+        fi
+
+        AUTH=""
+        if [ -n "\(user)" ] && [ -n "\(pass)" ]; then
+            AUTH="-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
+        fi
+
+        NSMAP=""
+        if [ -n "\(db)" ]; then
+            NSMAP="--nsInclude='*.*'"
+        fi
+
+        echo "Restoring database from backup archive..."
+        gunzip -c '\(path)' | docker exec -i '\(cid)' mongorestore $AUTH $NSMAP --archive --drop 2>&1
+        ST=$?
+        if [ $ST -eq 0 ]; then
+            echo "RESTORE_SUCCESS"
+        else
+            echo "RESTORE_FAILED exit code $ST"
+            exit 1
+        fi
+        """
+
+        let res = try await exec(script, timeout: 180)
+        if res.contains("RESTORE_SUCCESS") {
+            return "Database restoration complete."
+        }
+        throw RemoteError.failed("Restoration failed: \(res)")
+    }
+
+    func listMongoBackups() async throws -> [MongoBackupItem] {
+        let script = """
+        set +e
+        DIR="/var/www/serverLogs/mongo_backups"
+        if [ ! -d "$DIR" ]; then
+            echo "===BACKUPS==="
+            exit 0
+        fi
+        echo "===BACKUPS==="
+        for f in "$DIR"/*.tar.gz "$DIR"/*.gz; do
+            [ -e "$f" ] || continue
+            sz=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f" 2>/dev/null || echo 0)
+            mtime=$(stat -c%y "$f" 2>/dev/null || stat -f"%Sm" -t "%Y-%m-%d %H:%M:%S" "$f" 2>/dev/null || echo "")
+            fname=$(basename "$f")
+            echo "$fname|$sz|$mtime|$f"
+        done
+        """
+
+        let out = try await exec(script, timeout: 15)
+        var backups: [MongoBackupItem] = []
+        var inSection = false
+        for line in out.split(separator: "\n") {
+            let str = String(line).trimmingCharacters(in: .whitespaces)
+            if str == "===BACKUPS===" { inSection = true; continue }
+            if inSection {
+                let parts = str.components(separatedBy: "|")
+                if parts.count >= 4 {
+                    let fname = parts[0]
+                    let sz = Int64(parts[1]) ?? 0
+                    let mtime = parts[2]
+                    let fullPath = parts[3]
+                    var dbName = "All Databases"
+                    if fname.hasPrefix("dump_") {
+                        let sub = fname.dropFirst(5)
+                        if let firstUnderscore = sub.firstIndex(of: "_") {
+                            dbName = String(sub[..<firstUnderscore])
+                        }
+                    }
+                    backups.append(MongoBackupItem(name: fname, databaseName: dbName, sizeBytes: sz, createdAt: mtime, fullPath: fullPath))
+                }
+            }
+        }
+        return backups.sorted(by: { $0.createdAt > $1.createdAt })
+    }
+
+    func deleteMongoBackup(filePath: String) async throws {
+        let path = filePath.replacingOccurrences(of: "'", with: "'\\''")
+        let script = "rm -f '\(path)' 2>&1"
+        _ = try await exec(script, timeout: 10)
+    }
+
+    // MARK: - MongoDB Performance Investigation Operations
+
+    func fetchMongoPerformanceStats(containerID: String, dbName: String, username: String, password: String, authDB: String) async throws -> MongoPerformanceStats {
+        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
+        let db = dbName.isEmpty ? "admin" : dbName.replacingOccurrences(of: "'", with: "'\\''")
+        let user = username.replacingOccurrences(of: "'", with: "'\\''")
+        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
+        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
+
+        let authFlags: String
+        if !user.isEmpty && !pass.isEmpty {
+            authFlags = "-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
+        } else {
+            authFlags = ""
+        }
+
+        let jsScript = """
+        const status = db.serverStatus();
+        const prof = db.getProfilingStatus();
+        const res = {
+            currentConnections: status.connections ? status.connections.current : 0,
+            availableConnections: status.connections ? status.connections.available : 0,
+            totalOps: status.opcounters ? (status.opcounters.insert + status.opcounters.query + status.opcounters.update + status.opcounters.delete) : 0,
+            memoryResidentMB: status.mem ? status.mem.resident : 0,
+            memoryVirtualMB: status.mem ? status.mem.virtual : 0,
+            profilingLevel: prof.was || 0,
+            slowms: prof.slowms || 100
+        };
+        print('===PERF_JSON=' + JSON.stringify(res));
+        """
+        let jsB64 = Data(jsScript.utf8).base64EncodedString()
+
+        let script = """
+        set +e
+        CMD="mongosh"
+        docker exec '\(cid)' command -v mongosh >/dev/null 2>&1 || CMD="mongo"
+        JS=$(echo '\(jsB64)' | base64 -d)
+        docker exec -i '\(cid)' $CMD \(authFlags) '\(db)' --quiet --eval "$JS" 2>&1
+        """
+
+        let out = try await exec(script, timeout: 15)
+        var perf = MongoPerformanceStats()
+
+        if let range = out.range(of: "===PERF_JSON=") {
+            let jsonLine = String(out[range.upperBound...]).components(separatedBy: "\n").first ?? ""
+            if let data = jsonLine.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                perf.currentConnections = dict["currentConnections"] as? Int ?? 0
+                perf.availableConnections = dict["availableConnections"] as? Int ?? 0
+                perf.totalOps = dict["totalOps"] as? Int ?? 0
+                perf.memoryResidentMB = dict["memoryResidentMB"] as? Int ?? 0
+                perf.memoryVirtualMB = dict["memoryVirtualMB"] as? Int ?? 0
+                perf.profilingLevel = dict["profilingLevel"] as? Int ?? 0
+                perf.slowms = dict["slowms"] as? Int ?? 100
+            }
+        }
+
+        // Fetch slow queries from system.profile & index usage stats
+        perf.slowQueries = (try? await fetchMongoSlowQueries(containerID: containerID, dbName: dbName, username: username, password: password, authDB: authDB)) ?? []
+        perf.indexes = (try? await fetchMongoIndexStats(containerID: containerID, dbName: dbName, username: username, password: password, authDB: authDB)) ?? []
+
+        return perf
+    }
+
+    func fetchMongoSlowQueries(containerID: String, dbName: String, username: String, password: String, authDB: String) async throws -> [MongoSlowQueryItem] {
+        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
+        let db = dbName.isEmpty ? "admin" : dbName.replacingOccurrences(of: "'", with: "'\\''")
+        let user = username.replacingOccurrences(of: "'", with: "'\\''")
+        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
+        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
+
+        let authFlags: String
+        if !user.isEmpty && !pass.isEmpty {
+            authFlags = "-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
+        } else {
+            authFlags = ""
+        }
+
+        let jsScript = """
+        if (db.getCollectionNames().includes('system.profile')) {
+            const docs = db.system.profile.find().sort({ ts: -1 }).limit(30).toArray();
+            const cleaned = docs.map(d => ({
+                op: d.op || 'query',
+                ns: d.ns || '',
+                command: JSON.stringify(d.command || d.query || {}),
+                millis: d.millis || 0,
+                docsExamined: d.docsExamined || 0,
+                keysExamined: d.keysExamined || 0,
+                planSummary: d.planSummary || '',
+                timestamp: d.ts ? d.ts.toISOString() : new Date().toISOString()
+            }));
+            print('===SLOW_JSON=' + JSON.stringify(cleaned));
+        } else {
+            print('===SLOW_JSON=[]');
+        }
+        """
+        let jsB64 = Data(jsScript.utf8).base64EncodedString()
+
+        let script = """
+        set +e
+        CMD="mongosh"
+        docker exec '\(cid)' command -v mongosh >/dev/null 2>&1 || CMD="mongo"
+        JS=$(echo '\(jsB64)' | base64 -d)
+        docker exec -i '\(cid)' $CMD \(authFlags) '\(db)' --quiet --eval "$JS" 2>&1
+        """
+
+        let out = try await exec(script, timeout: 15)
+        var items: [MongoSlowQueryItem] = []
+        if let range = out.range(of: "===SLOW_JSON=") {
+            let jsonLine = String(out[range.upperBound...]).components(separatedBy: "\n").first ?? ""
+            if let data = jsonLine.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                for dict in arr {
+                    items.append(MongoSlowQueryItem(
+                        op: dict["op"] as? String ?? "query",
+                        ns: dict["ns"] as? String ?? "",
+                        command: dict["command"] as? String ?? "{}",
+                        millis: dict["millis"] as? Int ?? 0,
+                        docsExamined: dict["docsExamined"] as? Int ?? 0,
+                        keysExamined: dict["keysExamined"] as? Int ?? 0,
+                        planSummary: dict["planSummary"] as? String ?? "",
+                        timestamp: dict["timestamp"] as? String ?? ""
+                    ))
+                }
+            }
+        }
+        return items
+    }
+
+    func setMongoProfiling(containerID: String, dbName: String, level: Int, slowms: Int, username: String, password: String, authDB: String) async throws -> String {
+        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
+        let db = dbName.isEmpty ? "admin" : dbName.replacingOccurrences(of: "'", with: "'\\''")
+        let user = username.replacingOccurrences(of: "'", with: "'\\''")
+        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
+        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
+
+        let authFlags: String
+        if !user.isEmpty && !pass.isEmpty {
+            authFlags = "-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
+        } else {
+            authFlags = ""
+        }
+
+        let jsScript = "print('===PROF_RES=' + JSON.stringify(db.setProfilingLevel(\(level), { slowms: \(slowms) })));"
+        let jsB64 = Data(jsScript.utf8).base64EncodedString()
+
+        let script = """
+        set +e
+        CMD="mongosh"
+        docker exec '\(cid)' command -v mongosh >/dev/null 2>&1 || CMD="mongo"
+        JS=$(echo '\(jsB64)' | base64 -d)
+        docker exec -i '\(cid)' $CMD \(authFlags) '\(db)' --quiet --eval "$JS" 2>&1
+        """
+
+        let out = try await exec(script, timeout: 15)
+        return out
+    }
+
+    func fetchMongoIndexStats(containerID: String, dbName: String, username: String, password: String, authDB: String) async throws -> [MongoIndexInfo] {
+        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
+        let db = dbName.isEmpty ? "admin" : dbName.replacingOccurrences(of: "'", with: "'\\''")
+        let user = username.replacingOccurrences(of: "'", with: "'\\''")
+        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
+        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
+
+        let authFlags: String
+        if !user.isEmpty && !pass.isEmpty {
+            authFlags = "-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
+        } else {
+            authFlags = ""
+        }
+
+        let jsScript = """
+        let res = [];
+        db.getCollectionNames().forEach(c => {
+            if (c.startsWith('system.')) return;
+            try {
+                const stats = db.getCollection(c).aggregate([{ $indexStats: {} }]).toArray();
+                stats.forEach(st => {
+                    res.push({
+                        name: c + '.' + st.name,
+                        keyPattern: JSON.stringify(st.key || {}),
+                        sizeBytes: 0,
+                        accesses: st.accesses ? (st.accesses.ops || 0) : 0
+                    });
+                });
+            } catch(e) {}
+        });
+        print('===IDX_JSON=' + JSON.stringify(res));
+        """
+        let jsB64 = Data(jsScript.utf8).base64EncodedString()
+
+        let script = """
+        set +e
+        CMD="mongosh"
+        docker exec '\(cid)' command -v mongosh >/dev/null 2>&1 || CMD="mongo"
+        JS=$(echo '\(jsB64)' | base64 -d)
+        docker exec -i '\(cid)' $CMD \(authFlags) '\(db)' --quiet --eval "$JS" 2>&1
+        """
+
+        let out = try await exec(script, timeout: 15)
+        var items: [MongoIndexInfo] = []
+        if let range = out.range(of: "===IDX_JSON=") {
+            let jsonLine = String(out[range.upperBound...]).components(separatedBy: "\n").first ?? ""
+            if let data = jsonLine.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                for dict in arr {
+                    items.append(MongoIndexInfo(
+                        name: dict["name"] as? String ?? "",
+                        keyPattern: dict["keyPattern"] as? String ?? "{}",
+                        sizeBytes: Int64(dict["sizeBytes"] as? Int ?? 0),
+                        accesses: dict["accesses"] as? Int ?? 0
+                    ))
+                }
+            }
+        }
+        return items
+    }
+
+    func fetchCronJobs() async throws -> [CronJob] {
+        let script = "crontab -l 2>/dev/null || true"
+        let out = try await exec(script, timeout: 15)
+        var results: [CronJob] = []
+        let lines = out.components(separatedBy: .newlines)
+
+        var pendingComment = ""
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+
+            if trimmed.hasPrefix("#") {
+                let contentAfterHash = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+                if isCronScheduleLine(contentAfterHash) {
+                    let (sched, cmd) = parseCronScheduleAndCommand(contentAfterHash)
+                    results.append(CronJob(
+                        id: UUID().uuidString,
+                        schedule: sched,
+                        command: cmd,
+                        comment: pendingComment,
+                        isEnabled: false,
+                        rawLine: line,
+                        isEnvVar: false
+                    ))
+                    pendingComment = ""
+                } else {
+                    if pendingComment.isEmpty {
+                        pendingComment = contentAfterHash
+                    } else {
+                        pendingComment += "\n" + contentAfterHash
+                    }
+                }
+                continue
+            }
+
+            if isEnvVarLine(trimmed) {
+                results.append(CronJob(
+                    id: UUID().uuidString,
+                    schedule: "",
+                    command: trimmed,
+                    comment: pendingComment,
+                    isEnabled: true,
+                    rawLine: line,
+                    isEnvVar: true
+                ))
+                pendingComment = ""
+                continue
+            }
+
+            if isCronScheduleLine(trimmed) {
+                let (sched, cmd) = parseCronScheduleAndCommand(trimmed)
+                results.append(CronJob(
+                    id: UUID().uuidString,
+                    schedule: sched,
+                    command: cmd,
+                    comment: pendingComment,
+                    isEnabled: true,
+                    rawLine: line,
+                    isEnvVar: false
+                ))
+                pendingComment = ""
+            } else {
+                results.append(CronJob(
+                    id: UUID().uuidString,
+                    schedule: "",
+                    command: trimmed,
+                    comment: pendingComment,
+                    isEnabled: true,
+                    rawLine: line,
+                    isEnvVar: true
+                ))
+                pendingComment = ""
+            }
+        }
+        return results
+    }
+
+    private func isEnvVarLine(_ line: String) -> Bool {
+        guard let eqIdx = line.firstIndex(of: "=") else { return false }
+        let varName = line[..<eqIdx].trimmingCharacters(in: .whitespaces)
+        return !varName.contains(" ") && !varName.isEmpty && varName.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    private func isCronScheduleLine(_ line: String) -> Bool {
+        if line.hasPrefix("@reboot") || line.hasPrefix("@yearly") || line.hasPrefix("@annually") ||
+           line.hasPrefix("@monthly") || line.hasPrefix("@weekly") || line.hasPrefix("@daily") ||
+           line.hasPrefix("@midnight") || line.hasPrefix("@hourly") {
+            return true
+        }
+        let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        return parts.count >= 6
+    }
+
+    private func parseCronScheduleAndCommand(_ line: String) -> (schedule: String, command: String) {
+        if line.hasPrefix("@") {
+            let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+            let sched = parts.first ?? ""
+            let cmd = parts.dropFirst().joined(separator: " ")
+            return (sched, cmd)
+        }
+        let parts = line.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        if parts.count >= 6 {
+            let sched = parts.prefix(5).joined(separator: " ")
+            let cmd = parts.dropFirst(5).joined(separator: " ")
+            return (sched, cmd)
+        }
+        return ("", line)
+    }
+
+    func saveCronJobs(_ jobs: [CronJob]) async throws {
+        var lines: [String] = []
+        for job in jobs {
+            if !job.comment.isEmpty {
+                let commentLines = job.comment.components(separatedBy: .newlines)
+                for cl in commentLines {
+                    lines.append("# \(cl)")
+                }
+            }
+            if job.isEnvVar {
+                lines.append(job.command)
+            } else {
+                if job.isEnabled {
+                    lines.append("\(job.schedule) \(job.command)")
+                } else {
+                    lines.append("# \(job.schedule) \(job.command)")
+                }
+            }
+        }
+        let crontabText = lines.joined(separator: "\n") + "\n"
+        let base64Str = Data(crontabText.utf8).base64EncodedString()
+        let script = """
+        tmpfile=$(mktemp /tmp/stt_cron.XXXXXX)
+        echo '\(base64Str)' | base64 -d > "$tmpfile"
+        crontab "$tmpfile"
+        rm -f "$tmpfile"
+        """
+        _ = try await exec(script, timeout: 15)
+    }
+
+    func runCronJobNow(command: String) async throws -> (output: String, durationMs: Int, exitCode: Int) {
+        let startTime = Date()
+        let base64Cmd = Data(command.utf8).base64EncodedString()
+        let script = """
+        exec 2>&1
+        CMD=$(echo '\(base64Cmd)' | base64 -d)
+        eval "$CMD"
+        echo "\n[STT_CRON_EXIT_CODE=$?]"
+        """
+        let out = try await exec(script, timeout: 60)
+        let duration = Int(Date().timeIntervalSince(startTime) * 1000)
+
+        var exitCode = 0
+        var cleanOut = out
+        if let range = out.range(of: "\n[STT_CRON_EXIT_CODE=") {
+            let prefix = String(out[..<range.lowerBound])
+            let suffix = String(out[range.upperBound...])
+            if let endIdx = suffix.firstIndex(of: "]") {
+                let codeStr = String(suffix[..<endIdx])
+                exitCode = Int(codeStr) ?? 0
+            }
+            cleanOut = prefix
+        } else if let range = out.range(of: "[STT_CRON_EXIT_CODE=") {
+            let prefix = String(out[..<range.lowerBound])
+            let suffix = String(out[range.upperBound...])
+            if let endIdx = suffix.firstIndex(of: "]") {
+                let codeStr = String(suffix[..<endIdx])
+                exitCode = Int(codeStr) ?? 0
+            }
+            cleanOut = prefix
+        }
+        return (cleanOut.trimmingCharacters(in: .whitespacesAndNewlines), duration, exitCode)
+    }
+
+    func fetchCronLogs() async throws -> String {
+        let script = """
+        if command -v journalctl >/dev/null 2>&1; then
+          out=$(journalctl -u cron -u crond --no-pager -n 250 2>/dev/null)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 0
+          fi
+        fi
+        if [ -f /var/log/syslog ]; then
+          grep -i CRON /var/log/syslog 2>/dev/null | tail -n 250 && exit 0
+        fi
+        if [ -f /var/log/cron ]; then
+          tail -n 250 /var/log/cron 2>/dev/null && exit 0
+        fi
+        if [ -f /var/log/messages ]; then
+          grep -i CRON /var/log/messages 2>/dev/null | tail -n 250 && exit 0
+        fi
+        echo "No standard cron log entries found in journalctl, /var/log/syslog, or /var/log/cron."
+        """
+        return try await exec(script, timeout: 15)
+    }
+
+    func fetchProjectScripts(path: String) async -> [ProjectScript] {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        cd '\(safe)' 2>/dev/null || exit 0
+        if [ -f package.json ]; then
+          node -e "try { const p = require('./package.json'); if (p.scripts) { Object.entries(p.scripts).forEach(([k, v]) => console.log('SCRIPT:' + k + ':::' + v)); } } catch(e){}" 2>/dev/null
+        elif [ -f Makefile ]; then
+          grep -E '^[a-zA-Z0-9_-]+:' Makefile | cut -d: -f1 | while read -r t; do echo "SCRIPT:$t:::make $t"; done 2>/dev/null
+        fi
+        """
+        let res = await execAllowFail(script, timeout: 5)
+        var scripts: [ProjectScript] = []
+        for line in res.stdout.components(separatedBy: .newlines) {
+            if line.hasPrefix("SCRIPT:") {
+                let rest = line.dropFirst(7)
+                let parts = rest.components(separatedBy: ":::")
+                if parts.count >= 2 {
+                    let name = parts[0].trimmingCharacters(in: .whitespaces)
+                    let cmd = parts[1].trimmingCharacters(in: .whitespaces)
+                    if !name.isEmpty {
+                        scripts.append(ProjectScript(name: name, command: cmd))
+                    }
+                }
+            }
+        }
+        return scripts
+    }
+
+    func fetchGitCommits(path: String, limit: Int = 5) async -> [GitCommitItem] {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        cd '\(safe)' 2>/dev/null || exit 0
+        git log -n \(limit) --pretty=format:"%H:::%an:::%cr:::%s" 2>/dev/null
+        """
+        let res = await execAllowFail(script, timeout: 5)
+        var items: [GitCommitItem] = []
+        for line in res.stdout.components(separatedBy: .newlines) {
+            let parts = line.components(separatedBy: ":::")
+            if parts.count >= 4 {
+                items.append(GitCommitItem(
+                    hash: parts[0],
+                    author: parts[1],
+                    dateString: parts[2],
+                    message: parts[3]
+                ))
+            }
+        }
+        return items
+    }
+
+    func pingProjectHealth(url: String) async -> ProjectHealthResult {
+        let safe = url.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        curl -s -o /dev/null -w "%{http_code} %{time_total}" '\(safe)' 2>/dev/null || echo "000 0"
+        """
+        let start = Date()
+        let res = await execAllowFail(script, timeout: 8)
+        let raw = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = raw.components(separatedBy: " ")
+        let code = Int(parts.first ?? "0") ?? 0
+        let timeSec = Double(parts.last ?? "0") ?? (Date().timeIntervalSince(start))
+        let timeMs = Int(timeSec * 1000)
+        let isUp = (200...399).contains(code)
+        let text = code == 0 ? "Connection Refused / Offline" : "\(code) \(code == 200 ? "OK" : "")"
+        return ProjectHealthResult(statusCode: code, responseTimeMs: timeMs, isUp: isUp, statusText: text)
+    }
+
+    func backupEnv(path: String) async -> (success: Bool, message: String) {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        cd '\(safe)' 2>/dev/null || exit 1
+        if [ ! -f .env ]; then echo "NO_ENV"; exit 1; fi
+        ts=$(date +%Y%m%d_%H%M%S)
+        cp .env ".env.bak.$ts" && echo ".env.bak.$ts"
+        """
+        let res = await execAllowFail(script, timeout: 5)
+        let text = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if res.status == 0 && text.contains(".env.bak.") {
+            return (true, "Backed up to \(text)")
+        } else if text == "NO_ENV" {
+            return (false, "No .env file found to backup")
+        } else {
+            return (false, res.stderr.isEmpty ? "Backup failed" : res.stderr)
+        }
+    }
+
+    func validateEnv(path: String) async -> (missingKeys: [String], extraKeys: [String]) {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        cd '\(safe)' 2>/dev/null || exit 1
+        if [ -f .env.example ]; then cat .env.example; else echo "===NO_EXAMPLE==="; fi
+        echo "===SPLIT==="
+        if [ -f .env ]; then cat .env; else echo "===NO_ENV==="; fi
+        """
+        let res = await execAllowFail(script, timeout: 5)
+        let parts = res.stdout.components(separatedBy: "===SPLIT===")
+        guard parts.count == 2 else { return ([], []) }
+
+        func parseKeys(_ src: String) -> Set<String> {
+            var keys = Set<String>()
+            for line in src.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                if let eq = trimmed.firstIndex(of: "=") {
+                    let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                    if !k.isEmpty { keys.insert(k) }
+                }
+            }
+            return keys
+        }
+
+        let exampleKeys = parseKeys(parts[0])
+        let envKeys = parseKeys(parts[1])
+
+        let missing = Array(exampleKeys.subtracting(envKeys)).sorted()
+        let extra = Array(envKeys.subtracting(exampleKeys)).sorted()
+        return (missing, extra)
+    }
+}
+
+
+
+
+
+private extension String {
+    mutating func appendBash(_ chunk: String) {
+        if !isEmpty && !hasSuffix("\n") {
+            append("\n")
+        }
+        append(chunk)
+        if !hasSuffix("\n") {
+            append("\n")
+        }
+    }
+}

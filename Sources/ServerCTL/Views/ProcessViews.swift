@@ -1,0 +1,1753 @@
+import SwiftUI
+
+struct PM2View: View {
+    @EnvironmentObject var app: AppState
+    @StateObject private var logs = LogStreamController()
+    @State private var processes: [PM2Process] = []
+    @State private var error: String?
+    @State private var loading = true
+    @State private var busy: String?
+    @State private var logSource = ""
+    @State private var logMode = "all" // "all", "err", "out"
+    @State private var showLogs = false
+    @State private var showClean = false
+    @State private var disk = PM2DiskUsage()
+    @State private var loadingDisk = false
+    @State private var pendingDelete: PM2Process?
+    @State private var showStopAllAlert = false
+    @State private var cleaning = false
+    @State private var searchQuery = ""
+    @State private var filter: PM2Filter = .all
+    @State private var debugTarget: String?
+    @State private var scaleTarget: PM2Process?
+    @State private var scaleInstancesStr = "1"
+    @State private var maxMemTarget: PM2Process?
+    @State private var maxMemLimitStr = "500M"
+
+    enum PM2Filter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case online = "Online"
+        case stopped = "Stopped"
+        var id: String { rawValue }
+    }
+
+    private var filteredProcesses: [PM2Process] {
+        processes.filter { p in
+            let matchesSearch = searchQuery.isEmpty || p.name.lowercased().contains(searchQuery.lowercased()) || "\(p.id)".contains(searchQuery)
+            let matchesFilter: Bool
+            switch filter {
+            case .all: matchesFilter = true
+            case .online: matchesFilter = p.status == "online"
+            case .stopped: matchesFilter = p.status != "online"
+            }
+            return matchesSearch && matchesFilter
+        }
+    }
+
+    private var crashLoopingProcesses: [PM2Process] {
+        processes.filter { $0.isRestartingLoop || $0.status == "errored" }
+    }
+
+    private var totalCpu: Double {
+        processes.reduce(0) { $0 + $1.cpu }
+    }
+
+    private var totalMemory: Int {
+        processes.reduce(0) { $0 + $1.memory }
+    }
+
+    private var totalRestarts: Int {
+        processes.reduce(0) { $0 + $1.restarts }
+    }
+
+    private var onlineCount: Int {
+        processes.filter { $0.status == "online" }.count
+    }
+
+    private var logSources: [LogSource] {
+        var items = [LogSource(id: "", label: "All processes")]
+            + processes.map { LogSource(id: $0.name, label: $0.name) }
+        if !logSource.isEmpty && !items.contains(where: { $0.id == logSource }) {
+            items.append(LogSource(id: logSource, label: logSource))
+        }
+        return items
+    }
+
+    var body: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                PageHeader(
+                    title: "PM2 Process Manager",
+                    subtitle: "\(onlineCount) of \(processes.count) processes online",
+                    actions: AnyView(
+                        HStack(spacing: 8) {
+                            STTButton(title: "Save PM2", symbol: "tray.and.arrow.down", kind: .outline) {
+                                Task { await savePM2State() }
+                            }
+                            STTButton(title: loadingDisk ? "Junk…" : "Junk \(Formatters.bytes(disk.junkBytes))", symbol: "trash", kind: .outline) {
+                                showClean = true
+                                Task { await loadDisk() }
+                            }
+                            STTButton(title: "Bench", symbol: "speedometer", kind: .outline) {
+                                app.openBenchmark()
+                            }
+                            STTButton(title: "Logs", symbol: "doc.text", kind: .outline) {
+                                openLogs(logSource)
+                            }
+                            STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loading) {
+                                Task { await load() }
+                            }
+                        }
+                    )
+                )
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        crashLoopBanner
+
+                        statsOverviewGrid
+
+                        toolbar
+
+                        if let error { ErrorBanner(text: error) { Task { await load() } } }
+
+                        table
+                    }
+                    .padding(24)
+                }
+            }
+
+            if showLogs {
+                STTModal(
+                    title: "PM2 logs",
+                    subtitle: logSource.isEmpty ? "All processes" : logSource,
+                    width: 920,
+                    height: 580,
+                    onClose: { showLogs = false }
+                ) {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("Stream Mode:").font(STT.monoXs).foregroundStyle(STT.zinc400)
+                            Button("All Logs") {
+                                logMode = "all"
+                                logs.start(session: app.session, command: app.session.pm2LogsCommand(target: logSource.isEmpty ? nil : logSource, mode: "all"))
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(logMode == "all" ? STT.cyan : STT.zinc400)
+
+                            Button("Error Only (--err)") {
+                                logMode = "err"
+                                logs.start(session: app.session, command: app.session.pm2LogsCommand(target: logSource.isEmpty ? nil : logSource, mode: "err"))
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(logMode == "err" ? STT.cyan : STT.zinc400)
+
+                            Button("Output Only (--out)") {
+                                logMode = "out"
+                                logs.start(session: app.session, command: app.session.pm2LogsCommand(target: logSource.isEmpty ? nil : logSource, mode: "out"))
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(logMode == "out" ? STT.cyan : STT.zinc400)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 4)
+
+                        LiveLogPane(
+                            controller: logs,
+                            sources: logSources,
+                            selected: $logSource,
+                            allowsEmptySelection: true,
+                            emptyHint: "All PM2 processes"
+                        ) { source in
+                            logs.start(session: app.session, command: app.session.pm2LogsCommand(target: source.isEmpty ? nil : source, mode: logMode))
+                        }
+                    }
+                    .padding(12)
+                }
+                .zIndex(20)
+            }
+
+            if showClean {
+                STTModal(
+                    title: "Clean PM2 junk",
+                    subtitle: disk.home.isEmpty ? "pm2 flush" : disk.home,
+                    width: 560,
+                    height: 400,
+                    onClose: { showClean = false }
+                ) {
+                    PM2CleanForm(
+                        disk: disk,
+                        loading: loadingDisk,
+                        cleaning: cleaning,
+                        onCancel: { showClean = false },
+                        onConfirm: {
+                            Task { await cleanPM2() }
+                        }
+                    )
+                    .padding(16)
+                }
+                .zIndex(20)
+            }
+
+            if let p = scaleTarget {
+                STTModal(
+                    title: "Scale PM2 Process",
+                    subtitle: p.name,
+                    width: 440,
+                    height: 240,
+                    onClose: { scaleTarget = nil }
+                ) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("Scale process instances for zero-downtime cluster mode load balancing.")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        STTField(label: "Target Instances:", text: $scaleInstancesStr, placeholder: "e.g. 4, +1, -1, max")
+                        HStack(spacing: 8) {
+                            Spacer()
+                            STTButton(title: "Cancel", kind: .ghost) { scaleTarget = nil }
+                            STTButton(title: "Apply Scale", kind: .primary) {
+                                let targetName = p.name
+                                let inst = scaleInstancesStr
+                                scaleTarget = nil
+                                Task { await scaleProcess(targetName, inst) }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+                .zIndex(20)
+            }
+
+            if let p = maxMemTarget {
+                STTModal(
+                    title: "Max Memory Auto-Restart Limit",
+                    subtitle: p.name,
+                    width: 440,
+                    height: 260,
+                    onClose: { maxMemTarget = nil }
+                ) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("PM2 will automatically restart this process if memory consumption exceeds this threshold.")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        STTField(label: "Memory Limit:", text: $maxMemLimitStr, placeholder: "e.g. 500M, 1G, 2G")
+                        HStack(spacing: 6) {
+                            ForEach(["250M", "500M", "1G", "2G"], id: \.self) { preset in
+                                Button {
+                                    maxMemLimitStr = preset
+                                } label: {
+                                    Text(preset)
+                                        .font(STT.monoXs)
+                                        .foregroundStyle(maxMemLimitStr == preset ? STT.cyan : STT.zinc400)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(STT.zinc800)
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            Spacer()
+                            STTButton(title: "Cancel", kind: .ghost) { maxMemTarget = nil }
+                            STTButton(title: "Set Limit", kind: .primary) {
+                                let targetName = p.name
+                                let limit = maxMemLimitStr
+                                maxMemTarget = nil
+                                Task { await setMaxMemProcess(targetName, limit) }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+                .zIndex(20)
+            }
+        }
+        .sheet(item: Binding(get: { debugTarget.map { IdentifiableString(value: $0) } }, set: { debugTarget = $0?.value })) { target in
+            ContainerDebuggerSheet(containerId: target.value, type: "pm2") {
+                Task { await act(target.value, "restart") }
+            }
+        }
+        .task { await load() }
+        .alert("Delete PM2 process?", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        )) {
+            Button("Delete", role: .destructive) {
+                if let p = pendingDelete {
+                    Task { await act(p.name, "delete") }
+                }
+                pendingDelete = nil
+            }
+            Button("Cancel", role: .cancel) { pendingDelete = nil }
+        } message: {
+            if let p = pendingDelete {
+                Text("Removes \(p.name) from PM2. The project files stay on disk.")
+            }
+        }
+        .alert("Stop all PM2 processes?", isPresented: $showStopAllAlert) {
+            Button("Stop All", role: .destructive) {
+                Task { await act("all", "stop") }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This will stop all running PM2 processes on the server.")
+        }
+    }
+
+    private var crashLoopBanner: some View {
+        guard !crashLoopingProcesses.isEmpty else { return AnyView(EmptyView()) }
+        return AnyView(
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(STT.amber)
+                    .font(.system(size: 16))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(crashLoopingProcesses.count) PM2 process\(crashLoopingProcesses.count > 1 ? "es" : "") errored or in crash loop")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(STT.zinc100)
+                    Text(crashLoopingProcesses.map(\.name).joined(separator: ", "))
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if let first = crashLoopingProcesses.first {
+                    STTButton(title: "Debug", symbol: "ladybug", kind: .outline) {
+                        debugTarget = first.name
+                    }
+                    STTButton(title: "Error Logs", symbol: "doc.text", kind: .ghost) {
+                        openLogs(first.name, mode: "err")
+                    }
+                }
+            }
+            .padding(12)
+            .background(STT.amber.opacity(0.12))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.3), lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        )
+    }
+
+    private var statsOverviewGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
+            STTStatCard(
+                title: "Online Processes",
+                value: "\(onlineCount) / \(processes.count)",
+                symbol: "bolt.fill",
+                subtitle: onlineCount == processes.count ? "All active" : "\(processes.count - onlineCount) offline",
+                accentColor: onlineCount > 0 ? STT.emerald : STT.zinc400
+            )
+            STTStatCard(
+                title: "Total CPU Load",
+                value: String(format: "%.1f%%", totalCpu),
+                symbol: "cpu",
+                subtitle: "PM2 load",
+                accentColor: totalCpu > 50 ? STT.amber : STT.cyan
+            )
+            STTStatCard(
+                title: "Total RAM Usage",
+                value: "\(totalMemory) MB",
+                symbol: "memorychip",
+                subtitle: "Consumed",
+                accentColor: STT.cyan
+            )
+            STTStatCard(
+                title: "Total Restarts",
+                value: "\(totalRestarts)",
+                symbol: "arrow.clockwise",
+                subtitle: totalRestarts > 0 ? "Lifetime restarts" : "Stable",
+                accentColor: totalRestarts > 5 ? STT.amber : STT.zinc400
+            )
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 12) {
+            STTSearchField(text: $searchQuery, placeholder: "Filter processes…", width: 220)
+
+            HStack(spacing: 2) {
+                ForEach(PM2Filter.allCases) { item in
+                    Button {
+                        filter = item
+                    } label: {
+                        Text(item.rawValue)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(filter == item ? STT.cyan : STT.zinc500)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(filter == item ? STT.zinc800 : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(STT.zinc900)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                STTButton(title: "Start All", symbol: "play.fill", kind: .ghost) {
+                    Task { await act("all", "start") }
+                }
+                STTButton(title: "Reload All", symbol: "arrow.triangle.2.circlepath", kind: .ghost) {
+                    Task { await act("all", "reload") }
+                }
+                STTButton(title: "Restart All", symbol: "arrow.clockwise", kind: .ghost) {
+                    Task { await act("all", "restart") }
+                }
+                STTButton(title: "Stop All", symbol: "stop.fill", kind: .ghost) {
+                    showStopAllAlert = true
+                }
+            }
+        }
+    }
+
+    private var table: some View {
+        VStack(spacing: 0) {
+            headerRow
+            if !loading && filteredProcesses.isEmpty && error == nil {
+                VStack(spacing: 8) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 24))
+                        .foregroundStyle(STT.zinc600)
+                    Text(searchQuery.isEmpty ? "No PM2 processes found" : "No processes match “\(searchQuery)”")
+                        .font(STT.mono)
+                        .foregroundStyle(STT.zinc500)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(36)
+            }
+            ForEach(filteredProcesses) { p in
+                HStack(spacing: 0) {
+                    cell("#\(p.id)", STT.zinc500, 50)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(p.name)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(STT.zinc100)
+                                .lineLimit(1)
+                            if p.execMode == "cluster" || p.instances > 1 {
+                                Badge(text: "\(p.instances)x cluster", kind: .info)
+                            }
+                            if !p.maxMemoryRestart.isEmpty {
+                                Badge(text: "max \(p.maxMemoryRestart)", kind: .outline)
+                            }
+                        }
+                        if !p.cwd.isEmpty {
+                            Text(p.cwd)
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc600)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+
+                    statusCell(p.status).frame(width: 110, alignment: .leading)
+
+                    MiniMetricBar(label: "", value: String(format: "%.1f%%", p.cpu), percentage: p.cpu, tint: STT.cyan)
+                        .frame(width: 100, alignment: .leading)
+                        .padding(.trailing, 16)
+
+                    MiniMetricBar(label: "", value: "\(p.memory)MB", percentage: min(Double(p.memory) / 10.0, 100.0), tint: STT.emerald)
+                        .frame(width: 100, alignment: .leading)
+                        .padding(.trailing, 16)
+
+                    cell(Formatters.uptime(p.uptime), STT.zinc400, 90)
+
+                    HStack(spacing: 4) {
+                        Text("\(p.restarts)")
+                            .font(STT.monoXs)
+                            .foregroundStyle(p.restarts > 0 ? STT.amber : STT.zinc500)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(p.restarts > 0 ? STT.amber.opacity(0.12) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
+                    .frame(width: 70, alignment: .leading)
+
+                    cell(p.pid == 0 ? "—" : "\(p.pid)", STT.zinc600, 60)
+
+                    HStack(spacing: 4) {
+                        Spacer(minLength: 0)
+                        iconBtn("speedometer", false, help: "Benchmark HTTP logs") {
+                            app.openBenchmark(target: p.name)
+                        }
+                        iconBtn("doc.text", false, help: "Open logs") {
+                            openLogs(p.name)
+                        }
+                        if p.isRestartingLoop || p.status != "online" {
+                            iconBtn("ladybug", false, help: "Debug container crashes") {
+                                debugTarget = p.name
+                            }
+                        }
+                        if p.status != "online" {
+                            iconBtn("play.fill", busy == "\(p.name)-start", help: "Start process") { Task { await act(p.name, "start") } }
+                        } else {
+                            iconBtn("stop.fill", busy == "\(p.name)-stop", help: "Stop process") { Task { await act(p.name, "stop") } }
+                        }
+                        iconBtn("arrow.triangle.2.circlepath", busy == "\(p.name)-reload", help: "Zero-downtime reload process") {
+                            Task { await act(p.name, "reload") }
+                        }
+                        iconBtn("arrow.clockwise", busy == "\(p.name)-restart", help: "Restart process") {
+                            Task { await act(p.name, "restart") }
+                        }
+                        iconBtn("plus.forwardslash.minus", busy == "\(p.name)-scale", help: "Scale instances") {
+                            scaleTarget = p
+                            scaleInstancesStr = "\(p.instances)"
+                        }
+                        iconBtn("memorychip", busy == "\(p.name)-maxmem", help: "Set max memory auto-restart limit") {
+                            maxMemTarget = p
+                            maxMemLimitStr = p.maxMemoryRestart.isEmpty ? "500M" : p.maxMemoryRestart
+                        }
+                        iconBtn("trash", busy == "\(p.name)-delete", help: "Delete process") {
+                            pendingDelete = p
+                        }
+                    }
+                    .frame(width: 220, alignment: .trailing)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+                .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(STT.card)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 0) {
+            Text("ID").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 50, alignment: .leading)
+            Text("Name & Path").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+            Text("Status").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 110, alignment: .leading)
+            Text("CPU").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
+            Text("Memory").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
+            Text("Uptime").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 90, alignment: .leading)
+            Text("Restarts").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 70, alignment: .leading)
+            Text("PID").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 60, alignment: .leading)
+            Text("Actions").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 220, alignment: .trailing)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 32)
+        .background(STT.zinc900.opacity(0.6))
+        .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+    }
+
+    private func cell(_ text: String, _ color: Color, _ width: CGFloat, align: Alignment = .leading) -> some View {
+        Text(text).font(STT.mono).foregroundStyle(color).frame(width: width, alignment: align).lineLimit(1)
+    }
+
+    private func statusCell(_ status: String) -> some View {
+        HStack(spacing: 6) {
+            StatusDot(status: status)
+            Badge(text: status, kind: status == "online" ? .success : status == "errored" ? .error : .outline)
+        }
+    }
+
+    private func iconBtn(_ symbol: String, _ loading: Bool, help: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Group {
+                if loading { ProgressView().controlSize(.mini) }
+                else { Image(systemName: symbol).font(.system(size: 10, weight: .semibold)) }
+            }
+            .frame(width: 24, height: 22)
+            .background(STT.zinc800.opacity(0.5))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .foregroundStyle(symbol == "trash" ? STT.red.opacity(0.85) : STT.zinc300)
+        }
+        .buttonStyle(.plain)
+        .disabled(busy != nil && symbol != "doc.text" && symbol != "speedometer")
+        .help(help ?? "")
+    }
+
+    private func openLogs(_ source: String, mode: String = "all") {
+        logSource = source
+        logMode = mode
+        logs.clear()
+        showLogs = true
+    }
+
+    private func scaleProcess(_ target: String, _ instances: String) async {
+        busy = "\(target)-scale"
+        defer { busy = nil }
+        do {
+            _ = try await app.session.pm2Scale(target: target, instances: instances)
+            app.log("PM2 scale \(target) \(instances)")
+            app.showToast("Scaled \(target) to \(instances) instances")
+            await load()
+        } catch {
+            app.log("PM2 scale \(target)", status: .failure)
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func setMaxMemProcess(_ target: String, _ limit: String) async {
+        busy = "\(target)-maxmem"
+        defer { busy = nil }
+        do {
+            _ = try await app.session.pm2SetMaxMemory(target: target, limit: limit)
+            app.log("PM2 max memory limit \(target) \(limit)")
+            app.showToast("Set \(target) max memory limit to \(limit)")
+            await load()
+        } catch {
+            app.log("PM2 max memory limit \(target)", status: .failure)
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        async let diskTask: Void = loadDisk()
+        do {
+            processes = try await app.session.fetchPM2()
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await diskTask
+    }
+
+    private func loadDisk() async {
+        loadingDisk = true
+        defer { loadingDisk = false }
+        disk = await app.session.fetchPM2DiskUsage()
+    }
+
+    private func savePM2State() async {
+        do {
+            _ = try await app.session.exec("pm2 save")
+            app.log("PM2 save")
+            app.showToast("PM2 process list saved (pm2 save)")
+        } catch {
+            app.log("PM2 save", status: .failure)
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func cleanPM2() async {
+        cleaning = true
+        defer { cleaning = false }
+        do {
+            _ = try await app.session.flushPM2Logs()
+            app.log("PM2 flush")
+            app.showToast("PM2 logs cleaned")
+            await loadDisk()
+            showClean = false
+        } catch {
+            app.log("PM2 flush", status: .failure)
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func act(_ target: String, _ action: String) async {
+        busy = "\(target)-\(action)"
+        defer { busy = nil }
+        do {
+            _ = try await app.session.pm2Action(target: target, action: action)
+            app.log("PM2 \(action) \(target)")
+            app.showToast("PM2 \(action) successful")
+            await load()
+        } catch {
+            app.log("PM2 \(action) \(target)", status: .failure)
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+}
+
+
+struct DockerView: View {
+    @EnvironmentObject var app: AppState
+    @EnvironmentObject var dockerTasks: DockerTaskCenter
+    @StateObject private var logs = LogStreamController()
+    @State private var containers: [DockerContainer] = []
+    @State private var images: [DockerImageInfo] = []
+    @State private var error: String?
+    @State private var loading = true
+    @State private var busy: String?
+    @State private var logSource = ""
+    @State private var showLogs = false
+    @State private var showPull = false
+    @State private var showRun = false
+    @State private var runImage = ""
+    @State private var showPrune = false
+    @State private var diskUsage = DockerDiskUsage()
+    @State private var loadingDisk = false
+    @State private var imageQuery = ""
+    @State private var containerQuery = ""
+    @State private var inspectTarget: DockerContainer?
+    @State private var inspectJSON: String = ""
+    @State private var loadingInspect = false
+
+    private var runningCount: Int {
+        containers.filter { $0.status == "running" }.count
+    }
+
+    private var totalCpu: Double {
+        containers.reduce(0) { $0 + $1.cpu }
+    }
+
+    private var totalMemoryMB: Int {
+        containers.reduce(0) { $0 + $1.memory }
+    }
+
+    private var filteredContainers: [DockerContainer] {
+        let q = containerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return containers }
+        return containers.filter {
+            $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) || $0.image.lowercased().contains(q)
+        }
+    }
+
+    private var logSources: [LogSource] {
+        var items = [LogSource(id: "", label: "Select a container")]
+            + containers.map { LogSource(id: $0.id, label: $0.name.isEmpty ? $0.id : $0.name) }
+        if !logSource.isEmpty && !items.contains(where: { $0.id == logSource }) {
+            items.append(LogSource(id: logSource, label: logSource))
+        }
+        return items
+    }
+
+    private var filteredImages: [DockerImageInfo] {
+        let q = imageQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return images }
+        return images.filter {
+            $0.ref.lowercased().contains(q) || $0.imageID.lowercased().contains(q)
+        }
+    }
+
+    private var headerSubtitle: String {
+        if dockerTasks.runningCount == 1 { return "1 task running" }
+        if dockerTasks.runningCount > 1 { return "\(dockerTasks.runningCount) tasks running" }
+        return "Host containers and images"
+    }
+
+    var body: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                PageHeader(
+                    title: "Docker",
+                    subtitle: headerSubtitle,
+                    actions: AnyView(
+                        HStack(spacing: 8) {
+                            STTButton(title: "Pull", symbol: "arrow.down.circle", kind: .outline) {
+                                showPull = true
+                            }
+                            STTButton(title: "Run", symbol: "play.circle", kind: .outline) {
+                                runImage = ""
+                                showRun = true
+                            }
+                            STTButton(
+                                title: loadingDisk ? "Junk…" : "Junk \(Formatters.bytes(diskUsage.junkBytes))",
+                                symbol: "trash",
+                                kind: .outline
+                            ) {
+                                showPrune = true
+                                Task { await loadDisk() }
+                            }
+                            STTButton(title: "Logs", symbol: "doc.text", kind: .outline) {
+                                openLogs(logSource)
+                            }
+                            STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loading) {
+                                Task { await load() }
+                            }
+                        }
+                    )
+                )
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if !dockerTasks.jobs.isEmpty {
+                            VStack(spacing: 8) {
+                                ForEach(dockerTasks.jobs) { job in
+                                    DockerJobBanner(
+                                        job: job,
+                                        onOpen: { dockerTasks.focusedJobID = job.id },
+                                        onCancel: { dockerTasks.cancel(job) },
+                                        onDismiss: { dockerTasks.dismiss(job) }
+                                    )
+                                }
+                            }
+                        }
+                        if let error { ErrorBanner(text: error) { Task { await load() } } }
+
+                        statsOverviewGrid
+
+                        dockerJunkCard
+                        sectionLabel("Containers", count: filteredContainers.count)
+                        containerTable
+                        sectionLabel("Images", count: images.count)
+                        imageTable
+                    }
+                    .padding(24)
+                }
+            }
+
+            if let target = inspectTarget {
+                STTModal(
+                    title: "Docker Inspect",
+                    subtitle: target.name.isEmpty ? target.id : target.name,
+                    width: 860,
+                    height: 560,
+                    onClose: { inspectTarget = nil }
+                ) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if loadingInspect {
+                            ProgressView().controlSize(.small).padding(20)
+                        } else {
+                            ScrollView {
+                                Text(inspectJSON.isEmpty ? "No inspection data" : inspectJSON)
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc300)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(12)
+                            .background(STT.zinc900)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                    .padding(12)
+                }
+                .zIndex(25)
+            }
+
+            if showLogs {
+                STTModal(
+                    title: "Docker logs",
+                    subtitle: selectedLogLabel,
+                    width: 920,
+                    height: 580,
+                    onClose: { showLogs = false }
+                ) {
+                    LiveLogPane(
+                        controller: logs,
+                        sources: logSources,
+                        selected: $logSource,
+                        allowsEmptySelection: false,
+                        emptyHint: "Select a container to stream live logs"
+                    ) { source in
+                        logs.start(session: app.session, command: app.session.dockerLogsCommand(id: source))
+                    }
+                    .padding(12)
+                }
+                .zIndex(20)
+            }
+
+            if showPull {
+                STTModal(
+                    title: "Pull image",
+                    subtitle: "Starts in the background — close anytime",
+                    width: 520,
+                    height: 460,
+                    onClose: { showPull = false }
+                ) {
+                    DockerPullForm { image in
+                        showPull = false
+                        _ = dockerTasks.startPull(session: app.session, image: image)
+                    }
+                    .padding(16)
+                }
+                .zIndex(20)
+            }
+
+            if showRun {
+                STTModal(
+                    title: "Run image",
+                    subtitle: "docker run",
+                    width: 560,
+                    height: 640,
+                    onClose: { showRun = false }
+                ) {
+                    DockerRunForm(initialImage: runImage) {
+                        showRun = false
+                        Task { await load() }
+                    }
+                    .padding(16)
+                }
+                .zIndex(20)
+            }
+
+            if showPrune {
+                STTModal(
+                    title: "Clean Docker junk",
+                    subtitle: diskUsage.junkBytes > 0 ? "\(Formatters.bytes(diskUsage.junkBytes)) reclaimable" : "docker system prune -af",
+                    width: 560,
+                    height: 480,
+                    onClose: { showPrune = false }
+                ) {
+                    DockerPruneForm(
+                        diskUsage: diskUsage,
+                        loading: loadingDisk,
+                        onCancel: { showPrune = false },
+                        onConfirm: {
+                            showPrune = false
+                            _ = dockerTasks.startPrune(session: app.session)
+                        }
+                    )
+                    .padding(16)
+                }
+                .zIndex(20)
+            }
+
+            if let job = dockerTasks.focusedJob {
+                STTModal(
+                    title: job.title,
+                    subtitle: job.phase == .running ? "Close keeps it running in the background" : job.target,
+                    width: 860,
+                    height: 560,
+                    onClose: { dockerTasks.focusedJobID = nil }
+                ) {
+                    DockerJobLogPane(job: job, onCancel: { dockerTasks.cancel(job) })
+                        .padding(12)
+                }
+                .zIndex(30)
+            }
+        }
+        .task { await load() }
+        .onChange(of: dockerTasks.runningCount) { old, new in
+            if new < old { Task { await load() } }
+        }
+    }
+
+    private var statsOverviewGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
+            STTStatCard(
+                title: "Running Containers",
+                value: "\(runningCount) / \(containers.count)",
+                symbol: "shippingbox.fill",
+                subtitle: runningCount == containers.count ? "All active" : "\(containers.count - runningCount) stopped",
+                accentColor: runningCount > 0 ? STT.emerald : STT.zinc400
+            )
+            STTStatCard(
+                title: "Total CPU Load",
+                value: String(format: "%.1f%%", totalCpu),
+                symbol: "cpu",
+                subtitle: "Containers load",
+                accentColor: totalCpu > 50 ? STT.amber : STT.cyan
+            )
+            STTStatCard(
+                title: "Total RAM Memory",
+                value: "\(totalMemoryMB) MB",
+                symbol: "memorychip",
+                subtitle: "Container memory",
+                accentColor: STT.cyan
+            )
+            STTStatCard(
+                title: "Reclaimable Junk",
+                value: Formatters.bytes(diskUsage.junkBytes),
+                symbol: "trash",
+                subtitle: diskUsage.junkBytes > 0 ? "Prune available" : "Clean disk",
+                accentColor: diskUsage.junkBytes > 0 ? STT.amber : STT.emerald
+            )
+        }
+    }
+
+    private var dockerJunkCard: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "internaldrive")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(diskUsage.junkBytes > 0 ? STT.amber : STT.zinc500)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(loadingDisk ? "Measuring Docker junk…" : "Reclaimable junk \(Formatters.bytes(diskUsage.junkBytes))")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(STT.zinc200)
+                Text("Unused images, stopped containers, and build cache. Named volumes are kept.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.zinc500)
+            }
+            Spacer()
+            STTButton(title: "Clean", symbol: "trash", kind: diskUsage.junkBytes > 0 ? .outline : .ghost) {
+                showPrune = true
+                Task { await loadDisk() }
+            }
+        }
+        .padding(12)
+        .background(STT.card)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func sectionLabel(_ title: String, count: Int) -> some View {
+        HStack {
+            Text(title)
+                .font(STT.monoXs)
+                .tracking(0.8)
+                .foregroundStyle(STT.zinc400)
+            Text("\(count)")
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc600)
+            Spacer()
+        }
+    }
+
+    private var containerTable: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.zinc600)
+                TextField("Filter containers by name, ID, or image…", text: $containerQuery)
+                    .textFieldStyle(.plain)
+                    .font(STT.monoSm)
+                    .foregroundStyle(STT.zinc200)
+                if !containerQuery.isEmpty {
+                    Button {
+                        containerQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(STT.zinc600)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+
+            HStack(spacing: 0) {
+                ForEach(["Name", "Image", "Status", "Ports", "CPU", "Memory", "Actions"], id: \.self) { h in
+                    Text(h).font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(STT.zinc900.opacity(0.6))
+
+            if !loading && filteredContainers.isEmpty && error == nil {
+                Text(containerQuery.isEmpty ? "No containers found" : "No containers match “\(containerQuery)”")
+                    .font(STT.mono).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity).padding(28)
+            } else {
+                ForEach(filteredContainers, id: \.id) { (c: DockerContainer) in
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(c.name).font(STT.mono).foregroundStyle(STT.zinc200).lineLimit(1)
+                            Text(c.id).font(STT.monoXs).foregroundStyle(STT.zinc600)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(c.image).font(STT.monoSm).foregroundStyle(STT.zinc400).lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 6) {
+                            StatusDot(status: c.status)
+                            Badge(text: c.status, kind: c.status == "running" ? .success : c.status == "paused" ? .warning : .outline)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(c.ports.isEmpty ? "—" : c.ports.joined(separator: ", "))
+                            .font(STT.monoSm).foregroundStyle(STT.zinc500).lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(String(format: "%.1f%%", c.cpu)).font(STT.mono).foregroundStyle(STT.zinc300)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("\(c.memory)MB").font(STT.mono).foregroundStyle(STT.zinc300)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 4) {
+                            if c.status == "running" {
+                                icon("terminal", help: "Open interactive container shell") {
+                                    app.openTerminal(initialCommand: "docker exec -it '\(c.id)' sh -c 'bash || sh'")
+                                }
+                            }
+                            icon("info.circle", help: "Inspect container details") {
+                                inspectTarget = c
+                                Task { await inspectContainer(c.id) }
+                            }
+                            if c.isMongo && c.status == "running" {
+                                icon("cylinder.split.1x2", help: "Browse MongoDB data") {
+                                    app.openMongo(containerID: c.id)
+                                }
+                            }
+                            icon("doc.text", help: "Open logs") {
+                                openLogs(c.id)
+                            }
+                            if c.status != "running" {
+                                icon("play.fill", help: "Start container") { Task { await act(c.id, "start") } }
+                            } else {
+                                icon("stop.fill", help: "Stop container") { Task { await act(c.id, "stop") } }
+                            }
+                            icon("arrow.clockwise", help: "Restart container") { Task { await act(c.id, "restart") } }
+                            if c.status == "paused" {
+                                icon("play.circle", help: "Unpause container") { Task { await act(c.id, "unpause") } }
+                            } else if c.status == "running" {
+                                icon("pause.fill", help: "Pause container") { Task { await act(c.id, "pause") } }
+                            }
+                            if c.status == "running" {
+                                icon("bolt.fill", help: "Force kill container") { Task { await act(c.id, "kill") } }
+                            }
+                            icon("trash", help: "Force remove container") { Task { await act(c.id, "rm-force") } }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+                }
+            }
+        }
+        .background(STT.card)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var imageTable: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.zinc600)
+                TextField("Filter images…", text: $imageQuery)
+                    .textFieldStyle(.plain)
+                    .font(STT.monoSm)
+                    .foregroundStyle(STT.zinc200)
+                if !imageQuery.isEmpty {
+                    Button {
+                        imageQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(STT.zinc600)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+
+            HStack(spacing: 0) {
+                ForEach(["Image", "Tag", "ID", "Size", "Created", "Actions"], id: \.self) { h in
+                    Text(h).font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(STT.zinc900.opacity(0.6))
+
+            if !loading && images.isEmpty {
+                Text("No local images").font(STT.mono).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity).padding(28)
+            } else if !imageQuery.isEmpty && filteredImages.isEmpty {
+                Text("No images match “\(imageQuery)”").font(STT.mono).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity).padding(28)
+            }
+            ForEach(filteredImages) { img in
+                HStack(spacing: 8) {
+                    Text(img.repository.isEmpty ? img.ref : img.repository)
+                        .font(STT.monoSm).foregroundStyle(STT.zinc200).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(img.tag.isEmpty ? "—" : img.tag)
+                        .font(STT.monoSm).foregroundStyle(STT.zinc400).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(img.imageID)
+                        .font(STT.monoXs).foregroundStyle(STT.zinc600)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(img.size)
+                        .font(STT.monoSm).foregroundStyle(STT.zinc300)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(img.created)
+                        .font(STT.monoSm).foregroundStyle(STT.zinc500).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 4) {
+                        icon("play.fill", help: "Run this image") {
+                            runImage = img.ref
+                            showRun = true
+                        }
+                        icon("trash", help: "Remove image") {
+                            Task { await removeImage(img) }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 40)
+                .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+            }
+        }
+        .background(STT.card)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var selectedLogLabel: String {
+        if let c = containers.first(where: { $0.id == logSource }) {
+            return c.name.isEmpty ? c.id : c.name
+        }
+        return logSource.isEmpty ? "Pick a container" : logSource
+    }
+
+    private func icon(_ symbol: String, help: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold))
+                .frame(width: 22, height: 22).foregroundStyle(symbol == "trash" ? STT.red.opacity(0.85) : STT.zinc300)
+        }
+        .buttonStyle(.plain)
+        .disabled(busy != nil && symbol != "doc.text" && symbol != "cylinder.split.1x2" && symbol != "play.fill")
+        .help(help ?? "")
+    }
+
+    private func openLogs(_ source: String) {
+        logSource = source
+        logs.clear()
+        showLogs = true
+    }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        async let imageList = app.session.fetchDockerImageList()
+        async let disk = app.session.fetchDockerDiskUsage()
+        do {
+            containers = try await app.session.fetchDocker()
+            error = nil
+            app.setMongoAvailable(from: containers)
+        } catch {
+            self.error = error.localizedDescription
+        }
+        images = await imageList
+        diskUsage = await disk
+    }
+
+    private func loadDisk() async {
+        loadingDisk = true
+        defer { loadingDisk = false }
+        diskUsage = await app.session.fetchDockerDiskUsage()
+    }
+
+    private func inspectContainer(_ id: String) async {
+        loadingInspect = true
+        inspectJSON = ""
+        defer { loadingInspect = false }
+        do {
+            inspectJSON = try await app.session.dockerInspect(id: id)
+        } catch {
+            inspectJSON = "Error fetching docker inspect: \(error.localizedDescription)"
+        }
+    }
+
+    private func act(_ id: String, _ action: String) async {
+        busy = "\(id)-\(action)"
+        defer { busy = nil }
+        do {
+            _ = try await app.session.dockerAction(id: id, action: action)
+            app.log("Docker \(action) \(id)")
+            app.showToast("Docker \(action) successful")
+            await load()
+        } catch {
+            app.log("Docker \(action) \(id)", status: .failure)
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func removeImage(_ img: DockerImageInfo) async {
+        busy = "rmi-\(img.id)"
+        defer { busy = nil }
+        do {
+            _ = try await app.session.dockerRemoveImage(img.dangling ? img.imageID : img.ref)
+            app.log("Docker rmi \(img.ref)")
+            app.showToast("Removed \(img.ref)")
+            await load()
+        } catch {
+            app.log("Docker rmi \(img.ref)", status: .failure)
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+}
+
+private struct DockerJobBanner: View {
+    @ObservedObject var job: DockerJob
+    var onOpen: () -> Void
+    var onCancel: () -> Void
+    var onDismiss: () -> Void
+
+    private var tint: Color {
+        switch job.phase {
+        case .running: return STT.amber
+        case .succeeded: return STT.emerald
+        case .failed: return STT.red
+        case .cancelled: return STT.zinc500
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 7, height: 7)
+                    .shadow(color: job.phase == .running ? tint.opacity(0.85) : .clear, radius: 3)
+                Text(job.title.uppercased())
+                    .font(STT.monoXs)
+                    .tracking(0.7)
+                    .foregroundStyle(tint)
+                Text(job.target)
+                    .font(STT.monoSm)
+                    .foregroundStyle(STT.zinc200)
+                    .lineLimit(1)
+                Spacer()
+                Text(job.phase.label.uppercased())
+                    .font(STT.monoXs)
+                    .foregroundStyle(tint)
+            }
+            ProgressBar(
+                value: job.progress ?? 0,
+                label: job.statusLine,
+                tint: job.phase == .running ? STT.cyan : tint,
+                indeterminate: job.kind == .prune && job.phase == .running
+            )
+            HStack(spacing: 8) {
+                STTButton(title: "View logs", symbol: "doc.text", kind: .ghost, action: onOpen)
+                Spacer()
+                if job.phase == .running {
+                    STTButton(title: "Cancel", symbol: "stop.fill", kind: .destructive, action: onCancel)
+                } else {
+                    STTButton(title: "Dismiss", symbol: "xmark", kind: .ghost, action: onDismiss)
+                }
+            }
+        }
+        .padding(12)
+        .background(STT.card)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(tint.opacity(0.35), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+private struct DockerJobLogPane: View {
+    @ObservedObject var job: DockerJob
+    var onCancel: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ProgressBar(
+                value: job.progress ?? 0,
+                label: job.statusLine,
+                indeterminate: job.kind == .prune && job.phase == .running
+            )
+            .padding(.horizontal, 4)
+            JobTerminalPane(controller: job.logs, onCancel: onCancel)
+        }
+    }
+}
+
+private struct PM2CleanForm: View {
+    var disk: PM2DiskUsage
+    var loading: Bool
+    var cleaning: Bool
+    var onCancel: () -> Void
+    var onConfirm: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Clears PM2 log files and temp files under the PM2 home. Running processes are not stopped.")
+                .font(.system(size: 12))
+                .foregroundStyle(STT.zinc300)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Text("Reclaimable junk")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(STT.zinc300)
+                Spacer()
+                if loading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(Formatters.bytes(disk.junkBytes))
+                        .font(STT.mono)
+                        .foregroundStyle(disk.junkBytes > 0 ? STT.amber : STT.zinc300)
+                }
+            }
+            .padding(10)
+            .background(STT.zinc900)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            VStack(alignment: .leading, spacing: 6) {
+                row("PM2 home", disk.home.isEmpty ? "—" : disk.home)
+                row("Logs", Formatters.bytes(disk.logsBytes))
+                row("Other (pm2.log, pids)", Formatters.bytes(disk.extraBytes))
+                row("Total PM2 home", Formatters.bytes(disk.totalBytes))
+            }
+            Spacer()
+            HStack {
+                STTButton(title: "Back", kind: .ghost, action: onCancel)
+                Spacer()
+                STTButton(title: "Clean logs", symbol: "trash", kind: .destructive, loading: cleaning, action: onConfirm)
+            }
+        }
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        HStack {
+            Text(k).font(STT.monoXs).foregroundStyle(STT.zinc600)
+            Spacer()
+            Text(v).font(STT.monoSm).foregroundStyle(STT.zinc300).lineLimit(1)
+        }
+    }
+}
+
+private struct DockerPruneForm: View {
+    var diskUsage: DockerDiskUsage
+    var loading: Bool
+    var onCancel: () -> Void
+    var onConfirm: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Removes unused images, stopped containers, unused networks, and build cache. Running containers and named volumes are kept.")
+                .font(.system(size: 12))
+                .foregroundStyle(STT.zinc300)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Text("Reclaimable junk")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(STT.zinc300)
+                Spacer()
+                if loading && diskUsage.raw.isEmpty {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(Formatters.bytes(diskUsage.junkBytes))
+                        .font(STT.mono)
+                        .foregroundStyle(diskUsage.junkBytes > 0 ? STT.amber : STT.zinc300)
+                }
+            }
+            .padding(10)
+            .background(STT.zinc900)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            if !diskUsage.rows.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(diskUsage.rows) { row in
+                        HStack {
+                            Text(row.type).font(STT.monoXs).foregroundStyle(STT.zinc500)
+                            if row.kept {
+                                Text("kept").font(STT.monoXs).foregroundStyle(STT.zinc600)
+                            }
+                            Spacer()
+                            Text(row.size).font(STT.monoSm).foregroundStyle(STT.zinc400)
+                            Text(row.reclaimable)
+                                .font(STT.monoSm)
+                                .foregroundStyle(row.kept ? STT.zinc600 : STT.amber)
+                        }
+                    }
+                    if diskUsage.volumeBytes > 0 {
+                        Text("Named volumes \(Formatters.bytes(diskUsage.volumeBytes)) are not removed by this clean.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc600)
+                            .padding(.top, 4)
+                    }
+                }
+            } else {
+                ScrollView {
+                    if loading && diskUsage.raw.isEmpty {
+                        ProgressView().controlSize(.small).padding(.vertical, 12)
+                    } else {
+                        Text(diskUsage.raw.isEmpty ? "—" : diskUsage.raw)
+                            .font(STT.monoSm)
+                            .foregroundStyle(STT.zinc300)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(10)
+                .frame(maxHeight: 160)
+                .background(STT.zinc900)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            Spacer()
+            HStack {
+                STTButton(title: "Back", kind: .ghost, action: onCancel)
+                Spacer()
+                STTButton(title: "Clean junk", symbol: "trash", kind: .destructive, action: onConfirm)
+            }
+        }
+    }
+}
+
+private struct DockerPullForm: View {
+    @EnvironmentObject var app: AppState
+    var onPull: (String) -> Void
+    @State private var image = ""
+    @State private var error: String?
+    @State private var localImages: [String] = []
+    @State private var hubResults: [DockerHubImage] = []
+    @State private var searchingHub = false
+    @State private var hubTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            DockerImageField(
+                text: $image,
+                placeholder: "mongo, nginx:latest…",
+                localImages: localImages,
+                hubResults: hubResults,
+                searching: searchingHub
+            )
+            .onChange(of: image) { _, newValue in
+                scheduleHubSearch(newValue)
+            }
+            if let error { ErrorBanner(text: error) }
+            Text("Pull continues in the background if you close this. Progress and cancel stay on the Docker tab.")
+                .font(.system(size: 11))
+                .foregroundStyle(STT.zinc500)
+            Spacer()
+            HStack {
+                Spacer()
+                STTButton(
+                    title: "Pull image",
+                    symbol: "arrow.down.circle",
+                    kind: .primary,
+                    enabled: !image.trimmingCharacters(in: .whitespaces).isEmpty
+                ) {
+                    let img = image.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard app.session.acceptsDockerImage(img) else {
+                        error = "Invalid image name"
+                        return
+                    }
+                    onPull(img)
+                }
+            }
+        }
+        .task {
+            localImages = await app.session.fetchDockerImages()
+        }
+        .onDisappear { hubTask?.cancel() }
+    }
+
+    private func scheduleHubSearch(_ query: String) {
+        hubTask?.cancel()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else {
+            hubResults = []
+            searchingHub = false
+            return
+        }
+        searchingHub = true
+        hubTask = Task {
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            let rows = await app.session.dockerSearch(query: q)
+            guard !Task.isCancelled else { return }
+            hubResults = rows
+            searchingHub = false
+        }
+    }
+}
+
+private struct DockerRunForm: View {
+    @EnvironmentObject var app: AppState
+    var initialImage: String = ""
+    var onDone: () -> Void
+    @State private var image = ""
+    @State private var name = ""
+    @State private var ports = ""
+    @State private var env = ""
+    @State private var extra = ""
+    @State private var restart = "unless-stopped"
+    @State private var detach = true
+    @State private var pullFirst = false
+    @State private var images: [String] = []
+    @State private var hubResults: [DockerHubImage] = []
+    @State private var searchingHub = false
+    @State private var hubTask: Task<Void, Never>?
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            DockerImageField(
+                text: $image,
+                placeholder: "mongo, nginx:latest…",
+                localImages: images,
+                hubResults: hubResults,
+                searching: searchingHub
+            )
+            .onChange(of: image) { _, newValue in
+                scheduleHubSearch(newValue)
+            }
+            if image.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !images.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(images.prefix(12), id: \.self) { img in
+                            Button(img) { image = img }
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc300)
+                                .padding(.horizontal, 8)
+                                .frame(height: 22)
+                                .background(STT.zinc800)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 10) {
+                STTField(label: "Name", text: $name, placeholder: "optional")
+                STTField(label: "Ports", text: $ports, placeholder: "8080:80, 443:443")
+            }
+            STTField(label: "Environment", text: $env, placeholder: "KEY=value, OTHER=1")
+            STTField(label: "Args", text: $extra, placeholder: "optional command after image")
+            HStack(spacing: 16) {
+                Picker("Restart", selection: $restart) {
+                    Text("no").tag("no")
+                    Text("always").tag("always")
+                    Text("unless-stopped").tag("unless-stopped")
+                    Text("on-failure").tag("on-failure")
+                }
+                .pickerStyle(.menu)
+                Toggle("Detach", isOn: $detach).toggleStyle(.checkbox).font(.system(size: 12)).foregroundStyle(STT.zinc300)
+                Toggle("Pull first", isOn: $pullFirst).toggleStyle(.checkbox).font(.system(size: 12)).foregroundStyle(STT.zinc300)
+            }
+            if let error { ErrorBanner(text: error) }
+            Spacer()
+            HStack {
+                Spacer()
+                STTButton(title: "Run container", symbol: "play.fill", kind: .primary, enabled: !image.trimmingCharacters(in: .whitespaces).isEmpty, loading: busy) {
+                    Task { await run() }
+                }
+            }
+        }
+        .task {
+            if image.isEmpty, !initialImage.isEmpty {
+                image = initialImage
+            }
+            images = await app.session.fetchDockerImages()
+        }
+        .onDisappear { hubTask?.cancel() }
+    }
+
+    private func scheduleHubSearch(_ query: String) {
+        hubTask?.cancel()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.count >= 2 else {
+            hubResults = []
+            searchingHub = false
+            return
+        }
+        searchingHub = true
+        hubTask = Task {
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            let rows = await app.session.dockerSearch(query: q)
+            guard !Task.isCancelled else { return }
+            hubResults = rows
+            searchingHub = false
+        }
+    }
+
+    private func run() async {
+        busy = true
+        error = nil
+        defer { busy = false }
+        let img = image.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if pullFirst {
+                _ = try await app.session.dockerPull(image: img)
+            }
+            _ = try await app.session.dockerRun(
+                image: img,
+                name: name,
+                ports: splitList(ports),
+                env: splitList(env),
+                restart: restart,
+                detach: detach,
+                extraArgs: extra
+            )
+            app.log("Docker run \(img)")
+            app.showToast("Started \(name.isEmpty ? img : name)")
+            onDone()
+        } catch {
+            self.error = error.localizedDescription
+            app.log("Docker run \(img)", status: .failure)
+        }
+    }
+
+    private func splitList(_ raw: String) -> [String] {
+        raw.split(whereSeparator: { $0 == "," || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+private struct DockerImageField: View {
+    @Binding var text: String
+    var placeholder: String = "nginx:latest"
+    var localImages: [String] = []
+    var hubResults: [DockerHubImage] = []
+    var searching: Bool = false
+    @State private var suggestionIndex = 0
+    @FocusState private var focused: Bool
+
+    private var suggestions: [DockerImageSuggestion] {
+        DockerImageCatalog.matches(text, local: localImages, hub: hubResults)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Image")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(STT.zinc400)
+                Spacer()
+                if searching {
+                    Text("Searching Hub…")
+                        .font(.system(size: 10))
+                        .foregroundStyle(STT.zinc600)
+                }
+            }
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(STT.mono)
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(STT.zinc900)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(focused ? STT.cyan : STT.zinc800, lineWidth: 1))
+                .focused($focused)
+                .onChange(of: text) { _, _ in
+                    suggestionIndex = 0
+                }
+                .onKeyPress(.tab) {
+                    acceptSuggestion()
+                    return .handled
+                }
+                .onKeyPress(.upArrow) {
+                    guard !suggestions.isEmpty else { return .ignored }
+                    suggestionIndex = max(0, suggestionIndex - 1)
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    guard !suggestions.isEmpty else { return .ignored }
+                    suggestionIndex = min(suggestions.count - 1, suggestionIndex + 1)
+                    return .handled
+                }
+
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(suggestions.enumerated()), id: \.element.id) { i, item in
+                        Button {
+                            text = item.name
+                            suggestionIndex = i
+                            focused = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(item.name)
+                                    .font(STT.mono)
+                                    .foregroundStyle(i == suggestionIndex ? STT.cyan : STT.zinc100)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(item.hint)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(STT.zinc500)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(i == suggestionIndex ? STT.zinc800 : Color.clear)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+        }
+    }
+
+    private func acceptSuggestion() {
+        guard suggestions.indices.contains(suggestionIndex) else { return }
+        text = suggestions[suggestionIndex].name
+    }
+}

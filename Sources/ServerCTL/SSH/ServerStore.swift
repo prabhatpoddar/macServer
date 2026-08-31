@@ -1,0 +1,111 @@
+import Foundation
+
+struct SavedServer: Codable, Identifiable, Equatable, Hashable {
+    var name: String
+    var host: String
+    var port: String
+    var username: String
+    var useSudo: Bool
+    var lastConnected: Date
+
+    var id: String { "\(username)@\(host):\(port)" }
+    var account: String { id }
+
+    var displayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? host : trimmed
+    }
+
+    var title: String { displayName }
+
+    var subtitle: String {
+        var parts = ["\(username)@\(host)", "port \(port)"]
+        if useSudo { parts.append("sudo") }
+        return parts.joined(separator: " · ")
+    }
+
+    var hasPassword: Bool { Keychain.password(account: account) != nil }
+
+    var initials: String {
+        let parts = username.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        if parts.count >= 2 {
+            return String((parts[0].prefix(1) + parts[1].prefix(1))).uppercased()
+        }
+        let trimmed = displayName.trimmingCharacters(in: .whitespaces)
+        return String(trimmed.prefix(2)).uppercased()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, host, port, username, useSudo, lastConnected
+    }
+
+    init(name: String, host: String, port: String, username: String, useSudo: Bool, lastConnected: Date) {
+        self.name = name
+        self.host = host
+        self.port = port
+        self.username = username
+        self.useSudo = useSudo
+        self.lastConnected = lastConnected
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decode(String.self, forKey: .port)
+        username = try c.decode(String.self, forKey: .username)
+        useSudo = try c.decodeIfPresent(Bool.self, forKey: .useSudo) ?? false
+        lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected) ?? Date()
+    }
+}
+
+enum ServerStore {
+    private static let key = "stt.savedServers"
+
+    static func load() -> [SavedServer] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              var list = try? JSONDecoder().decode([SavedServer].self, from: data) else {
+            return migrateLegacy()
+        }
+        list.sort { $0.lastConnected > $1.lastConnected }
+        return list
+    }
+
+    static func save(_ list: [SavedServer]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    static func upsert(_ server: SavedServer) -> [SavedServer] {
+        var list = load().filter { $0.id != server.id }
+        list.insert(server, at: 0)
+        if list.count > 40 { list = Array(list.prefix(40)) }
+        save(list)
+        return list
+    }
+
+    static func remove(id: String) -> [SavedServer] {
+        let list = load().filter { $0.id != id }
+        save(list)
+        Keychain.delete(account: id)
+        Keychain.delete(account: "sudo:\(id)")
+        return list
+    }
+
+    private static func migrateLegacy() -> [SavedServer] {
+        guard let host = UserDefaults.standard.string(forKey: "stt.host"), !host.isEmpty else {
+            return []
+        }
+        let server = SavedServer(
+            name: host,
+            host: host,
+            port: UserDefaults.standard.string(forKey: "stt.port") ?? "22",
+            username: UserDefaults.standard.string(forKey: "stt.user") ?? "",
+            useSudo: UserDefaults.standard.bool(forKey: "stt.sudo"),
+            lastConnected: Date()
+        )
+        save([server])
+        return [server]
+    }
+}
