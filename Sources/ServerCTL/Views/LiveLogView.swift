@@ -162,6 +162,50 @@ final class LogStreamController: ObservableObject {
         }
     }
 
+    func appendAndExecute(session: SSHSession, workingDirectory: String?, command: String) {
+        let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCmd.isEmpty else { return }
+
+        let fullCmd: String
+        if let dir = workingDirectory, !dir.isEmpty {
+            fullCmd = "cd \(dir) && \(trimmedCmd)"
+        } else {
+            fullCmd = trimmedCmd
+        }
+
+        stop(user: false)
+        generation += 1
+        let gen = generation
+        error = nil
+        userStopped = false
+        cancelled = false
+        exitCode = nil
+        running = true
+
+        nextID += 1
+        lines.append(LogLine(id: nextID, text: "$ \(trimmedCmd)", level: .info, isErr: false))
+
+        do {
+            let inbox = self.inbox
+            handle = try session.startStream(fullCmd, onLine: { [weak self] line, isErr in
+                if inbox.enqueue(line, isErr: isErr) {
+                    DispatchQueue.main.async {
+                        guard let self, self.generation == gen else { return }
+                        self.flush()
+                    }
+                }
+            }, onExit: { [weak self] status in
+                DispatchQueue.main.async {
+                    self?.handleExit(status, generation: gen)
+                }
+            })
+        } catch {
+            running = false
+            self.error = error.localizedDescription
+            onFinish?(1, false)
+        }
+    }
+
     func stop(user: Bool = true) {
         if user && running {
             userStopped = true
@@ -408,8 +452,25 @@ struct LiveLogPane: View {
 }
 
 struct JobTerminalPane: View {
+    @EnvironmentObject var app: AppState
     @ObservedObject var controller: LogStreamController
+    var projectPath: String? = nil
+    var projectName: String? = nil
     var onCancel: () -> Void
+
+    enum ResolutionMode: String, CaseIterable, Identifiable {
+        case manual = "Interactive Terminal 💻"
+        case ai = "Solve with AI ✨"
+        var id: String { rawValue }
+    }
+
+    @State private var resolutionMode: ResolutionMode = .manual
+    @State private var manualCommandInput = ""
+    @State private var isAnalyzingAI = false
+    @State private var aiSuggestion: GeminiFixSuggestion? = nil
+    @State private var aiError: String? = nil
+    @State private var inlineApiKeyInput = ""
+    @State private var hasExecutedManual = false
 
     private var statusText: String {
         if controller.running { return "Running" }
@@ -417,7 +478,7 @@ struct JobTerminalPane: View {
         if let code = controller.exitCode {
             return code == 0 ? "Succeeded" : "Failed · exit \(code)"
         }
-        return "Waiting"
+        return "Interactive"
     }
 
     private var statusColor: Color {
@@ -425,11 +486,20 @@ struct JobTerminalPane: View {
         if controller.cancelled { return STT.zinc400 }
         if controller.exitCode == 0 { return STT.emerald }
         if controller.exitCode != nil { return STT.red }
-        return STT.zinc500
+        return STT.cyan
+    }
+
+    private var workingDirPrompt: String {
+        if let path = projectPath, !path.isEmpty {
+            let folder = (path as NSString).lastPathComponent
+            return "Type SSH command in \(folder)… (e.g. npm install, git status)"
+        }
+        return "Type SSH command to run… (e.g. ls -la, git status)"
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            // Header Bar
             HStack(spacing: 8) {
                 Circle()
                     .fill(statusColor)
@@ -439,10 +509,21 @@ struct JobTerminalPane: View {
                     .font(STT.monoXs)
                     .tracking(0.8)
                     .foregroundStyle(statusColor)
+
                 Text("\(controller.lines.count) lines")
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc600)
+
                 Spacer()
+
+                Picker("Mode", selection: $resolutionMode) {
+                    ForEach(ResolutionMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 290)
+
                 Toggle("Follow", isOn: $controller.follow)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
@@ -452,49 +533,16 @@ struct JobTerminalPane: View {
             .padding(.vertical, 10)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
+            // AI Resolution Drawer (when AI mode selected)
+            if resolutionMode == .ai {
+                aiAssistantDrawer
+            }
+
+            // Main Live Interactive Terminal
             terminal
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if !controller.running, let code = controller.exitCode, code != 0 {
-                let logText = controller.lines.map(\.text).joined(separator: "\n")
-                let diagnostics = BuildDiagnostics.analyzeBuildLog(logText)
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "wrench.and.screwdriver.fill")
-                            .foregroundStyle(STT.amber)
-                        Text(code == 79 ? "MERGE CONFLICT ENCOUNTERED" : "BUILD FAILURE DIAGNOSTICS")
-                            .font(STT.monoXs)
-                            .tracking(1)
-                            .foregroundStyle(STT.amber)
-                    }
-                    if code == 79 {
-                        Text("Git pull encountered unmerged files during deployment. Use the 'Resolve Conflicts' tool on the project page to select merge strategy.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(STT.zinc300)
-                    } else {
-                        ForEach(diagnostics) { diag in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(diag.title)
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(STT.red)
-                                Text(diag.description)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(STT.zinc300)
-                                Text("Suggested Fix: \(diag.suggestedFix)")
-                                    .font(STT.monoXs)
-                                    .foregroundStyle(STT.cyan)
-                            }
-                            .padding(8)
-                            .background(STT.zinc900)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                        }
-                    }
-                }
-                .padding(10)
-                .background(STT.amber.opacity(0.12))
-                .overlay(alignment: .top) { STT.border.frame(height: 1) }
-            }
-
+            // Footer Bar
             HStack(spacing: 8) {
                 STTButton(title: "Copy log", symbol: "doc.on.doc", kind: .ghost, enabled: !controller.lines.isEmpty) {
                     copyLog()
@@ -502,7 +550,7 @@ struct JobTerminalPane: View {
                 Spacer()
                 if controller.running {
                     STTButton(title: "Cancel", symbol: "stop.fill", kind: .destructive, action: onCancel)
-                } else if controller.exitCode == 0 {
+                } else if controller.exitCode == 0 && !hasExecutedManual {
                     Badge(text: "Done", kind: .success)
                 } else if controller.exitCode == 79 {
                     Badge(text: "Merge Conflict", kind: .warning)
@@ -516,6 +564,141 @@ struct JobTerminalPane: View {
         .background(STT.zinc900)
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+        .onAppear {
+            if controller.exitCode != nil && controller.exitCode != 0 {
+                resolutionMode = .ai
+                if app.hasGeminiApiKey && aiSuggestion == nil {
+                    executeAIAnalysis()
+                }
+            }
+        }
+    }
+
+    private var aiAssistantDrawer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !app.hasGeminiApiKey {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key.fill")
+                            .foregroundStyle(STT.amber)
+                        Text("Gemini API key is required to analyze errors with AI.")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(STT.amber)
+                    }
+
+                    HStack(spacing: 8) {
+                        SecureField("Paste Gemini API Key...", text: $inlineApiKeyInput)
+                            .textFieldStyle(.plain)
+                            .font(STT.monoSm)
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .background(STT.zinc900)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc700, lineWidth: 1))
+
+                        STTButton(title: "Save & Analyze", symbol: "sparkles", kind: .primary) {
+                            if !inlineApiKeyInput.isEmpty {
+                                app.saveGeminiApiKey(inlineApiKeyInput)
+                                executeAIAnalysis()
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .background(STT.amber.opacity(0.1))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            } else if isAnalyzingAI {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Gemini AI is inspecting deployment failure log...")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.cyan)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(STT.zinc950)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            } else if let suggestion = aiSuggestion {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(STT.cyan)
+                        Text(suggestion.summary)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(STT.cyan)
+                        Spacer()
+                        STTButton(title: "Re-analyze", symbol: "arrow.clockwise", kind: .ghost) {
+                            executeAIAnalysis()
+                        }
+                    }
+
+                    Text(suggestion.explanation)
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc300)
+
+                    if !suggestion.suggestedCommands.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("SUGGESTED FIX COMMANDS:")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc400)
+
+                            ForEach(suggestion.suggestedCommands) { cmd in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(cmd.command)
+                                            .font(STT.monoSm)
+                                            .foregroundStyle(STT.emerald)
+                                            .textSelection(.enabled)
+                                        Text(cmd.description)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(STT.zinc400)
+                                    }
+
+                                    Spacer()
+
+                                    STTButton(title: "Insert", symbol: "square.and.pencil", kind: .ghost) {
+                                        manualCommandInput = cmd.command
+                                        resolutionMode = .manual
+                                    }
+
+                                    STTButton(title: "Run Command", symbol: "play.fill", kind: .primary) {
+                                        runSuggestedCommand(cmd.command)
+                                    }
+                                }
+                                .padding(6)
+                                .background(STT.zinc900)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                            }
+                        }
+                    }
+                }
+                .padding(10)
+                .background(STT.cyan.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.cyan.opacity(0.2), lineWidth: 1))
+            } else {
+                HStack(spacing: 10) {
+                    if let error = aiError {
+                        Text(error)
+                            .font(STT.monoSm)
+                            .foregroundStyle(STT.red)
+                    } else {
+                        Text("Ready to analyze deployment failure log with Gemini AI.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc400)
+                    }
+                    Spacer()
+                    STTButton(title: "Analyze Error with AI", symbol: "sparkles", kind: .primary) {
+                        executeAIAnalysis()
+                    }
+                }
+                .padding(8)
+                .background(STT.zinc950)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .padding(10)
+        .background(STT.zinc950)
+        .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
     }
 
     private var terminal: some View {
@@ -542,6 +725,7 @@ struct JobTerminalPane: View {
                         }
                         .id(line.id)
                     }
+
                     if controller.running {
                         HStack(spacing: 8) {
                             Text(prompt)
@@ -553,28 +737,110 @@ struct JobTerminalPane: View {
                                 .opacity(0.85)
                         }
                         .id("cursor")
+                    } else {
+                        // Live Interactive Prompt Line right inside the terminal flow!
+                        HStack(alignment: .center, spacing: 8) {
+                            Text(prompt)
+                                .font(STT.monoSm)
+                                .fontWeight(.bold)
+                                .foregroundStyle(STT.cyan)
+
+                            TextField(workingDirPrompt, text: $manualCommandInput)
+                                .textFieldStyle(.plain)
+                                .font(STT.monoSm)
+                                .foregroundStyle(STT.zinc100)
+                                .onSubmit {
+                                    executeManualCommand()
+                                }
+
+                            if !manualCommandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button {
+                                    executeManualCommand()
+                                } label: {
+                                    Image(systemName: "arrow.right.circle.fill")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(STT.cyan)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .id("terminal-prompt")
                     }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(Color.black.opacity(0.35))
+            .background(Color.black.opacity(0.85))
             .onChange(of: controller.lines.count) {
                 guard controller.follow else { return }
                 if controller.running {
                     proxy.scrollTo("cursor", anchor: .bottom)
-                } else if let id = controller.lines.last?.id {
-                    proxy.scrollTo(id, anchor: .bottom)
+                } else {
+                    proxy.scrollTo("terminal-prompt", anchor: .bottom)
                 }
             }
             .onChange(of: controller.running) {
-                guard controller.follow, let id = controller.lines.last?.id else { return }
-                proxy.scrollTo(id, anchor: .bottom)
+                guard controller.follow else { return }
+                if controller.running {
+                    proxy.scrollTo("cursor", anchor: .bottom)
+                } else {
+                    proxy.scrollTo("terminal-prompt", anchor: .bottom)
+                }
             }
         }
     }
 
     private var prompt: String { "›" }
+
+    private func executeManualCommand() {
+        let cmd = manualCommandInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cmd.isEmpty else { return }
+        manualCommandInput = ""
+        hasExecutedManual = true
+        controller.appendAndExecute(session: app.session, workingDirectory: projectPath, command: cmd)
+    }
+
+    private func runSuggestedCommand(_ command: String) {
+        hasExecutedManual = true
+        controller.appendAndExecute(session: app.session, workingDirectory: projectPath, command: command)
+    }
+
+    private func executeAIAnalysis() {
+        let logText = controller.lines.map(\.text).joined(separator: "\n")
+        let trimmedLog = logText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLog.isEmpty else {
+            self.aiError = "No log output available to analyze."
+            self.isAnalyzingAI = false
+            return
+        }
+
+        isAnalyzingAI = true
+        aiError = nil
+
+        Task {
+            defer {
+                Task { @MainActor in
+                    self.isAnalyzingAI = false
+                }
+            }
+            do {
+                let suggestion = try await GeminiService.shared.analyzeDeploymentError(
+                    logText: trimmedLog,
+                    projectName: projectName ?? "Project",
+                    projectPath: projectPath ?? app.projectsRoot,
+                    apiKey: app.geminiApiKey
+                )
+                await MainActor.run {
+                    self.aiSuggestion = suggestion
+                }
+            } catch {
+                await MainActor.run {
+                    self.aiError = error.localizedDescription
+                }
+            }
+        }
+    }
 
     private func copyLog() {
         let text = controller.lines.map(\.text).joined(separator: "\n")
@@ -582,3 +848,4 @@ struct JobTerminalPane: View {
         NSPasteboard.general.setString(text, forType: .string)
     }
 }
+

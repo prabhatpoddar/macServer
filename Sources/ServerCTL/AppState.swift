@@ -11,6 +11,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case storage = "Storage & Services"
     case packages = "System Packages (APT)"
     case github = "GitHub Integration"
+    case gemini = "Gemini AI"
     case appPrefs = "App & Terminal"
 
     var id: String { rawValue }
@@ -24,6 +25,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .storage: return "internaldrive"
         case .packages: return "shippingbox"
         case .github: return "key.fill"
+        case .gemini: return "sparkles"
         case .appPrefs: return "terminal"
         }
     }
@@ -136,6 +138,9 @@ final class AppState: ObservableObject {
     @Published var githubToken = ""
     @Published var githubTokenSaved = false
 
+    @Published var geminiApiKey = ""
+    @Published var geminiApiKeySaved = false
+
     // MARK: - Health & Uptime State
     @Published var healthAlertRules: [HealthAlertRule] = [
         HealthAlertRule(metricName: "CPU Usage", thresholdPercent: 85.0),
@@ -199,6 +204,37 @@ final class AppState: ObservableObject {
 
     static let githubKeychainAccount = "github-pat"
 
+    var hasGeminiApiKey: Bool {
+        geminiApiKeySaved || !geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var geminiApiKeyMasked: String {
+        let k = geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard k.count > 8 else { return geminiApiKeySaved ? "Saved in Keychain" : "Not set" }
+        return "\(k.prefix(4))…\(k.suffix(4))"
+    }
+
+    static let geminiKeychainAccount = "gemini-api-key"
+
+    func saveGeminiApiKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            Keychain.delete(account: Self.geminiKeychainAccount)
+            geminiApiKey = ""
+            geminiApiKeySaved = false
+        } else {
+            Keychain.save(password: trimmed, account: Self.geminiKeychainAccount)
+            geminiApiKey = trimmed
+            geminiApiKeySaved = true
+        }
+    }
+
+    func clearGeminiApiKey() {
+        Keychain.delete(account: Self.geminiKeychainAccount)
+        geminiApiKey = ""
+        geminiApiKeySaved = false
+    }
+
     init() {
         NotificationManager.shared.requestAuthorization()
         let account = "\(username)@\(host):\(port)"
@@ -211,6 +247,10 @@ final class AppState: ObservableObject {
         if let token = Keychain.password(account: Self.githubKeychainAccount), !token.isEmpty {
             githubToken = token
             githubTokenSaved = true
+        }
+        if let key = Keychain.password(account: Self.geminiKeychainAccount), !key.isEmpty {
+            geminiApiKey = key
+            geminiApiKeySaved = true
         }
         dockerTasks.onNotify = { [weak self] message, isError in
             self?.showToast(message, isError: isError)

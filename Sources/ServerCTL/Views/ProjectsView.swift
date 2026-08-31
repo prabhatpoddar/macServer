@@ -35,6 +35,7 @@ struct ProjectsView: View {
     private struct ProjectJob: Equatable {
         var title: String
         var project: String
+        var projectPath: String?
         var kind: Kind
         enum Kind: String { case pull, push, deploy, create }
     }
@@ -142,10 +143,15 @@ struct ProjectsView: View {
                     height: 560,
                     onClose: closeJob
                 ) {
-                    JobTerminalPane(controller: jobLogs, onCancel: {
-                        jobLogs.stop()
-                        busy = nil
-                    })
+                    JobTerminalPane(
+                        controller: jobLogs,
+                        projectPath: job.projectPath ?? selected?.path ?? cloneParent,
+                        projectName: job.project,
+                        onCancel: {
+                            jobLogs.stop()
+                            busy = nil
+                        }
+                    )
                     .padding(12)
                 }
                 .zIndex(30)
@@ -665,7 +671,7 @@ struct ProjectsView: View {
         case .create:
             return
         }
-        startCommand(title: kind == .pull ? "git pull" : (kind == .push ? "git push" : entry.deployLabel), project: entry.name, kind: kind, command: command)
+        startCommand(title: kind == .pull ? "git pull" : (kind == .push ? "git push" : entry.deployLabel), project: entry.name, projectPath: entry.path, kind: kind, command: command)
         busy = "\(entry.id)-\(kind.rawValue)"
     }
 
@@ -698,12 +704,13 @@ struct ProjectsView: View {
             pm2Name: plan.pm2Name,
             pm2Start: plan.pm2Start
         )
-        startCommand(title: "Add project", project: plan.folder, kind: .create, command: command)
+        let createdPath = "\(plan.parent)/\(plan.folder)"
+        startCommand(title: "Add project", project: plan.folder, projectPath: createdPath, kind: .create, command: command)
         busy = "create-\(plan.folder)"
     }
 
-    private func startCommand(title: String, project: String, kind: ProjectJob.Kind, command: String) {
-        job = ProjectJob(title: title, project: project, kind: kind)
+    private func startCommand(title: String, project: String, projectPath: String? = nil, kind: ProjectJob.Kind, command: String) {
+        job = ProjectJob(title: title, project: project, projectPath: projectPath, kind: kind)
         jobLogs.clear()
         jobLogs.start(session: app.session, command: command)
     }

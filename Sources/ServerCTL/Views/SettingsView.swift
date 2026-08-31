@@ -26,6 +26,11 @@ struct SettingsView: View {
     @State private var testingGitHubToken = false
     @State private var gitHubTokenStatus: (valid: Bool, message: String)?
 
+    // Gemini AI Integration State
+    @State private var geminiKeyInput = ""
+    @State private var testingGeminiKey = false
+    @State private var geminiKeyStatus: (valid: Bool, message: String)?
+
     // User Management State
     @State private var remoteUsers: [RemoteUser] = []
     @State private var userActivities: [RemoteUserActivity] = []
@@ -151,6 +156,8 @@ struct SettingsView: View {
                                     aptUpdatesCard
                                 case .github:
                                     githubIntegrationCard
+                                case .gemini:
+                                    geminiIntegrationCard
                                 case .appPrefs:
                                     preferencesCard
                                 }
@@ -1203,6 +1210,132 @@ struct SettingsView: View {
                 }
             }
             .padding(.top, 10)
+        }
+    }
+
+    // MARK: - Section: Gemini AI Integration
+    private var geminiIntegrationCard: some View {
+        STTCard {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GEMINI AI INTEGRATION")
+                        .font(STT.monoXs)
+                        .tracking(1)
+                        .foregroundStyle(STT.zinc400)
+                    Text("Configure your Google Gemini API key to enable AI-powered deployment error diagnosis and resolution suggestions.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc500)
+                }
+                Spacer()
+                if app.geminiApiKeySaved {
+                    Badge(text: "Keychain Secured", kind: .success)
+                } else {
+                    Badge(text: "Key Not Set", kind: .warning)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Gemini API Key")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+
+                    HStack(spacing: 8) {
+                        SecureField("Enter Gemini API key (e.g. AIzaSy...)", text: $geminiKeyInput)
+                            .textFieldStyle(.plain)
+                            .font(STT.monoSm)
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                            .background(STT.zinc900)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                            .onAppear {
+                                if geminiKeyInput.isEmpty && app.hasGeminiApiKey {
+                                    geminiKeyInput = app.geminiApiKey
+                                }
+                            }
+
+                        STTButton(title: "Save Key", symbol: "checkmark", kind: .primary) {
+                            app.saveGeminiApiKey(geminiKeyInput)
+                            app.showToast("Gemini API key saved to Keychain")
+                            geminiKeyStatus = nil
+                        }
+
+                        if app.hasGeminiApiKey {
+                            STTButton(title: "Clear", symbol: "trash", kind: .ghost) {
+                                app.clearGeminiApiKey()
+                                geminiKeyInput = ""
+                                geminiKeyStatus = nil
+                                app.showToast("Gemini API key cleared")
+                            }
+                        }
+                    }
+                }
+
+                if app.hasGeminiApiKey {
+                    HStack(spacing: 10) {
+                        STTButton(
+                            title: testingGeminiKey ? "Testing…" : "Test API Key",
+                            symbol: "sparkles",
+                            kind: .outline,
+                            loading: testingGeminiKey
+                        ) {
+                            executeTestGeminiKey()
+                        }
+
+                        if let status = geminiKeyStatus {
+                            HStack(spacing: 5) {
+                                Image(systemName: status.valid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(status.valid ? STT.emerald : STT.red)
+                                Text(status.message)
+                                    .font(STT.monoSm)
+                                    .foregroundStyle(status.valid ? STT.emerald : STT.red)
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(STT.cyan)
+                    Text("Don't have an API key? Get a free key from ")
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc400) +
+                    Text("Google AI Studio (aistudio.google.com)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(STT.cyan)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(STT.cyan.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.cyan.opacity(0.2), lineWidth: 1))
+            }
+            .padding(.top, 10)
+        }
+    }
+
+    private func executeTestGeminiKey() {
+        let key = app.geminiApiKey.isEmpty ? geminiKeyInput : app.geminiApiKey
+        guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        testingGeminiKey = true
+        geminiKeyStatus = nil
+        Task {
+            do {
+                let valid = try await GeminiService.shared.testApiKey(key)
+                await MainActor.run {
+                    self.testingGeminiKey = false
+                    if valid {
+                        self.geminiKeyStatus = (true, "Gemini API key is valid and operational!")
+                    } else {
+                        self.geminiKeyStatus = (false, "Key validation failed.")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.testingGeminiKey = false
+                    self.geminiKeyStatus = (false, error.localizedDescription)
+                }
+            }
         }
     }
 
