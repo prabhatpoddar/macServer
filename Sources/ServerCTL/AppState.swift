@@ -200,6 +200,7 @@ final class AppState: ObservableObject {
     static let githubKeychainAccount = "github-pat"
 
     init() {
+        NotificationManager.shared.requestAuthorization()
         let account = "\(username)@\(host):\(port)"
         if let saved = Keychain.password(account: account) {
             password = saved
