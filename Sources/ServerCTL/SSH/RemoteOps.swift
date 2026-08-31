@@ -1557,7 +1557,8 @@ extension SSHSession {
         data = {}
         if os.path.isfile(p):
             try:
-                data = json.load(open(p))
+                with open(p, "r") as f:
+                    data = json.load(f)
             except Exception:
                 data = {}
         if not isinstance(data, dict):
@@ -1574,7 +1575,9 @@ extension SSHSession {
         if folder_name and folder_name != pid:
             data[folder_name] = row
         try:
-            open(p, "w").write(json.dumps(data, indent=2) + "\n")
+            with open(p, "w") as f:
+                json.dump(data, f, indent=2)
+                f.write("\n")
         except Exception as e:
             sys.stderr.write("Failed writing central projects.json: " + str(e) + "\n")
 
@@ -1583,7 +1586,8 @@ extension SSHSession {
             lmeta = {}
             if os.path.isfile(stt_p):
                 try:
-                    lmeta = json.load(open(stt_p)) or {}
+                    with open(stt_p, "r") as f:
+                        lmeta = json.load(f) or {}
                 except Exception:
                     lmeta = {}
             if tgt:
@@ -1592,7 +1596,9 @@ extension SSHSession {
                 lmeta["runtime"] = rt
             lmeta["updatedAt"] = now_iso
             try:
-                open(stt_p, "w").write(json.dumps(lmeta, indent=2) + "\n")
+                with open(stt_p, "w") as f:
+                    json.dump(lmeta, f, indent=2)
+                    f.write("\n")
             except Exception as e:
                 sys.stderr.write("Failed writing local .stt-project.json: " + str(e) + "\n")
         print("ok")
@@ -1636,14 +1642,17 @@ extension SSHSession {
         meta = "/var/www/serverLogs/projects.json"
         if os.path.isfile(meta):
             try:
-                data = json.load(open(meta))
+                with open(meta, "r") as f:
+                    data = json.load(f)
             except Exception:
                 data = {}
             if isinstance(data, dict):
                 data.pop(pid, None)
                 name = os.path.basename(path)
                 data.pop(name, None)
-                open(meta, "w").write(json.dumps(data, indent=2) + "\n")
+                with open(meta, "w") as f:
+                    json.dump(data, f, indent=2)
+                    f.write("\n")
                 print("cleared project meta")
         PY
         """
@@ -2146,7 +2155,8 @@ extension SSHSession {
         data = {}
         if os.path.isfile(p):
             try:
-                data = json.load(open(p))
+                with open(p, "r") as f:
+                    data = json.load(f)
             except Exception:
                 data = {}
         if not isinstance(data, dict):
@@ -2158,7 +2168,9 @@ extension SSHSession {
             row["runtime"] = rt
         row["updatedAt"] = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
         data[pid] = row
-        open(p, "w").write(json.dumps(data, indent=2) + "\n")
+        with open(p, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
         print("saved project meta")
         PY
         echo DONE
