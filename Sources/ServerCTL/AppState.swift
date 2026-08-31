@@ -266,6 +266,10 @@ final class AppState: ObservableObject {
             rememberServer(name: serverName, host: host, port: port, user: user)
             log("SSH connected \(user)@\(host):\(portNum)\(sudoActive ? " (sudo)" : "")", status: .success)
             showToast(sudoActive ? "Connected as sudo (root)" : "Connected to \(serverName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : serverName)")
+            NotificationManager.shared.sendNotification(
+                title: "🔌 SSH Connected",
+                body: "Connected to \(serverName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : serverName) (\(user)@\(host):\(portNum))"
+            )
             startHeartbeat()
             await refreshMongoAvailability()
         } catch {
@@ -288,6 +292,10 @@ final class AppState: ObservableObject {
         if !quiet {
             log("SSH disconnected", status: .success)
             showToast("Disconnected")
+            NotificationManager.shared.sendNotification(
+                title: "⚠️ SSH Disconnected",
+                body: "SSH session ended."
+            )
         }
     }
 
@@ -438,10 +446,17 @@ final class AppState: ObservableObject {
                         self.mongoAvailable = false
                         self.connectError = "SSH session dropped"
                         self.showToast("SSH session dropped", isError: true)
+                        NotificationManager.shared.sendNotification(
+                            title: "🚨 SSH Session Dropped",
+                            body: "Connection to remote server was lost.",
+                            identifierKey: "ssh_dropped"
+                        )
                     }
                     return
                 }
                 await self.refreshMongoAvailability()
+                await self.checkUptimeTargets()
+                await self.pollBackgroundAlertsAndLogins()
             }
         }
     }
@@ -1183,6 +1198,10 @@ final class AppState: ObservableObject {
         let startTime = Date()
         let cmd = "cd \(pipeline.projectPath) && \(pipeline.deployScript)"
         showToast("Starting deployment for \(pipeline.name)...")
+        NotificationManager.shared.sendNotification(
+            title: "🚀 Deployment Started",
+            body: "Pipeline '\(pipeline.name)' started for branch '\(pipeline.gitBranch)'."
+        )
 
         do {
             let output = try await session.exec(cmd)
@@ -1200,6 +1219,10 @@ final class AppState: ObservableObject {
             }
             showToast("Deployment for \(pipeline.name) succeeded!")
             log("Deployed \(pipeline.name)", status: .success)
+            NotificationManager.shared.sendNotification(
+                title: "✅ Deployment Succeeded",
+                body: "Deployment for '\(pipeline.name)' (\(commitSHA)) completed in \(duration)s."
+            )
         } catch {
             let duration = Int(Date().timeIntervalSince(startTime))
             let record = DeploymentRecord(pipelineId: pipeline.id, pipelineName: pipeline.name, commitSHA: "failed", commitMessage: "Deployment failed", status: "failed", durationSeconds: duration, logOutput: error.localizedDescription)
@@ -1210,6 +1233,10 @@ final class AppState: ObservableObject {
             }
             showToast("Deployment for \(pipeline.name) failed", isError: true)
             log("Deployment failed for \(pipeline.name)", status: .failure)
+            NotificationManager.shared.sendNotification(
+                title: "❌ Deployment Failed",
+                body: "Deployment for '\(pipeline.name)' failed: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -1223,14 +1250,111 @@ final class AppState: ObservableObject {
             if let res = try? await session.exec(cmd) {
                 let parts = res.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).components(separatedBy: ":")
                 if parts.count >= 2, let code = Int(parts[0]), let latencyDouble = Double(parts[1]) {
+                    let wasUp = target.isUp
+                    let nowUp = (code >= 200 && code < 400)
                     updated[i].statusCode = code
                     updated[i].latencyMs = Int(latencyDouble * 1000)
-                    updated[i].isUp = (code >= 200 && code < 400)
+                    updated[i].isUp = nowUp
                     updated[i].lastChecked = Date()
+
+                    if wasUp && !nowUp {
+                        NotificationManager.shared.sendNotification(
+                            title: "🚨 Uptime Alert: \(target.name) is DOWN",
+                            body: "\(target.url) returned HTTP status \(code).",
+                            identifierKey: "uptime_down_\(target.id)",
+                            cooldownSeconds: 300
+                        )
+                    } else if !wasUp && nowUp {
+                        NotificationManager.shared.sendNotification(
+                            title: "🟢 Uptime Recovery: \(target.name) is UP",
+                            body: "\(target.url) is back online (HTTP \(code)).",
+                            identifierKey: "uptime_up_\(target.id)",
+                            cooldownSeconds: 300
+                        )
+                    }
                 }
             }
         }
         self.uptimeTargets = updated
+    }
+
+    func evaluateHealthTelemetry(cpu: Double, ram: Double, disk: Double) {
+        if let cpuRule = healthAlertRules.first(where: { $0.metricName == "CPU Usage" }), cpuRule.isEnabled {
+            if cpu > cpuRule.thresholdPercent {
+                if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "CPU Usage" }) {
+                    healthAlertRules[idx].isTriggered = true
+                    healthAlertRules[idx].lastTriggeredAt = Date()
+                }
+                NotificationManager.shared.sendNotification(
+                    title: "🔥 High CPU Usage Alert",
+                    body: String(format: "Server CPU load is at %.1f%% (threshold: %.0f%%)", cpu, cpuRule.thresholdPercent),
+                    identifierKey: "alert_cpu_high",
+                    cooldownSeconds: 300
+                )
+            } else if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "CPU Usage" }) {
+                healthAlertRules[idx].isTriggered = false
+            }
+        }
+
+        if let ramRule = healthAlertRules.first(where: { $0.metricName == "Memory Usage" }), ramRule.isEnabled {
+            if ram > ramRule.thresholdPercent {
+                if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Memory Usage" }) {
+                    healthAlertRules[idx].isTriggered = true
+                    healthAlertRules[idx].lastTriggeredAt = Date()
+                }
+                NotificationManager.shared.sendNotification(
+                    title: "🧠 High Memory Usage Alert",
+                    body: String(format: "Server RAM usage is at %.1f%% (threshold: %.0f%%)", ram, ramRule.thresholdPercent),
+                    identifierKey: "alert_ram_high",
+                    cooldownSeconds: 300
+                )
+            } else if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Memory Usage" }) {
+                healthAlertRules[idx].isTriggered = false
+            }
+        }
+
+        if let diskRule = healthAlertRules.first(where: { $0.metricName == "Disk Usage" }), diskRule.isEnabled {
+            if disk > diskRule.thresholdPercent {
+                if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Disk Usage" }) {
+                    healthAlertRules[idx].isTriggered = true
+                    healthAlertRules[idx].lastTriggeredAt = Date()
+                }
+                NotificationManager.shared.sendNotification(
+                    title: "💾 Storage Warning: Disk Full",
+                    body: String(format: "Server disk usage is at %.1f%% (threshold: %.0f%%)", disk, diskRule.thresholdPercent),
+                    identifierKey: "alert_disk_high",
+                    cooldownSeconds: 300
+                )
+            } else if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Disk Usage" }) {
+                healthAlertRules[idx].isTriggered = false
+            }
+        }
+    }
+
+    func pollBackgroundAlertsAndLogins() async {
+        guard isConnected else { return }
+        if let h = try? await session.fetchHealth() {
+            await MainActor.run {
+                self.evaluateHealthTelemetry(cpu: h.cpu, ram: h.ram, disk: h.disk)
+            }
+        }
+
+        if let whoRaw = try? await session.exec("who 2>/dev/null || w -h 2>/dev/null") {
+            let lines = whoRaw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            for line in lines {
+                let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+                if parts.count >= 2 {
+                    let username = String(parts[0])
+                    let tty = String(parts[1])
+                    NotificationManager.shared.sendNotification(
+                        title: "👤 New User Logged In",
+                        body: "User '\(username)' logged in on \(tty).",
+                        identifierKey: "user_login_\(username)_\(tty)",
+                        cooldownSeconds: 600
+                    )
+                }
+            }
+        }
     }
 }
 
