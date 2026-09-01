@@ -37,7 +37,7 @@ struct ConnectView: View {
                     .foregroundStyle(Color(red: 9 / 255, green: 9 / 255, blue: 11 / 255))
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text("ServerCTL")
+                Text("OpsDeck")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white)
                     .shadow(color: .black.opacity(0.6), radius: 8, y: 1)

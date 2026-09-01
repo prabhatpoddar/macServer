@@ -1500,7 +1500,7 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("ServerCTL for macOS")
+                    Text("OpsDeck for macOS")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(STT.zinc100)
                     Text("Version 1.2.0 · Native Swift 5.9 · SSH ControlMaster Transport")

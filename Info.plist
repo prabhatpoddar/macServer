@@ -11,9 +11,9 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>ServerCTL</string>
+	<string>OpsDeck</string>
 	<key>CFBundleDisplayName</key>
-	<string>ServerCTL</string>
+	<string>OpsDeck</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
@@ -29,7 +29,7 @@
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>ServerCTL uses SSH to manage your servers on the local network.</string>
+	<string>OpsDeck uses SSH to manage your servers on the local network.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Spacetotech</string>
 </dict>

@@ -1,3 +1,4 @@
+# macOS & Swift build output
 .build/
 build_user/
 .swiftpm/
@@ -9,4 +10,15 @@ build_user/
 DerivedData/
 .DS_Store
 
-
+# Android & Gradle build output
+*.apk
+*.aab
+android/.gradle/
+android/build/
+android/app/build/
+android/captures/
+android/.idea/
+android/*.iml
+android/app/*.iml
+local.properties
+.gradle/

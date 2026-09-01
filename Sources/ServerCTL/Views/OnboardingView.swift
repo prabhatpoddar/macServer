@@ -212,12 +212,12 @@ struct OnboardingView: View {
                     Spacer()
 
                     Button(action: requestNotificationPermission) {
-                        Text(notificationStatus == "Granted" ? "Granted" : "Grant Access")
+                        Text(notificationStatus == "Granted" ? "Granted" : (notificationStatus == "Denied" ? "Open Settings" : "Grant Access"))
                             .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(notificationStatus == "Granted" ? STT.emerald : .black)
+                            .foregroundStyle(notificationStatus == "Granted" ? STT.emerald : (notificationStatus == "Denied" ? STT.red : .black))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(notificationStatus == "Granted" ? STT.emerald.opacity(0.15) : STT.cyan, in: RoundedRectangle(cornerRadius: 6))
+                            .background(notificationStatus == "Granted" ? STT.emerald.opacity(0.15) : (notificationStatus == "Denied" ? STT.red.opacity(0.15) : STT.cyan), in: RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)
                     .disabled(notificationStatus == "Granted")
@@ -226,6 +226,9 @@ struct OnboardingView: View {
                 .background(STT.card, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.border, lineWidth: 1))
             }
+        }
+        .onAppear {
+            checkNotificationStatus()
         }
     }
 
@@ -323,10 +326,32 @@ struct OnboardingView: View {
 
     // MARK: - Actions
 
-    private func requestNotificationPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+    private func checkNotificationStatus() {
+        NotificationManager.shared.updateAuthorizationStatus()
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
             DispatchQueue.main.async {
-                self.notificationStatus = granted ? "Granted" : "Denied"
+                switch settings.authorizationStatus {
+                case .authorized, .provisional:
+                    self.notificationStatus = "Granted"
+                case .denied:
+                    self.notificationStatus = "Denied"
+                default:
+                    self.notificationStatus = "Not Requested"
+                }
+            }
+        }
+    }
+
+    private func requestNotificationPermission() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            if settings.authorizationStatus == .denied {
+                DispatchQueue.main.async {
+                    NotificationManager.shared.openSystemNotificationSettings()
+                }
+            } else {
+                NotificationManager.shared.requestAuthorization { _ in
+                    self.checkNotificationStatus()
+                }
             }
         }
     }

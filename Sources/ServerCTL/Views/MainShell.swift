@@ -86,7 +86,7 @@ struct SidebarView: View {
                         .foregroundStyle(Color(red: 9 / 255, green: 9 / 255, blue: 11 / 255))
                 }
                 if !app.sidebarCollapsed {
-                    Text("ServerCTL").font(.system(size: 13, weight: .semibold)).foregroundStyle(STT.zinc100)
+                    Text("OpsDeck").font(.system(size: 13, weight: .semibold)).foregroundStyle(STT.zinc100)
                     if app.sudoActive {
                         HStack(spacing: 3) {
                             Image(systemName: "shield.fill").font(.system(size: 8))
