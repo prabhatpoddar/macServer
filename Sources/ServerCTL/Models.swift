@@ -960,34 +960,7 @@ struct SSLCertInfo: Identifiable, Hashable {
     var isWarning: Bool { daysRemaining > 0 && daysRemaining <= 14 }
 }
 
-// MARK: - Redis Manager Models
-struct RedisServerInfo: Equatable {
-    var isRunning: Bool = false
-    var version: String = "—"
-    var usedMemoryHuman: String = "—"
-    var connectedClients: Int = 0
-    var totalKeys: Int = 0
-    var hitRate: Double = 0.0
-    var opsPerSec: Int = 0
-    var uptimeDays: Int = 0
-    var role: String = "master"
-    var rawInfo: String = ""
-}
 
-struct RedisKeyItem: Identifiable, Hashable {
-    var id: String { key }
-    var key: String
-    var type: String // string, hash, list, set, zset, stream
-    var ttl: Int // seconds, -1 for no expire, -2 for missing
-    var valueSummary: String
-    var sizeBytes: Int
-}
 
-struct RedisSlowLogEntry: Identifiable, Hashable {
-    var id: Int
-    var timestamp: Date
-    var durationMicros: Int
-    var command: String
-}
 
 

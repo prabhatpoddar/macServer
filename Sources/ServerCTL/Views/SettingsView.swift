@@ -138,6 +138,10 @@ struct SettingsView: View {
                 VStack(spacing: 0) {
                     if app.settingsTab == .taskManager {
                         TaskManagerView()
+                    } else if app.settingsTab == .security {
+                        SecurityView()
+                    } else if app.settingsTab == .health {
+                        HealthView()
                     } else {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 20) {
@@ -147,7 +151,7 @@ struct SettingsView: View {
                                     projectsRootCard
                                     securityCard
                                     aboutCard
-                                case .taskManager:
+                                case .security, .health, .taskManager:
                                     EmptyView()
                                 case .cron:
                                     cronSection
@@ -187,6 +191,8 @@ struct SettingsView: View {
 
     private func loadTabContent(_ tab: SettingsTab) {
         switch tab {
+        case .security:
+            Task { await app.fetchSecurityData() }
         case .storage:
             if servicesSpace.isEmpty { loadServicesSpace() }
         case .packages:
@@ -1041,6 +1047,8 @@ struct SettingsView: View {
     }
 
     // MARK: - Section: App & Terminal Preferences
+    @State private var showSetupWizardModal = false
+
     private var preferencesCard: some View {
         STTCard {
             Text("APP & TERMINAL PREFERENCES")
@@ -1049,6 +1057,35 @@ struct SettingsView: View {
                 .foregroundStyle(STT.zinc400)
 
             VStack(alignment: .leading, spacing: 16) {
+
+                // Setup Wizard Section
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("System Permissions & Guided Setup")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(STT.zinc300)
+
+                    Text("Re-run the step-by-step setup wizard to authorize local network access, notification alerts, and macOS Keychain security.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc400)
+
+                    Button(action: { showSetupWizardModal = true }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "shield.authconnector")
+                            Text("Run Setup & Permissions Wizard")
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(STT.cyan, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .sheet(isPresented: $showSetupWizardModal) {
+                    OnboardingView(isPresented: $showSetupWizardModal)
+                }
+
+                Divider().background(STT.border)
 
                 // Terminal Font Size
                 VStack(alignment: .leading, spacing: 8) {

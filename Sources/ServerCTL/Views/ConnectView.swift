@@ -220,9 +220,6 @@ struct ConnectView: View {
                     .foregroundStyle(STT.zinc600)
             }
             Spacer(minLength: 0)
-            if server.hasPassword {
-                Image(systemName: "key.fill").font(.system(size: 8)).foregroundStyle(STT.zinc600)
-            }
             Button {
                 openWindow(value: server.id)
             } label: {

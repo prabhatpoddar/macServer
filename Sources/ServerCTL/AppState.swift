@@ -5,6 +5,8 @@ import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General & Connection"
+    case security = "Security & Network"
+    case health = "Health & Uptime"
     case taskManager = "Task Manager"
     case cron = "Cron Jobs"
     case users = "User Management"
@@ -19,6 +21,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: return "slider.horizontal.3"
+        case .security: return "shield.checkerboard"
+        case .health: return "heart.text.square"
         case .taskManager: return "cpu"
         case .cron: return "clock.arrow.2.circlepath"
         case .users: return "person.2.fill"
@@ -32,7 +36,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case dashboard, files, projects, pm2, benchmark, docker, mongo, nginx, redis, security, deployments, health, terminal, settings
+    case dashboard, files, projects, pm2, benchmark, docker, mongo, nginx, deployments, terminal, settings
     var id: String { rawValue }
 
     var title: String {
@@ -45,10 +49,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .docker: return "Docker"
         case .mongo: return "MongoDB"
         case .nginx: return "Nginx"
-        case .redis: return "Redis"
-        case .security: return "Security & Network"
         case .deployments: return "Deployments"
-        case .health: return "Health & Uptime"
         case .terminal: return "Terminal"
         case .settings: return "Settings"
         }
@@ -64,10 +65,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .docker: return "Host containers"
         case .mongo: return "Browse data in Docker MongoDB"
         case .nginx: return "Web server & reverse proxy"
-        case .redis: return "In-memory database, key browser & CLI"
-        case .security: return "Open ports, UFW firewall & SSL certificates"
         case .deployments: return "Git webhooks, auto-deploys & build histories"
-        case .health: return "Realtime stats, alert rules & uptime targets"
         case .terminal: return "Interactive SSH shell"
         case .settings: return "Connection & paths"
         }
@@ -83,10 +81,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .docker: return "shippingbox"
         case .mongo: return "cylinder.split.1x2"
         case .nginx: return "globe"
-        case .redis: return "bolt.horizontal.fill"
-        case .security: return "shield.checkerboard"
         case .deployments: return "arrow.triangle.pull"
-        case .health: return "heart.text.square"
         case .terminal: return "chevron.left.forwardslash.chevron.right"
         case .settings: return "gearshape"
         }
@@ -165,12 +160,8 @@ final class AppState: ObservableObject {
     @Published var sslCerts: [SSLCertInfo] = []
     @Published var loadingSecurity: Bool = false
 
-    // MARK: - Redis State
-    @Published var redisInfo: RedisServerInfo = RedisServerInfo()
-    @Published var redisKeys: [RedisKeyItem] = []
-    @Published var redisSlowLogs: [RedisSlowLogEntry] = []
-    @Published var redisCLILogs: String = "Redis Console ready. Type a command e.g. INFO, KEYS *, GET key\n"
-    @Published var loadingRedis: Bool = false
+
+
 
     let session = SSHSession()
     let dockerTasks = DockerTaskCenter()
@@ -1167,68 +1158,8 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Redis Methods
-    func fetchRedisData() async {
-        guard isConnected else { return }
-        loadingRedis = true
-        defer { loadingRedis = false }
 
-        let redisCmdPrefix = mongoContainerID != nil ? "docker exec \(mongoContainerID!) redis-cli" : "redis-cli"
 
-        do {
-            let infoRaw = try await session.exec("\(redisCmdPrefix) INFO 2>/dev/null || docker exec $(docker ps -q -f name=redis | head -n 1) redis-cli INFO 2>/dev/null")
-            var info = RedisServerInfo(isRunning: true, rawInfo: infoRaw)
-            for line in infoRaw.components(separatedBy: CharacterSet.newlines) {
-                let parts = line.components(separatedBy: ":")
-                if parts.count == 2 {
-                    let k = parts[0].trimmingCharacters(in: CharacterSet.whitespaces)
-                    let v = parts[1].trimmingCharacters(in: CharacterSet.whitespaces)
-                    if k == "redis_version" { info.version = v }
-                    else if k == "used_memory_human" { info.usedMemoryHuman = v }
-                    else if k == "connected_clients", let c = Int(v) { info.connectedClients = c }
-                    else if k == "instantaneous_ops_per_sec", let o = Int(v) { info.opsPerSec = o }
-                    else if k == "uptime_in_days", let u = Int(v) { info.uptimeDays = u }
-                    else if k == "role" { info.role = v }
-                    else if k.starts(with: "db"), v.contains("keys=") {
-                        let kParts = v.components(separatedBy: ",")
-                        if let first = kParts.first, let num = Int(first.replacingOccurrences(of: "keys=", with: "")) {
-                            info.totalKeys += num
-                        }
-                    }
-                }
-            }
-            self.redisInfo = info
-        } catch {
-            self.redisInfo = RedisServerInfo(isRunning: false)
-        }
-
-        // Fetch Redis Keys
-        do {
-            let keysRaw = try await session.exec("\(redisCmdPrefix) KEYS \"*\" 2>/dev/null || true")
-            var keyItems: [RedisKeyItem] = []
-            let keyLines = keysRaw.components(separatedBy: CharacterSet.newlines).prefix(50)
-            for key in keyLines where !key.trimmingCharacters(in: CharacterSet.whitespaces).isEmpty {
-                let cleanKey = key.trimmingCharacters(in: CharacterSet.whitespaces)
-                let typeStr = (try? await session.exec("\(redisCmdPrefix) TYPE \"\(cleanKey)\""))?.trimmingCharacters(in: CharacterSet.newlines) ?? "string"
-                let valStr = (try? await session.exec("\(redisCmdPrefix) GET \"\(cleanKey)\" 2>/dev/null || \(redisCmdPrefix) HGETALL \"\(cleanKey)\" 2>/dev/null || echo \"[Complex Type]\""))?.trimmingCharacters(in: CharacterSet.newlines) ?? ""
-                keyItems.append(RedisKeyItem(key: cleanKey, type: typeStr, ttl: -1, valueSummary: String(valStr.prefix(100)), sizeBytes: valStr.count))
-            }
-            self.redisKeys = keyItems
-        } catch {}
-    }
-
-    func runRedisCommand(_ cmdLine: String) async {
-        guard isConnected else { return }
-        let trimmed = cmdLine.trimmingCharacters(in: CharacterSet.whitespaces)
-        guard !trimmed.isEmpty else { return }
-        redisCLILogs += "\n> \(trimmed)\n"
-        do {
-            let res = try await session.exec("redis-cli \(trimmed) 2>&1")
-            redisCLILogs += res + "\n"
-        } catch {
-            redisCLILogs += "Error: \(error.localizedDescription)\n"
-        }
-    }
 
     // MARK: - Deployments Methods
     func runDeploymentPipeline(_ pipeline: DeploymentPipeline) async {

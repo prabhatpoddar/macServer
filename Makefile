@@ -7,6 +7,7 @@ ICON_ICNS = Resources/AppIcon.icns
 .PHONY: build icon app run clean
 
 build:
+	-killall ServerCTL 2>/dev/null || true
 	swift build -c release
 
 icon: $(ICON_PNG)
@@ -33,12 +34,21 @@ app: build
 	cp "$(ICON_ICNS)" "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
 	cp Resources/LoginBackground.png "$(APP_BUNDLE)/Contents/Resources/LoginBackground.png"
 	chmod +x "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)"
+	codesign --force --deep --sign - "$(APP_BUNDLE)"
 	touch "$(APP_BUNDLE)"
 	@echo "Built $(APP_BUNDLE)"
+
+dmg: app
+	chmod +x scripts/create_dmg.sh
+	./scripts/create_dmg.sh
+
+pkg: app
+	chmod +x scripts/create_pkg.sh
+	./scripts/create_pkg.sh
 
 run: app
 	-killall ServerCTL 2>/dev/null; sleep 0.4
 	open -n "$(APP_BUNDLE)"
 
 clean:
-	rm -rf .build "$(APP_BUNDLE)"
+	rm -rf .build build_user "$(APP_BUNDLE)" $(APP_NAME).dmg $(APP_NAME).pkg .dmg_staging .pkg_staging

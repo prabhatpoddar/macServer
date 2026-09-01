@@ -60,6 +60,8 @@ extension EnvironmentValues {
 struct RootView: View {
     let targetServerId: String?
     @StateObject private var app = AppState()
+    @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
+    @State private var showOnboardingSheet: Bool = false
 
     init(targetServerId: String? = nil) {
         self.targetServerId = targetServerId
@@ -86,6 +88,14 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: app.toast?.message)
+        .onAppear {
+            if !hasCompletedOnboarding {
+                showOnboardingSheet = true
+            }
+        }
+        .sheet(isPresented: $showOnboardingSheet) {
+            OnboardingView(isPresented: $showOnboardingSheet)
+        }
         .task {
             if let serverId = targetServerId {
                 if serverId == "new" {

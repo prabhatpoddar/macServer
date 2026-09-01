@@ -24,8 +24,7 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
         return parts.joined(separator: " · ")
     }
 
-    var hasPassword: Bool { Keychain.password(account: account) != nil }
-
+    // hasPassword check removed from view computed property to avoid repeated Keychain security prompts
     var initials: String {
         let parts = username.split { !$0.isLetter && !$0.isNumber }.map(String.init)
         if parts.count >= 2 {
