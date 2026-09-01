@@ -4,7 +4,7 @@ APP_BUNDLE = $(APP_NAME).app
 ICON_PNG = Resources/AppIcon.png
 ICON_ICNS = Resources/AppIcon.icns
 
-.PHONY: build icon app run clean
+.PHONY: build icon app run clean apk dmg pkg
 
 build:
 	-killall ServerCTL 2>/dev/null || true
@@ -38,6 +38,14 @@ app: build
 	touch "$(APP_BUNDLE)"
 	@echo "Built $(APP_BUNDLE)"
 
+apk:
+	@export ANDROID_HOME=$${ANDROID_HOME:-/Users/prabhatpoddar/Library/Android/sdk}; \
+	export JAVA_HOME=$${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}; \
+	export PATH="$$JAVA_HOME/bin:$$PATH"; \
+	cd android && /opt/homebrew/bin/gradle assembleDebug
+	cp android/app/build/outputs/apk/debug/app-debug.apk ServerCTL-v1.0.0.apk
+	@echo "Built ServerCTL-v1.0.0.apk successfully!"
+
 dmg: app
 	chmod +x scripts/create_dmg.sh
 	./scripts/create_dmg.sh
@@ -51,4 +59,4 @@ run: app
 	open -n "$(APP_BUNDLE)"
 
 clean:
-	rm -rf .build build_user "$(APP_BUNDLE)" $(APP_NAME).dmg $(APP_NAME).pkg .dmg_staging .pkg_staging
+	rm -rf .build build_user "$(APP_BUNDLE)" $(APP_NAME).dmg $(APP_NAME).pkg .dmg_staging .pkg_staging ServerCTL-v1.0.0.apk android/build android/app/build
