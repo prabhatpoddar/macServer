@@ -36,6 +36,11 @@ final class SSHSession: @unchecked Sendable {
         return controlPath != nil
     }
 
+    var activeControlPath: String? {
+        lock.lock(); defer { lock.unlock() }
+        return controlPath
+    }
+
     var isSudo: Bool {
         lock.lock(); defer { lock.unlock() }
         return useSudo
@@ -209,6 +214,8 @@ final class SSHSession: @unchecked Sendable {
             "-o", "ControlMaster=no",
             "-o", "ControlPath=\(path)",
             "-o", "ControlPersist=yes",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", "BatchMode=yes",
             "-p", "\(port)",
@@ -218,11 +225,18 @@ final class SSHSession: @unchecked Sendable {
         if !dir.isEmpty {
             let safe = dir.replacingOccurrences(of: "'", with: "'\\''")
             if isSudo {
-                let remote = "cd '\(safe)' && exec /bin/bash -l"
-                args += ["sudo", "SHELL=/bin/bash", "HOME=/home/\(user)", "-s", "--", "/bin/bash", "-c", remote]
+                let pw = sudoPassword
+                if !pw.isEmpty {
+                    let pwSafe = pw.replacingOccurrences(of: "'", with: "'\\''")
+                    let remote = "echo '\(pwSafe)' | sudo -S -v 2>/dev/null; cd '\(safe)' 2>/dev/null || true; exec sudo -E -s"
+                    args += ["/bin/bash", "-c", remote]
+                } else {
+                    let remote = "cd '\(safe)' 2>/dev/null || true; exec sudo -E -s"
+                    args += ["/bin/bash", "-c", remote]
+                }
             } else {
-                let remote = "cd '\(safe)' && exec ${SHELL:-/bin/bash} -l"
-                args += ["/bin/bash", "-lc", remote]
+                let remote = "cd '\(safe)' 2>/dev/null || true; exec ${SHELL:-/bin/bash} -i"
+                args += ["/bin/bash", "-c", remote]
             }
         } else if isSudo {
             args += ["sudo", "-i"]

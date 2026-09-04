@@ -33,6 +33,7 @@ app: build
 	cp Info.plist "$(APP_BUNDLE)/Contents/Info.plist"
 	cp "$(ICON_ICNS)" "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
 	cp Resources/LoginBackground.png "$(APP_BUNDLE)/Contents/Resources/LoginBackground.png"
+	cp -R Resources/terminal "$(APP_BUNDLE)/Contents/Resources/terminal"
 	chmod +x "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)"
 	codesign --force --deep --sign - "$(APP_BUNDLE)"
 	touch "$(APP_BUNDLE)"

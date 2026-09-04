@@ -17,7 +17,7 @@ struct ProjectsView: View {
     @State private var openInTerminal = false
     @State private var searchQuery = ""
     @State private var filterKind: ProjectFilter = .all
-    @State private var viewMode: ViewMode = .grid
+    @State private var viewMode: ViewMode = .list
 
     enum ProjectFilter: String, CaseIterable, Identifiable {
         case all = "All"
@@ -421,125 +421,32 @@ struct ProjectsView: View {
     }
 
     private var gridView: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 14)], spacing: 14) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 16)], spacing: 16) {
             ForEach(filteredEntries) { entry in
-                STTCard {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .top, spacing: 10) {
-                            Button {
-                                if entry.kind == "folder" {
-                                    path = entry.relativePath
-                                    Task { await load() }
-                                } else {
-                                    selected = entry
-                                }
-                            } label: {
-                                HStack(alignment: .top, spacing: 10) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(entry.kind == "folder" ? STT.amber.opacity(0.12) : STT.cyan.opacity(0.12))
-                                            .frame(width: 32, height: 32)
-                                        Image(systemName: entry.kind == "folder" ? "folder.fill" : "shippingbox")
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(entry.kind == "folder" ? STT.amber : STT.cyan)
-                                    }
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(entry.name)
-                                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(STT.zinc100)
-                                            .lineLimit(1)
-                                        Text(entry.kind == "folder" ? "\(entry.childCount) sub-items" : (entry.shortRemote ?? entry.path))
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(STT.zinc500)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            if entry.kind == "project" {
-                                Button {
-                                    pendingDelete = entry
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(STT.red.opacity(0.85))
-                                        .frame(width: 22, height: 22)
-                                        .background(STT.zinc800.opacity(0.5))
-                                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(busy != nil)
-                                .help("Delete project")
-                            }
+                if entry.kind == "folder" {
+                    FolderCardView(
+                        entry: entry,
+                        onOpen: {
+                            path = entry.relativePath
+                            Task { await load() }
                         }
-
-                        HStack(spacing: 6) {
-                            if entry.kind == "project" {
-                                StackBadge(stack: entry.stack)
-
-                                if let branch = entry.branch {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "arrow.triangle.pull")
-                                            .font(.system(size: 9))
-                                            .foregroundStyle(STT.zinc500)
-                                        Text(branch)
-                                            .font(STT.monoXs)
-                                            .foregroundStyle(STT.zinc400)
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(STT.zinc900)
-                                    .clipShape(RoundedRectangle(cornerRadius: 3))
-                                }
-
-                                Spacer()
-
-                                HStack(spacing: 4) {
-                                    StatusDot(status: entry.status)
-                                    Badge(text: entry.status, kind: entry.status == "running" ? .success : (entry.status == "errored" ? .error : .outline))
-                                }
-                            } else {
-                                Badge(text: "Folder", kind: .outline)
-                                Badge(text: "\(entry.childCount) items", kind: .outline)
-                                Spacer()
-                                HStack(spacing: 4) {
-                                    StatusDot(status: "running")
-                                    Text("Directory").font(STT.monoXs).foregroundStyle(STT.zinc500)
-                                }
-                            }
-                        }
-
-                        Spacer(minLength: 0)
-
-                        HStack(spacing: 8) {
-                            if entry.kind == "project" {
-                                STTButton(title: "Open", symbol: "arrow.up.right", kind: .outline) {
-                                    openInTerminal = false
-                                    selected = entry
-                                }
-                                STTButton(title: "Terminal", symbol: "terminal", kind: .ghost) {
-                                    openInTerminal = true
-                                    selected = entry
-                                }
-                                STTButton(title: "Pull", symbol: "arrow.down", kind: .ghost, enabled: busy == nil, loading: busy == "\(entry.id)-pull") {
-                                    startJob(.pull, entry)
-                                }
-                                STTButton(title: "Deploy", symbol: "bolt.fill", kind: .primary, enabled: busy == nil, loading: busy == "\(entry.id)-deploy") {
-                                    startJob(.deploy, entry)
-                                }
-                            } else {
-                                STTButton(title: "Browse folder", symbol: "folder.fill", kind: .primary) {
-                                    path = entry.relativePath
-                                    Task { await load() }
-                                }
-                            }
-                        }
-                        .padding(.top, 4)
-                    }
-                    .frame(minHeight: 145, alignment: .top)
+                    )
+                } else {
+                    ProjectCardView(
+                        entry: entry,
+                        busy: busy,
+                        onSelect: {
+                            openInTerminal = false
+                            selected = entry
+                        },
+                        onTerminal: {
+                            openInTerminal = true
+                            selected = entry
+                        },
+                        onPull: { startJob(.pull, entry) },
+                        onDeploy: { startJob(.deploy, entry) },
+                        onDelete: { pendingDelete = entry }
+                    )
                 }
             }
         }
@@ -547,84 +454,52 @@ struct ProjectsView: View {
 
     private var listView: some View {
         VStack(spacing: 0) {
+            // Table Header
             HStack(spacing: 0) {
-                Text("Name").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(width: 220, alignment: .leading)
-                Text("Type / Stack").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(width: 140, alignment: .leading)
-                Text("Branch / Remote").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(width: 180, alignment: .leading)
-                Text("Status").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(width: 110, alignment: .leading)
+                Text("NAME & PATH").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 240, alignment: .leading)
+                Text("STACK / TYPE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 130, alignment: .leading)
+                Text("BRANCH & REMOTE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 160, alignment: .leading)
+                Text("RUNTIME STATUS").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 120, alignment: .leading)
                 Spacer()
-                Text("Actions").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(width: 200, alignment: .leading)
+                Text("ACTIONS").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 240, alignment: .trailing)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            .background(STT.zinc900.opacity(0.6))
+            .padding(.horizontal, 16)
+            .frame(height: 38)
+            .background(STT.zinc950)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
+            // Table Rows
             ForEach(filteredEntries) { entry in
-                HStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        Image(systemName: entry.kind == "folder" ? "folder.fill" : "shippingbox")
-                            .foregroundStyle(entry.kind == "folder" ? STT.amber : STT.cyan)
-                            .frame(width: 16)
-                        Text(entry.name)
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(STT.zinc100)
-                            .lineLimit(1)
-                    }
-                    .frame(width: 220, alignment: .leading)
-
-                    Group {
-                        if entry.kind == "project" {
-                            StackBadge(stack: entry.stack)
-                        } else {
-                            Badge(text: "folder", kind: .outline)
+                if entry.kind == "folder" {
+                    FolderListRowView(
+                        entry: entry,
+                        onOpen: {
+                            path = entry.relativePath
+                            Task { await load() }
                         }
-                    }
-                    .frame(width: 140, alignment: .leading)
-
-                    Text(entry.branch ?? entry.shortRemote ?? "—")
-                        .font(STT.monoSm)
-                        .foregroundStyle(STT.zinc400)
-                        .lineLimit(1)
-                        .frame(width: 180, alignment: .leading)
-
-                    HStack(spacing: 6) {
-                        StatusDot(status: entry.status)
-                        Badge(text: entry.status, kind: entry.status == "running" ? .success : .outline)
-                    }
-                    .frame(width: 110, alignment: .leading)
-
-                    Spacer()
-
-                    HStack(spacing: 6) {
-                        if entry.kind == "project" {
-                            STTButton(title: "Open", symbol: "arrow.up.right", kind: .outline) {
-                                openInTerminal = false
-                                selected = entry
-                            }
-                            STTButton(title: "Pull", symbol: "arrow.down", kind: .ghost, enabled: busy == nil, loading: busy == "\(entry.id)-pull") {
-                                startJob(.pull, entry)
-                            }
-                            STTButton(title: "Deploy", symbol: "bolt.fill", kind: .primary, enabled: busy == nil, loading: busy == "\(entry.id)-deploy") {
-                                startJob(.deploy, entry)
-                            }
-                        } else {
-                            STTButton(title: "Browse", symbol: "folder", kind: .ghost) {
-                                path = entry.relativePath
-                                Task { await load() }
-                            }
-                        }
-                    }
-                    .frame(width: 200, alignment: .leading)
+                    )
+                } else {
+                    ProjectListRowView(
+                        entry: entry,
+                        busy: busy,
+                        onSelect: {
+                            openInTerminal = false
+                            selected = entry
+                        },
+                        onTerminal: {
+                            openInTerminal = true
+                            selected = entry
+                        },
+                        onPull: { startJob(.pull, entry) },
+                        onDeploy: { startJob(.deploy, entry) },
+                        onDelete: { pendingDelete = entry }
+                    )
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 42)
-                .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
             }
         }
         .background(STT.card)
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     private func load() async {
@@ -721,5 +596,707 @@ struct ProjectsView: View {
         job = nil
     }
 }
+
+// MARK: - Subviews
+
+struct ProjectCardView: View {
+    let entry: ProjectEntry
+    let busy: String?
+    let onSelect: () -> Void
+    let onTerminal: () -> Void
+    let onPull: () -> Void
+    let onDeploy: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Header Row: Stack Icon + Name & Repo + Delete Action
+            HStack(alignment: .top, spacing: 10) {
+                // Stack Icon Badge
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(stackBgGradient)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(stackColor.opacity(0.3), lineWidth: 1))
+                        .shadow(color: stackColor.opacity(isHovered ? 0.25 : 0.1), radius: 6, x: 0, y: 2)
+
+                    Image(systemName: stackIconName)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(stackColor)
+                }
+                .frame(width: 38, height: 38)
+
+                // Title & Subtitle / Repo
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.name)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(STT.zinc100)
+                        .lineLimit(1)
+
+                    HStack(spacing: 4) {
+                        Image(systemName: entry.isGitHub ? "arrow.triangle.pull" : "folder")
+                            .font(.system(size: 9))
+                            .foregroundStyle(STT.zinc500)
+
+                        Text(formattedRepoPath)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(STT.zinc400)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                // Delete Button
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(STT.red.opacity(isHovered ? 0.9 : 0.5))
+                        .frame(width: 26, height: 26)
+                        .background(STT.zinc800.opacity(0.6))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy != nil)
+                .help("Delete project")
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { onSelect() }
+
+            // Metadata Row: Stack Badge + Branch Badge + Runtime Status
+            HStack(spacing: 6) {
+                StackBadge(stack: entry.stack)
+
+                if let branch = entry.branch, !branch.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9))
+                            .foregroundStyle(STT.cyan.opacity(0.8))
+                        Text(branch)
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc300)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(STT.zinc900)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+
+                Spacer()
+
+                // Runtime status badge
+                HStack(spacing: 5) {
+                    StatusDot(status: entry.status)
+                    Text(entry.status.uppercased())
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .tracking(0.5)
+                        .foregroundStyle(statusColor)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(statusColor.opacity(0.12))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(statusColor.opacity(0.3), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+
+            Divider()
+                .background(STT.border)
+
+            // Action Buttons Bar
+            HStack(spacing: 6) {
+                // Open Button
+                Button(action: onSelect) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("Open")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .foregroundStyle(STT.zinc200)
+                    .background(STT.zinc800.opacity(0.8))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc700, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                // Terminal Button
+                Button(action: onTerminal) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("Terminal")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .foregroundStyle(STT.zinc400)
+                    .background(Color.clear)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                // Pull Button
+                Button(action: onPull) {
+                    HStack(spacing: 4) {
+                        if busy == "\(entry.id)-pull" {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        Text("Pull")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .foregroundStyle(STT.zinc400)
+                    .background(Color.clear)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy != nil)
+
+                Spacer(minLength: 0)
+
+                // Deploy Button (Sleek accent border & background fill)
+                Button(action: onDeploy) {
+                    HStack(spacing: 5) {
+                        if busy == "\(entry.id)-deploy" {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text("Deploy")
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .foregroundStyle(STT.cyan)
+                    .background(STT.cyan.opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.cyan.opacity(0.4), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy != nil)
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(
+                    LinearGradient(
+                        colors: [STT.zinc900, Color(red: 16 / 255, green: 16 / 255, blue: 20 / 255)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(isHovered ? STT.cyan.opacity(0.45) : STT.border, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .shadow(color: Color.black.opacity(isHovered ? 0.35 : 0.15), radius: isHovered ? 8 : 4, x: 0, y: isHovered ? 4 : 2)
+        .onHover { h in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovered = h
+            }
+        }
+    }
+
+    private var formattedRepoPath: String {
+        if let short = entry.shortRemote, !short.isEmpty {
+            return short
+        }
+        return entry.path
+    }
+
+    private var stackIconName: String {
+        switch entry.stack.lowercased() {
+        case "next": return "globe"
+        case "react": return "atom"
+        case "node": return "server.rack"
+        case "nestjs": return "cpu"
+        case "python": return "curlybraces"
+        case "docker": return "shippingbox.fill"
+        default: return "app.fill"
+        }
+    }
+
+    private var stackColor: Color {
+        switch entry.stack.lowercased() {
+        case "next": return STT.zinc100
+        case "react": return STT.cyan
+        case "node": return STT.emerald
+        case "nestjs": return STT.red
+        case "python": return STT.amber
+        case "docker": return STT.sky
+        default: return STT.cyan
+        }
+    }
+
+    private var stackBgGradient: LinearGradient {
+        LinearGradient(
+            colors: [stackColor.opacity(0.2), stackColor.opacity(0.06)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    private var statusColor: Color {
+        switch entry.status {
+        case "running", "online": return STT.emerald
+        case "errored", "error": return STT.red
+        case "paused", "deploying": return STT.amber
+        default: return STT.zinc400
+        }
+    }
+}
+
+struct FolderCardView: View {
+    let entry: ProjectEntry
+    let onOpen: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Header Row: Amber Folder Icon + Folder Name & Item Count
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(
+                            LinearGradient(
+                                colors: [STT.amber.opacity(0.22), STT.amber.opacity(0.06)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.amber.opacity(0.35), lineWidth: 1))
+                        .shadow(color: STT.amber.opacity(isHovered ? 0.25 : 0.1), radius: 6, x: 0, y: 2)
+
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(STT.amber)
+                }
+                .frame(width: 38, height: 38)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.name)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(STT.zinc100)
+                        .lineLimit(1)
+
+                    Text("\(entry.childCount) \(entry.childCount == 1 ? "item" : "sub-items")")
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc500)
+                }
+
+                Spacer(minLength: 0)
+
+                // Directory Badge Tag
+                Badge(text: "FOLDER", kind: .outline)
+            }
+
+            // Path Context
+            HStack(spacing: 4) {
+                Image(systemName: "square.split.1x2")
+                    .font(.system(size: 9))
+                    .foregroundStyle(STT.zinc500)
+
+                Text(entry.relativePath.isEmpty ? "Root Directory" : entry.relativePath)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(STT.zinc400)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(STT.zinc900)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+
+            Spacer(minLength: 0)
+
+            Divider()
+                .background(STT.border)
+
+            // Action Bar
+            HStack {
+                Button(action: onOpen) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("Browse Directory")
+                            .font(.system(size: 11, weight: .semibold))
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .foregroundStyle(STT.amber)
+                    .background(STT.amber.opacity(0.1))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.35), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(
+                    LinearGradient(
+                        colors: [STT.zinc900, Color(red: 18 / 255, green: 18 / 255, blue: 22 / 255)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(isHovered ? STT.amber.opacity(0.45) : STT.border, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .shadow(color: Color.black.opacity(isHovered ? 0.35 : 0.15), radius: isHovered ? 8 : 4, x: 0, y: isHovered ? 4 : 2)
+        .contentShape(Rectangle())
+        .onTapGesture { onOpen() }
+        .onHover { h in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovered = h
+            }
+        }
+    }
+}
+
+struct ProjectListRowView: View {
+    let entry: ProjectEntry
+    let busy: String?
+    let onSelect: () -> Void
+    let onTerminal: () -> Void
+    let onPull: () -> Void
+    let onDeploy: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            // Name & Stack Icon Column
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(stackBgGradient)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(stackColor.opacity(0.3), lineWidth: 1))
+                    Image(systemName: stackIconName)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(stackColor)
+                }
+                .frame(width: 28, height: 28)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.name)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(STT.zinc100)
+                        .lineLimit(1)
+                    Text(entry.shortRemote ?? entry.path)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(STT.zinc500)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: 240, alignment: .leading)
+
+            // Stack Badge Column
+            HStack {
+                StackBadge(stack: entry.stack)
+            }
+            .frame(width: 130, alignment: .leading)
+
+            // Branch / Remote Column
+            HStack(spacing: 4) {
+                if let branch = entry.branch, !branch.isEmpty {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 9))
+                        .foregroundStyle(STT.cyan.opacity(0.8))
+                    Text(branch)
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc300)
+                } else {
+                    Text("—")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc600)
+                }
+            }
+            .frame(width: 160, alignment: .leading)
+
+            // Runtime Status Column
+            HStack(spacing: 5) {
+                StatusDot(status: entry.status)
+                Text(entry.status.uppercased())
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .tracking(0.5)
+                    .foregroundStyle(statusColor)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(statusColor.opacity(0.12))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(statusColor.opacity(0.3), lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .frame(width: 120, alignment: .leading)
+
+            Spacer()
+
+            // Actions Group
+            HStack(spacing: 6) {
+                Button(action: onSelect) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 10, weight: .medium))
+                        Text("Open")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .foregroundStyle(STT.zinc200)
+                    .background(STT.zinc800.opacity(0.8))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.zinc700, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onTerminal) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(STT.zinc400)
+                        .frame(width: 26, height: 26)
+                        .background(STT.zinc900)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.zinc800, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("Open Terminal")
+
+                Button(action: onPull) {
+                    if busy == "\(entry.id)-pull" {
+                        ProgressView().controlSize(.small).frame(width: 26, height: 26)
+                    } else {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(STT.zinc400)
+                            .frame(width: 26, height: 26)
+                            .background(STT.zinc900)
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.zinc800, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(busy != nil)
+                .help("Git Pull")
+
+                Button(action: onDeploy) {
+                    HStack(spacing: 4) {
+                        if busy == "\(entry.id)-deploy" {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        Text("Deploy")
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .foregroundStyle(STT.cyan)
+                    .background(STT.cyan.opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.cyan.opacity(0.4), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy != nil)
+
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(STT.red.opacity(isHovered ? 0.9 : 0.4))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(busy != nil)
+                .help("Delete project")
+            }
+            .frame(width: 240, alignment: .trailing)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 52)
+        .background(isHovered ? STT.zinc800.opacity(0.4) : STT.card)
+        .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+        .overlay(alignment: .leading) {
+            if isHovered {
+                Rectangle()
+                    .fill(STT.cyan)
+                    .frame(width: 3, height: 52)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { onSelect() }
+        .onHover { h in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = h
+            }
+        }
+    }
+
+    private var stackIconName: String {
+        switch entry.stack.lowercased() {
+        case "next": return "globe"
+        case "react": return "atom"
+        case "node": return "server.rack"
+        case "nestjs": return "cpu"
+        case "python": return "curlybraces"
+        case "docker": return "shippingbox.fill"
+        default: return "app.fill"
+        }
+    }
+
+    private var stackColor: Color {
+        switch entry.stack.lowercased() {
+        case "next": return STT.zinc100
+        case "react": return STT.cyan
+        case "node": return STT.emerald
+        case "nestjs": return STT.red
+        case "python": return STT.amber
+        case "docker": return STT.sky
+        default: return STT.cyan
+        }
+    }
+
+    private var stackBgGradient: LinearGradient {
+        LinearGradient(
+            colors: [stackColor.opacity(0.2), stackColor.opacity(0.06)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    private var statusColor: Color {
+        switch entry.status {
+        case "running", "online": return STT.emerald
+        case "errored", "error": return STT.red
+        case "paused", "deploying": return STT.amber
+        default: return STT.zinc400
+        }
+    }
+}
+
+struct FolderListRowView: View {
+    let entry: ProjectEntry
+    let onOpen: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            // Name & Folder Icon Column
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(STT.amber.opacity(0.18))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.35), lineWidth: 1))
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(STT.amber)
+                }
+                .frame(width: 28, height: 28)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.name)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(STT.zinc100)
+                        .lineLimit(1)
+                    Text("\(entry.childCount) sub-items")
+                        .font(.system(size: 10))
+                        .foregroundStyle(STT.zinc500)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: 240, alignment: .leading)
+
+            // Type Column
+            HStack {
+                Badge(text: "FOLDER", kind: .outline)
+            }
+            .frame(width: 130, alignment: .leading)
+
+            // Path Context Column
+            HStack(spacing: 4) {
+                Text(entry.relativePath.isEmpty ? "Root" : entry.relativePath)
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc400)
+                    .lineLimit(1)
+            }
+            .frame(width: 160, alignment: .leading)
+
+            // Sub-items count Column
+            HStack {
+                Text("\(entry.childCount) items")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc500)
+            }
+            .frame(width: 120, alignment: .leading)
+
+            Spacer()
+
+            // Actions Group
+            HStack {
+                Button(action: onOpen) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 10, weight: .medium))
+                        Text("Browse")
+                            .font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .foregroundStyle(STT.amber)
+                    .background(STT.amber.opacity(0.1))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.amber.opacity(0.35), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(width: 240, alignment: .trailing)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 52)
+        .background(isHovered ? STT.zinc800.opacity(0.4) : STT.card)
+        .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+        .overlay(alignment: .leading) {
+            if isHovered {
+                Rectangle()
+                    .fill(STT.amber)
+                    .frame(width: 3, height: 52)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { onOpen() }
+        .onHover { h in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = h
+            }
+        }
+    }
+}
+
+
 
 

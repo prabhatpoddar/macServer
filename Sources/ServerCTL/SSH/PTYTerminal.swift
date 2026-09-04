@@ -1,152 +1,181 @@
 import AppKit
 import SwiftUI
+import Darwin
 
 final class PTYTerminalController: NSObject, ObservableObject {
     @Published var connected = false
     @Published var error: String?
     @Published var output = ""
 
-    private var process: Process?
-    private var stdinHandle: FileHandle?
-    private var stdoutHandle: FileHandle?
-    private var utf8Leftover = Data()
-    private let maxChars = 180_000
+    var onRawData: ((Data) -> Void)?
+    var onTerminated: (() -> Void)?
 
-    func start(arguments: [String], sudoPassword: String? = nil) {
+    private var process: Process?
+    private var masterFd: Int32 = -1
+    private var readSource: (any DispatchSourceRead)?
+    private let maxChars = 50_000
+    private let readQueue = DispatchQueue(label: "com.spacetotech.pty.read", qos: .userInitiated)
+
+    func start(arguments: [String], sudoPassword: String? = nil, initialCols: Int = 80, initialRows: Int = 24) {
         stop()
         error = nil
         if output.isEmpty {
-            output = "Connecting interactive shell…\n"
+            output = "Connecting interactive shell…\r\n"
         } else {
-            output += "\n— reconnecting —\n"
+            output += "\r\n— reconnecting —\r\n"
         }
+
+        var mFd: Int32 = -1
+        var sFd: Int32 = -1
+        var ws = winsize(ws_row: UInt16(initialRows), ws_col: UInt16(initialCols), ws_xpixel: 0, ws_ypixel: 0)
+        if openpty(&mFd, &sFd, nil, nil, &ws) != 0 {
+            error = "Failed to create pseudo-terminal"
+            connected = false
+            return
+        }
+
+        masterFd = mFd
+        let sHandle = FileHandle(fileDescriptor: sFd, closeOnDealloc: true)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         proc.arguments = arguments
-
-        let stdinPipe = Pipe()
-        let stdoutPipe = Pipe()
-        proc.standardInput = stdinPipe
-        proc.standardOutput = stdoutPipe
-        proc.standardError = stdoutPipe
+        proc.standardInput = sHandle
+        proc.standardOutput = sHandle
+        proc.standardError = sHandle
 
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
         proc.environment = env
         proc.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async {
                 self?.connected = false
-                self?.append("\n[session ended]\n")
+                self?.appendOutput("\r\n[session ended]\r\n")
+                self?.onTerminated?()
             }
         }
 
         do {
             try proc.run()
             process = proc
-            stdinHandle = stdinPipe.fileHandleForWriting
-            stdoutHandle = stdoutPipe.fileHandleForReading
             connected = true
             startReader()
+
             if let sudoPassword, !sudoPassword.isEmpty {
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     _ = self?.sendText(sudoPassword + "\n")
                 }
             }
         } catch {
             connected = false
             self.error = error.localizedDescription
+            stop()
         }
+    }
+
+    func resize(cols: Int, rows: Int) {
+        guard masterFd >= 0, cols > 0, rows > 0 else { return }
+        var ws = winsize(ws_row: UInt16(rows), ws_col: UInt16(cols), ws_xpixel: 0, ws_ypixel: 0)
+        _ = ioctl(masterFd, TIOCSWINSZ, &ws)
     }
 
     @discardableResult
     func send(_ data: Data) -> Bool {
-        guard let handle = stdinHandle, !data.isEmpty else { return false }
-        do {
-            try handle.write(contentsOf: data)
-            return true
-        } catch {
-            DispatchQueue.main.async { self.connected = false }
-            return false
+        guard masterFd >= 0, !data.isEmpty else { return false }
+        return data.withUnsafeBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress else { return false }
+            let written = Darwin.write(masterFd, base, data.count)
+            return written == data.count
         }
     }
 
     @discardableResult
     func sendText(_ text: String) -> Bool {
-        send(Data(text.utf8))
+        guard let data = text.data(using: .utf8) else { return false }
+        return send(data)
     }
 
     @discardableResult
     func sendCommand(_ command: String) -> Bool {
-        sendText(command + "\n")
+        sendText(command + "\r")
     }
 
     func interrupt() {
-        _ = send(Data([0x03]))
+        _ = send(Data([0x03])) // Ctrl+C
     }
 
     func clear() {
-        output = ""
+        DispatchQueue.main.async { [weak self] in
+            self?.output = ""
+        }
     }
 
     func appendOutput(_ text: String) {
-        append(text)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.output += text
+            if self.output.count > self.maxChars {
+                self.output = String(self.output.suffix(self.maxChars - 10_000))
+            }
+        }
     }
 
     func stop() {
-        stdoutHandle?.readabilityHandler = nil
+        if let source = readSource {
+            readSource = nil
+            source.cancel()
+        }
+
+        if masterFd >= 0 {
+            Darwin.close(masterFd)
+            masterFd = -1
+        }
+
         process?.terminationHandler = nil
         process?.terminate()
         process = nil
-        try? stdinHandle?.close()
-        stdinHandle = nil
-        stdoutHandle = nil
-        utf8Leftover.removeAll()
         connected = false
     }
 
     deinit { stop() }
 
     private func startReader() {
-        stdoutHandle?.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
+        guard masterFd >= 0 else { return }
+        let source = DispatchSource.makeReadSource(fileDescriptor: masterFd, queue: readQueue)
+        source.setEventHandler { [weak self] in
+            guard let self = self, self.masterFd >= 0 else { return }
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            let readBytes = Darwin.read(self.masterFd, &buffer, buffer.count)
+            if readBytes <= 0 {
+                source.cancel()
                 DispatchQueue.main.async {
-                    self?.connected = false
-                    self?.append("\n[session ended]\n")
+                    self.connected = false
                 }
-                return
+            } else {
+                let data = Data(buffer[..<readBytes])
+                
+                // Pass raw binary data to xterm delegate
+                self.onRawData?(data)
+
+                // Maintain raw text log in background for export/copy
+                if let str = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
+                    let cleaned = Self.stripANSI(str)
+                    if !cleaned.isEmpty {
+                        self.appendOutput(cleaned)
+                    }
+                }
             }
-            self?.ingest(data)
         }
-    }
-
-    private func ingest(_ data: Data) {
-        utf8Leftover.append(data)
-        if let text = String(data: utf8Leftover, encoding: .utf8) {
-            utf8Leftover.removeAll(keepingCapacity: true)
-            let cleaned = Self.stripANSI(text)
-            guard !cleaned.isEmpty else { return }
-            DispatchQueue.main.async { self.append(cleaned) }
-            return
+        source.setCancelHandler { [weak self] in
+            if let fd = self?.masterFd, fd >= 0 {
+                Darwin.close(fd)
+                self?.masterFd = -1
+            }
         }
-        if utf8Leftover.count > 4 {
-            let keep = utf8Leftover.suffix(4)
-            let ready = Data(utf8Leftover.dropLast(4))
-            utf8Leftover = Data(keep)
-            let text = Self.stripANSI(String(decoding: ready, as: UTF8.self))
-            guard !text.isEmpty else { return }
-            DispatchQueue.main.async { self.append(text) }
-        }
-    }
-
-    private func append(_ text: String) {
-        output += text
-        if output.count > maxChars {
-            output = String(output.suffix(maxChars - 30_000))
-        }
+        readSource = source
+        source.resume()
     }
 
     static func stripANSI(_ input: String) -> String {

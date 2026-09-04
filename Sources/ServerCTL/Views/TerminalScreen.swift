@@ -162,10 +162,7 @@ struct TerminalScreen: View {
                 pathNavigatorBar
 
                 outputPane
-
-                signalPillsBar
-
-                commandBar
+                    .padding(.bottom, 12)
             }
 
             // Command History Modal
@@ -272,23 +269,27 @@ struct TerminalScreen: View {
     private var headerActions: some View {
         HStack(spacing: 8) {
             STTButton(
+                title: "Launch Native Terminal",
+                symbol: "square.and.arrow.up.forward",
+                kind: .primary
+            ) {
+                NativeTerminalLauncher.launch(
+                    host: app.host,
+                    port: app.port,
+                    username: app.username,
+                    workingDirectory: activeTab?.initialDir ?? workingDirectory,
+                    controlPath: app.session.activeControlPath
+                )
+            }
+            .help("Open real session directly in macOS Terminal.app")
+
+            STTButton(
                 title: (activeTab?.terminal.connected ?? false) ? "Connected" : "Reconnect",
                 symbol: "arrow.clockwise",
                 kind: .outline
             ) {
                 startActiveTab()
             }
-
-            STTButton(
-                title: showSearch ? "Searching" : "Search",
-                symbol: "magnifyingglass",
-                kind: showSearch ? .primary : .outline
-            ) {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    showSearch.toggle()
-                }
-            }
-            .help("Search or filter terminal logs")
 
             STTButton(title: "Snippets", symbol: "text.quote", kind: .outline) {
                 showSnippetsModal = true
@@ -304,6 +305,32 @@ struct TerminalScreen: View {
                 showHistory = true
             }
             .help("Search command history")
+
+            HStack(spacing: 2) {
+                Button {
+                    app.updateTerminalFontSize(max(10.0, app.terminalFontSize - 1.0))
+                } label: {
+                    Text("A-")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc300)
+                        .frame(width: 24, height: 26)
+                        .background(STT.zinc800)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    app.updateTerminalFontSize(min(24.0, app.terminalFontSize + 1.0))
+                } label: {
+                    Text("A+")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc300)
+                        .frame(width: 24, height: 26)
+                        .background(STT.zinc800)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+            }
 
             Menu {
                 Button("Copy Output Text") { copyTerminalOutput() }
@@ -500,160 +527,83 @@ struct TerminalScreen: View {
     // MARK: - Output Pane
 
     private var outputPane: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                Text(displayedOutputText)
-                    .font(STT.mono)
-                    .foregroundStyle(STT.zinc200)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .id("term-end")
-            }
-            .background(STT.bg)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
-            .padding(.horizontal, 16)
-            .padding(.top, 6)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onChange(of: activeTab?.terminal.output) { _, _ in
-                proxy.scrollTo("term-end", anchor: .bottom)
-            }
-        }
-    }
-
-    // MARK: - Signal & Modifier Quick Action Bar
-
-    private var signalPillsBar: some View {
-        HStack(spacing: 6) {
-            Button("Ctrl+C") { activeTab?.terminal.interrupt() }
-                .buttonStyle(PillButtonStyle(color: STT.rose))
-                .disabled(!(activeTab?.terminal.connected ?? false))
-                .help("Send SIGINT (Cancel running process)")
-
-            Button("Ctrl+Z") { activeTab?.terminal.send(Data([0x1a])) }
-                .buttonStyle(PillButtonStyle(color: STT.amber))
-                .disabled(!(activeTab?.terminal.connected ?? false))
-                .help("Send SIGTSTP (Suspend)")
-
-            Button("Ctrl+D") { activeTab?.terminal.send(Data([0x04])) }
-                .buttonStyle(PillButtonStyle(color: STT.zinc400))
-                .disabled(!(activeTab?.terminal.connected ?? false))
-                .help("Send EOF (Logout/Exit)")
-
-            Divider().frame(height: 14)
-
-            Button("htop") { quickRunCommand("htop") }
-                .buttonStyle(PillButtonStyle(color: STT.cyan))
-            Button("tail log") { quickRunCommand("tail -n 100 -f /var/log/syslog") }
-                .buttonStyle(PillButtonStyle(color: STT.cyan))
-            Button("Clear") { activeTab?.terminal.clear() }
-                .buttonStyle(PillButtonStyle(color: STT.zinc400))
-
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 6)
-    }
-
-    // MARK: - Command Input Bar
-
-    private var commandBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let warning = safetyWarning {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(STT.amber)
-                        .font(.system(size: 11))
-                    Text(warning)
-                        .font(STT.monoXs)
-                        .foregroundStyle(STT.amber)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(STT.amber.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-            }
-
-            if showSuggestions {
-                suggestionList
-            }
-
+        VStack(spacing: 0) {
+            // Real macOS Window Titlebar
             HStack(spacing: 8) {
-                Text(app.sudoActive ? "#" : "$")
-                    .font(STT.mono)
-                    .foregroundStyle(app.accent)
-                    .frame(width: 14)
-
-                TextField("Type a command — Tab to complete, ↑↓ history", text: $input)
-                    .textFieldStyle(.plain)
-                    .font(STT.mono)
-                    .foregroundStyle(STT.zinc100)
-                    .focused($inputFocused)
-                    .onSubmit { submit() }
-                    .onKeyPress(.tab) {
-                        acceptSuggestion()
-                        return .handled
-                    }
-                    .onKeyPress(.upArrow) {
-                        if showSuggestions {
-                            suggestionIndex = max(0, suggestionIndex - 1)
-                        } else {
-                            recallHistory(older: true)
-                        }
-                        return .handled
-                    }
-                    .onKeyPress(.downArrow) {
-                        if showSuggestions {
-                            suggestionIndex = min(max(suggestions.count - 1, 0), suggestionIndex + 1)
-                        } else {
-                            recallHistory(older: false)
-                        }
-                        return .handled
-                    }
-                    .onKeyPress(.escape) {
-                        input = ""
-                        return .handled
-                    }
-
-                STTButton(title: "", symbol: "stop.fill", kind: .ghost) {
-                    activeTab?.terminal.interrupt()
+                HStack(spacing: 6) {
+                    Circle().fill(Color(red: 255/255, green: 95/255, blue: 86/255)).frame(width: 10, height: 10)
+                    Circle().fill(Color(red: 255/255, green: 189/255, blue: 46/255)).frame(width: 10, height: 10)
+                    Circle().fill(Color(red: 39/255, green: 201/255, blue: 63/255)).frame(width: 10, height: 10)
                 }
-                .help("Send Ctrl+C")
-                .disabled(!(activeTab?.terminal.connected ?? false))
-
-                STTButton(
-                    title: "Run",
-                    symbol: "return",
-                    kind: .primary,
-                    enabled: !input.trimmingCharacters(in: .whitespaces).isEmpty,
-                    loading: activeTab?.execBusy ?? false
-                ) {
-                    submit()
+                Spacer()
+                Text(terminalHeaderTitle)
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc400)
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill((activeTab?.terminal.connected ?? false) ? STT.emerald : STT.amber)
+                        .frame(width: 6, height: 6)
+                    Text((activeTab?.terminal.connected ?? false) ? "live PTY shell" : "disconnected")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc500)
                 }
             }
             .padding(.horizontal, 12)
-            .frame(height: 40)
-            .background(STT.zinc900)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
+            .frame(height: 30)
+            .background(STT.zinc950)
+            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-            HStack(spacing: 10) {
-                Text((activeTab?.terminal.connected ?? false) ? "interactive shell" : "command mode")
-                    .font(STT.monoXs)
-                    .foregroundStyle((activeTab?.terminal.connected ?? false) ? STT.emerald : STT.amber)
-                Text("Tab complete · ↑↓ history · Enter run")
-                    .font(STT.monoXs)
-                    .foregroundStyle(STT.zinc600)
-                Spacer()
-                Text("CWD: \(activeTab?.cwd ?? "$HOME")")
-                    .font(STT.monoXs)
-                    .foregroundStyle(STT.zinc500)
-                    .lineLimit(1)
+            if let tab = activeTab {
+                RealTerminalView(
+                    terminalController: tab.terminal,
+                    fontSize: app.terminalFontSize,
+                    onInput: { inputStr in
+                        if !inputStr.isEmpty {
+                            CommandHistoryStore.push(inputStr.trimmingCharacters(in: .whitespacesAndNewlines), onto: &tab.history, key: historyKey)
+                        }
+                    }
+                )
+                .background(Color(red: 10 / 255, green: 10 / 255, blue: 12 / 255))
+            } else {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Initializing terminal session…")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc400)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(red: 10 / 255, green: 10 / 255, blue: 12 / 255))
             }
         }
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.top, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    private var terminalPromptPrefix: String {
+        let user = app.username.isEmpty ? "user" : app.username
+        let host = app.host.isEmpty ? "server" : app.host
+        let promptSymbol = app.sudoActive ? "#" : "$"
+        let folder: String
+        if let dir = activeTab?.initialDir ?? workingDirectory, !dir.isEmpty {
+            folder = (dir as NSString).lastPathComponent
+        } else {
+            folder = "~"
+        }
+        return "\(user)@\(host):~/\(folder)\(promptSymbol)"
+    }
+
+    private var terminalHeaderTitle: String {
+        if let dir = activeTab?.initialDir ?? workingDirectory, !dir.isEmpty {
+            return "zsh — \((dir as NSString).lastPathComponent)"
+        }
+        return "zsh — \(app.host)"
+    }
+
+
 
     private var suggestionList: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -690,8 +640,10 @@ struct TerminalScreen: View {
 
     private func addNewTab(workingDir: String? = nil, title: String? = nil) {
         let count = tabs.count + 1
-        let tabTitle = title ?? "Session \(count)"
-        let newTab = TerminalTabState(title: tabTitle, initialDir: workingDir ?? workingDirectory)
+        let dirToUse = workingDir ?? workingDirectory
+        let folderName = dirToUse != nil && !dirToUse!.isEmpty ? (dirToUse! as NSString).lastPathComponent : nil
+        let tabTitle = title ?? (folderName != nil ? "Terminal (\(folderName!))" : "Session \(count)")
+        let newTab = TerminalTabState(title: tabTitle, initialDir: dirToUse)
         newTab.history = CommandHistoryStore.load(historyKey)
         tabs.append(newTab)
         activeTabId = newTab.id
@@ -717,10 +669,15 @@ struct TerminalScreen: View {
     }
 
     private func startTab(_ tab: TerminalTabState) {
+        let targetDir = tab.initialDir ?? workingDirectory
         do {
-            let args = try app.session.sshArgumentsForShell(workingDirectory: tab.initialDir ?? workingDirectory)
+            let args = try app.session.sshArgumentsForShell(workingDirectory: targetDir)
             tab.terminal.start(arguments: args, sudoPassword: app.session.terminalSudoPassword())
             tab.started = true
+
+            if let dir = targetDir, !dir.isEmpty {
+                tab.cwd = dir
+            }
         } catch {
             tab.terminal.error = error.localizedDescription
         }
@@ -729,33 +686,28 @@ struct TerminalScreen: View {
 
     private func submit() {
         let cmd = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let tab = activeTab, !cmd.isEmpty, !tab.execBusy else { return }
+        guard let tab = activeTab, !cmd.isEmpty else { return }
 
         CommandHistoryStore.push(cmd, onto: &tab.history, key: historyKey)
         tab.historyCursor = nil
         input = ""
         suggestionIndex = 0
 
-        if cmd == "clear" || cmd == "cls" {
-            tab.terminal.clear()
-            return
-        }
-
-        let prompt = app.sudoActive ? "#" : "$"
         if tab.terminal.connected {
-            tab.terminal.appendOutput("\n\(prompt) \(cmd)\n")
-            if !tab.terminal.sendCommand(cmd) {
-                Task { await runExec(cmd, on: tab, echoCommand: false) }
-            }
+            _ = tab.terminal.sendCommand(cmd)
         } else {
             Task { await runExec(cmd, on: tab, echoCommand: true) }
         }
-        inputFocused = true
     }
 
     private func quickRunCommand(_ cmd: String) {
-        input = cmd
-        submit()
+        if let tab = activeTab, tab.terminal.connected {
+            _ = tab.terminal.sendCommand(cmd)
+            CommandHistoryStore.push(cmd, onto: &tab.history, key: historyKey)
+        } else {
+            input = cmd
+            submit()
+        }
     }
 
     private func executeDirectoryJump(_ path: String) {
