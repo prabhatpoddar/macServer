@@ -36,7 +36,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case dashboard, files, projects, pm2, benchmark, docker, mongo, nginx, deployments, terminal, settings
+    case dashboard, files, projects, pm2, benchmark, docker, mongo, nginx, terminal, settings
     var id: String { rawValue }
 
     var title: String {
@@ -49,7 +49,6 @@ enum Page: String, CaseIterable, Identifiable {
         case .docker: return "Docker"
         case .mongo: return "MongoDB"
         case .nginx: return "Nginx"
-        case .deployments: return "Deployments"
         case .terminal: return "Terminal"
         case .settings: return "Settings"
         }
@@ -65,7 +64,6 @@ enum Page: String, CaseIterable, Identifiable {
         case .docker: return "Host containers"
         case .mongo: return "Browse data in Docker MongoDB"
         case .nginx: return "Web server & reverse proxy"
-        case .deployments: return "Git webhooks, auto-deploys & build histories"
         case .terminal: return "Interactive SSH shell"
         case .settings: return "Connection & paths"
         }
@@ -81,7 +79,6 @@ enum Page: String, CaseIterable, Identifiable {
         case .docker: return "shippingbox"
         case .mongo: return "cylinder.split.1x2"
         case .nginx: return "globe"
-        case .deployments: return "arrow.triangle.pull"
         case .terminal: return "chevron.left.forwardslash.chevron.right"
         case .settings: return "gearshape"
         }
@@ -147,11 +144,6 @@ final class AppState: ObservableObject {
         UptimeTarget(name: "Local Node Service", url: "http://localhost:3000")
     ]
     @Published var healthHistory: [HealthHistoryPoint] = []
-
-    // MARK: - Deployments & Webhooks State
-    @Published var deploymentPipelines: [DeploymentPipeline] = []
-    @Published var deploymentRecords: [DeploymentRecord] = []
-    @Published var isDeploying: Bool = false
 
     // MARK: - Security & Network State
     @Published var listeningPorts: [ListeningPortInfo] = []
@@ -1161,56 +1153,7 @@ final class AppState: ObservableObject {
 
 
 
-    // MARK: - Deployments Methods
-    func runDeploymentPipeline(_ pipeline: DeploymentPipeline) async {
-        guard isConnected else { return }
-        isDeploying = true
-        defer { isDeploying = false }
 
-        let startTime = Date()
-        let cmd = "cd \(pipeline.projectPath) && \(pipeline.deployScript)"
-        showToast("Starting deployment for \(pipeline.name)...")
-        NotificationManager.shared.sendNotification(
-            title: "🚀 Deployment Started",
-            body: "Pipeline '\(pipeline.name)' started for branch '\(pipeline.gitBranch)'."
-        )
-
-        do {
-            let output = try await session.exec(cmd)
-            let duration = Int(Date().timeIntervalSince(startTime))
-            let commitSHA = (try? await session.exec("cd \(pipeline.projectPath) && git rev-parse --short HEAD"))?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? "head"
-            let commitMsg = (try? await session.exec("cd \(pipeline.projectPath) && git log -1 --pretty=%B"))?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? "Deploy triggered"
-
-            let record = DeploymentRecord(pipelineId: pipeline.id, pipelineName: pipeline.name, commitSHA: commitSHA, commitMessage: commitMsg, status: "success", durationSeconds: duration, logOutput: output)
-            deploymentRecords.insert(record, at: 0)
-
-            if let idx = deploymentPipelines.firstIndex(where: { $0.id == pipeline.id }) {
-                deploymentPipelines[idx].lastStatus = "success"
-                deploymentPipelines[idx].lastDeployedAt = Date()
-                deploymentPipelines[idx].lastCommitSHA = commitSHA
-            }
-            showToast("Deployment for \(pipeline.name) succeeded!")
-            log("Deployed \(pipeline.name)", status: .success)
-            NotificationManager.shared.sendNotification(
-                title: "✅ Deployment Succeeded",
-                body: "Deployment for '\(pipeline.name)' (\(commitSHA)) completed in \(duration)s."
-            )
-        } catch {
-            let duration = Int(Date().timeIntervalSince(startTime))
-            let record = DeploymentRecord(pipelineId: pipeline.id, pipelineName: pipeline.name, commitSHA: "failed", commitMessage: "Deployment failed", status: "failed", durationSeconds: duration, logOutput: error.localizedDescription)
-            deploymentRecords.insert(record, at: 0)
-
-            if let idx = deploymentPipelines.firstIndex(where: { $0.id == pipeline.id }) {
-                deploymentPipelines[idx].lastStatus = "failed"
-            }
-            showToast("Deployment for \(pipeline.name) failed", isError: true)
-            log("Deployment failed for \(pipeline.name)", status: .failure)
-            NotificationManager.shared.sendNotification(
-                title: "❌ Deployment Failed",
-                body: "Deployment for '\(pipeline.name)' failed: \(error.localizedDescription)"
-            )
-        }
-    }
 
     // MARK: - Health & Uptime Methods
     func checkUptimeTargets() async {

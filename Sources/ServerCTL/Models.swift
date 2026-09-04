@@ -889,45 +889,6 @@ struct HealthHistoryPoint: Identifiable, Hashable {
     var disk: Double
 }
 
-// MARK: - Deployments & Webhooks Models
-struct DeploymentPipeline: Identifiable, Hashable, Codable {
-    var id: String
-    var name: String
-    var projectPath: String
-    var gitBranch: String
-    var deployScript: String
-    var webhookSecret: String
-    var autoDeployOnPush: Bool
-    var lastStatus: String // "success", "failed", "running", "never"
-    var lastDeployedAt: Date?
-    var lastCommitSHA: String
-
-    init(id: String = UUID().uuidString, name: String, projectPath: String, gitBranch: String = "main", deployScript: String = "git pull origin main && npm install && pm2 reload all", webhookSecret: String = UUID().uuidString.prefix(12).lowercased(), autoDeployOnPush: Bool = true, lastStatus: String = "never", lastDeployedAt: Date? = nil, lastCommitSHA: String = "—") {
-        self.id = id
-        self.name = name
-        self.projectPath = projectPath
-        self.gitBranch = gitBranch
-        self.deployScript = deployScript
-        self.webhookSecret = webhookSecret
-        self.autoDeployOnPush = autoDeployOnPush
-        self.lastStatus = lastStatus
-        self.lastDeployedAt = lastDeployedAt
-        self.lastCommitSHA = lastCommitSHA
-    }
-}
-
-struct DeploymentRecord: Identifiable, Hashable {
-    var id: String = UUID().uuidString
-    var pipelineId: String
-    var pipelineName: String
-    var commitSHA: String
-    var commitMessage: String
-    var status: String // "success", "failed", "running"
-    var durationSeconds: Int
-    var logOutput: String
-    var timestamp: Date = Date()
-}
-
 // MARK: - Security, Firewall & SSL Models
 struct ListeningPortInfo: Identifiable, Hashable {
     var id: String { "\(protocolType):\(port):\(pid)" }

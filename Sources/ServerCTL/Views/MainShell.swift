@@ -20,7 +20,6 @@ struct MainShell: View {
                     case .docker: DockerView()
                     case .mongo: MongoView()
                     case .nginx: NginxView()
-                    case .deployments: DeploymentsView()
                     case .terminal: TerminalScreen()
                     case .settings: SettingsView()
                     }
