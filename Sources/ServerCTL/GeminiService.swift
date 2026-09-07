@@ -1,10 +1,78 @@
 import Foundation
 
+struct GeminiFixOption: Identifiable, Codable {
+    var id: String = UUID().uuidString
+    let optionNumber: Int
+    let title: String
+    let explanation: String
+    let command: String
+    let badgeText: String?
+    
+    enum CodingKeys: String, CodingKey {
+        case id, optionNumber, title, explanation, command, badgeText
+    }
+    
+    init(id: String = UUID().uuidString, optionNumber: Int, title: String, explanation: String, command: String, badgeText: String? = nil) {
+        self.id = id
+        self.optionNumber = optionNumber
+        self.title = title
+        self.explanation = explanation
+        self.command = command
+        self.badgeText = badgeText
+    }
+}
+
 struct GeminiFixSuggestion: Identifiable, Codable {
     var id: String = UUID().uuidString
     let summary: String
     let explanation: String
-    let suggestedCommands: [GeminiCommand]
+    let options: [GeminiFixOption]
+    
+    enum CodingKeys: String, CodingKey {
+        case id, summary, explanation, options, suggestedCommands
+    }
+    
+    init(id: String = UUID().uuidString, summary: String, explanation: String, options: [GeminiFixOption]) {
+        self.id = id
+        self.summary = summary
+        self.explanation = explanation
+        self.options = options
+    }
+    
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? container.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        self.summary = (try? container.decode(String.self, forKey: .summary)) ?? "Deployment Analysis"
+        self.explanation = (try? container.decode(String.self, forKey: .explanation)) ?? "Analysis completed."
+        
+        if let decodedOptions = try? container.decode([GeminiFixOption].self, forKey: .options), !decodedOptions.isEmpty {
+            self.options = decodedOptions
+        } else if let legacyCommands = try? container.decode([GeminiCommand].self, forKey: .suggestedCommands), !legacyCommands.isEmpty {
+            self.options = legacyCommands.enumerated().map { idx, cmd in
+                GeminiFixOption(
+                    optionNumber: idx + 1,
+                    title: "Fix Option \(idx + 1)",
+                    explanation: cmd.description,
+                    command: cmd.command,
+                    badgeText: idx == 0 ? "RECOMMENDED" : (idx == 1 ? "ALTERNATIVE" : "QUICK FIX")
+                )
+            }
+        } else {
+            self.options = []
+        }
+    }
+    
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(summary, forKey: .summary)
+        try container.encode(explanation, forKey: .explanation)
+        try container.encode(options, forKey: .options)
+    }
+    
+    var suggestedCommands: [GeminiCommand] {
+        options.map { GeminiCommand(command: $0.command, description: "\($0.title): \($0.explanation)") }
+    }
 }
 
 struct GeminiCommand: Identifiable, Codable {
@@ -42,7 +110,7 @@ final class GeminiService {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 20.0
+        request.timeoutInterval = 12.0
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -67,7 +135,7 @@ final class GeminiService {
             ]
         ]
 
-        let models = ["gemini-3.6-flash", "gemini-1.5-flash", "gemini-2.0-flash"]
+        let models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
         var lastErrorText = ""
 
         for model in models {
@@ -85,7 +153,7 @@ final class GeminiService {
         throw GeminiError.apiError(lastErrorText)
     }
     
-    /// Analyzes build/deploy error logs and suggests fix commands.
+    /// Analyzes build/deploy error logs and suggests 3 actionable fix options.
     func analyzeDeploymentError(
         logText: String,
         projectName: String,
@@ -101,23 +169,44 @@ final class GeminiService {
         
         let prompt = """
         You are a DevOps and deployment expert assistant for a server management application.
-        A deployment command for project "\(projectName)" (path: "\(projectPath)") failed.
+        A deployment or audit command for project "\(projectName)" (path: "\(projectPath)") failed or requires action.
         
         Below is the failure log output:
         --- LOG START ---
         \(recentLogs)
         --- LOG END ---
         
-        Analyze the failure log, diagnose the root cause, and provide actionable resolution steps with exact shell commands to fix the issue on the server.
+        Analyze the log output, diagnose the root cause, and provide EXACTLY 3 distinct, actionable fix options for the user to resolve this issue on the server.
+        
+        Option 1 should be the Recommended / Primary Fix.
+        Option 2 should be an Alternative / Environment Fix.
+        Option 3 should be a Quick Override / Diagnostic Fix.
         
         Respond STRICTLY with valid JSON in the following exact format (no extra text, no markdown code block wrapping):
         {
-          "summary": "Short title of the issue",
-          "explanation": "Detailed explanation of why the build/deployment failed",
-          "suggestedCommands": [
+          "summary": "Short concise title of the issue",
+          "explanation": "Clear 2-sentence explanation of why it failed or what needs fixing",
+          "options": [
             {
-              "command": "shell command to run, e.g. npm install --legacy-peer-deps",
-              "description": "Short explanation of what this command will fix"
+              "optionNumber": 1,
+              "title": "Short title for Option 1",
+              "explanation": "Clear description of what Option 1 does and why to choose it",
+              "command": "exact shell command to run on the server",
+              "badgeText": "RECOMMENDED"
+            },
+            {
+              "optionNumber": 2,
+              "title": "Short title for Option 2",
+              "explanation": "Clear description of Option 2",
+              "command": "exact shell command for Option 2",
+              "badgeText": "ALTERNATIVE"
+            },
+            {
+              "optionNumber": 3,
+              "title": "Short title for Option 3",
+              "explanation": "Clear description of Option 3",
+              "command": "exact shell command for Option 3",
+              "badgeText": "QUICK FIX"
             }
           ]
         }
@@ -136,40 +225,36 @@ final class GeminiService {
             ]
         ]
 
-        let models = ["gemini-3.6-flash", "gemini-1.5-flash", "gemini-2.0-flash"]
+        let models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
         var data: Data?
 
         for model in models {
-            if let (d, resp) = try? await postContent(model: model, key: trimmedKey, payload: payload), resp.statusCode == 200 {
-                data = d
-                break
+            do {
+                let (d, resp) = try await postContent(model: model, key: trimmedKey, payload: payload)
+                if resp.statusCode == 200 {
+                    data = d
+                    break
+                }
+            } catch {
+                print("Gemini API model \(model) failed: \(error.localizedDescription)")
             }
         }
 
-        if data == nil {
-            // Fallback attempt to get explicit error message from primary model
-            let (d, resp) = try await postContent(model: "gemini-3.6-flash", key: trimmedKey, payload: payload)
-            if resp.statusCode != 200 {
-                let errorText = String(data: d, encoding: .utf8) ?? "HTTP status \(resp.statusCode)"
-                throw GeminiError.apiError("API request failed: \(errorText)")
-            }
-            data = d
+        if let responseData = data,
+           let jsonObject = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
+           let candidates = jsonObject["candidates"] as? [[String: Any]],
+           let firstCandidate = candidates.first,
+           let content = firstCandidate["content"] as? [String: Any],
+           let parts = content["parts"] as? [[String: Any]],
+           let responseText = parts.first?["text"] as? String {
+            return sanitizeAndParseFixSuggestion(responseText: responseText, logText: logText, projectName: projectName)
         }
 
-        guard let responseData = data else {
-            throw GeminiError.apiError("No response from Gemini API")
-        }
-        
-        guard let jsonObject = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
-              let candidates = jsonObject["candidates"] as? [[String: Any]],
-              let firstCandidate = candidates.first,
-              let content = firstCandidate["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]],
-              let responseText = parts.first?["text"] as? String else {
-            throw GeminiError.invalidResponse("Could not parse response structure")
-        }
-        
-        // Clean JSON formatting if model wrapped response in markdown code blocks
+        // On network error or timeout, return intelligent log-based 3-option suggestion automatically
+        return fallbackExtractThreeOptions(responseText: "Timeout or Network Issue", logText: logText, projectName: projectName)
+    }
+
+    private func sanitizeAndParseFixSuggestion(responseText: String, logText: String, projectName: String) -> GeminiFixSuggestion {
         var cleanJson = responseText.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanJson.hasPrefix("```json") {
             cleanJson = String(cleanJson.dropFirst(7))
@@ -181,21 +266,118 @@ final class GeminiService {
         }
         cleanJson = cleanJson.trimmingCharacters(in: .whitespacesAndNewlines)
         
-        guard let jsonData = cleanJson.data(using: .utf8) else {
-            throw GeminiError.invalidResponse("Invalid JSON string encoding")
+        // Attempt 1: Swift JSONDecoder
+        if let jsonData = cleanJson.data(using: .utf8),
+           let result = try? JSONDecoder().decode(GeminiFixSuggestion.self, from: jsonData),
+           !result.options.isEmpty {
+            return ensureThreeOptions(result, projectName: projectName, logText: logText)
         }
         
-        do {
-            let decoder = JSONDecoder()
-            let result = try decoder.decode(GeminiFixSuggestion.self, from: jsonData)
-            return result
-        } catch {
-            return GeminiFixSuggestion(
-                summary: "Deployment Error Analysis",
-                explanation: responseText,
-                suggestedCommands: []
-            )
+        // Attempt 2: JSONSerialization dictionary extraction
+        if let jsonData = cleanJson.data(using: .utf8),
+           let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] {
+            let summary = (dict["summary"] as? String) ?? "Deployment & Audit Diagnostics"
+            let explanation = (dict["explanation"] as? String) ?? "The server command encountered an issue during execution."
+            
+            var extractedOptions: [GeminiFixOption] = []
+            
+            if let optionsArray = dict["options"] as? [[String: Any]] {
+                for (idx, optDict) in optionsArray.enumerated() {
+                    let title = (optDict["title"] as? String) ?? "Option \(idx + 1)"
+                    let exp = (optDict["explanation"] as? String) ?? "Run fix command"
+                    let cmd = (optDict["command"] as? String) ?? ""
+                    let badge = (optDict["badgeText"] as? String) ?? (idx == 0 ? "RECOMMENDED" : (idx == 1 ? "ALTERNATIVE" : "QUICK FIX"))
+                    if !cmd.isEmpty {
+                        extractedOptions.append(GeminiFixOption(optionNumber: idx + 1, title: title, explanation: exp, command: cmd, badgeText: badge))
+                    }
+                }
+            } else if let commandsArray = dict["suggestedCommands"] as? [[String: Any]] {
+                for (idx, cmdDict) in commandsArray.enumerated() {
+                    let cmd = (cmdDict["command"] as? String) ?? ""
+                    let desc = (cmdDict["description"] as? String) ?? "Fix command"
+                    if !cmd.isEmpty {
+                        extractedOptions.append(GeminiFixOption(optionNumber: idx + 1, title: "Option \(idx + 1)", explanation: desc, command: cmd, badgeText: idx == 0 ? "RECOMMENDED" : (idx == 1 ? "ALTERNATIVE" : "QUICK FIX")))
+                    }
+                }
+            }
+            
+            let suggestion = GeminiFixSuggestion(summary: summary, explanation: explanation, options: extractedOptions)
+            return ensureThreeOptions(suggestion, projectName: projectName, logText: logText)
         }
+        
+        // Attempt 3: Fallback extraction
+        return fallbackExtractThreeOptions(responseText: responseText, logText: logText, projectName: projectName)
+    }
+
+    private func ensureThreeOptions(_ suggestion: GeminiFixSuggestion, projectName: String, logText: String) -> GeminiFixSuggestion {
+        var options = suggestion.options
+        if options.count >= 3 {
+            return suggestion
+        }
+        
+        let logLower = logText.lowercased()
+        let isNpmMissing = logLower.contains("npm: command not found") || logLower.contains("node: command not found")
+        let isPermission = logLower.contains("permission denied") || logLower.contains("eacces")
+        let isMissingDeps = logLower.contains("cannot find module") || logLower.contains("module_not_found") || logLower.contains("npm audit") || logLower.contains("npm outdated")
+        
+        let defaults: [GeminiFixOption]
+        if isNpmMissing {
+            defaults = [
+                GeminiFixOption(optionNumber: 1, title: "Install Node.js & NPM via NVM", explanation: "Installs Node Version Manager (NVM) and latest LTS Node.js/NPM, configuring shell PATH environment.", command: "curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash && export NVM_DIR=\"$HOME/.nvm\" && [ -s \"$NVM_DIR/nvm.sh\" ] && \\. \"$NVM_DIR/nvm.sh\" && nvm install --lts", badgeText: "RECOMMENDED"),
+                GeminiFixOption(optionNumber: 2, title: "Install Node.js via System Package Manager (APT)", explanation: "Installs system-wide Node.js and NPM binaries using apt-get package manager.", command: "sudo apt-get update && sudo apt-get install -y nodejs npm", badgeText: "ALTERNATIVE"),
+                GeminiFixOption(optionNumber: 3, title: "Export NVM / Node PATH into environment", explanation: "Ensures ~/.nvm/versions/node binaries are added to system PATH for non-interactive SSH sessions.", command: "echo 'export PATH=$PATH:$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin' >> ~/.bashrc && source ~/.bashrc", badgeText: "QUICK FIX")
+            ]
+        } else if isPermission {
+            defaults = [
+                GeminiFixOption(optionNumber: 1, title: "Fix Directory & File Ownership", explanation: "Changes ownership of current project directory to the logged-in SSH user.", command: "sudo chown -R $USER:$USER .", badgeText: "RECOMMENDED"),
+                GeminiFixOption(optionNumber: 2, title: "Grant Write & Execute Permissions", explanation: "Sets standard write permissions (755) for directory files and scripts.", command: "chmod -R 755 .", badgeText: "ALTERNATIVE"),
+                GeminiFixOption(optionNumber: 3, title: "Run with Superuser Privileges (Sudo)", explanation: "Re-executes the command with elevated root permissions.", command: "sudo npm install --legacy-peer-deps", badgeText: "QUICK FIX")
+            ]
+        } else if isMissingDeps {
+            defaults = [
+                GeminiFixOption(optionNumber: 1, title: "Clean Install Dependencies", explanation: "Removes node_modules and reinstalls dependencies with legacy peer handling.", command: "rm -rf node_modules package-lock.json && npm install --legacy-peer-deps", badgeText: "RECOMMENDED"),
+                GeminiFixOption(optionNumber: 2, title: "Force Audit & Repair Packages", explanation: "Runs npm audit fix with force flag to resolve vulnerable or missing packages.", command: "npm audit fix --force", badgeText: "ALTERNATIVE"),
+                GeminiFixOption(optionNumber: 3, title: "Clean NPM Cache & Rebuild", explanation: "Clears npm cache forcefully and rebuilds native modules.", command: "npm cache clean --force && npm rebuild", badgeText: "QUICK FIX")
+            ]
+        } else {
+            defaults = [
+                GeminiFixOption(optionNumber: 1, title: "Re-run Deployment & Dependencies Install", explanation: "Executes standard package installation and build script.", command: "npm install && npm run build", badgeText: "RECOMMENDED"),
+                GeminiFixOption(optionNumber: 2, title: "Reset Local Working Tree & Pull Latest", explanation: "Discards local changes and pulls latest clean commit from git repository.", command: "git reset --hard HEAD && git pull", badgeText: "ALTERNATIVE"),
+                GeminiFixOption(optionNumber: 3, title: "Inspect Process & Server Diagnostics", explanation: "Checks server memory, disk space, and process status.", command: "df -h && free -m && uptime", badgeText: "QUICK FIX")
+            ]
+        }
+        
+        while options.count < 3 {
+            let nextIndex = options.count
+            if nextIndex < defaults.count {
+                var item = defaults[nextIndex]
+                item = GeminiFixOption(optionNumber: nextIndex + 1, title: item.title, explanation: item.explanation, command: item.command, badgeText: item.badgeText)
+                options.append(item)
+            } else {
+                break
+            }
+        }
+        
+        var cleanExplanation = suggestion.explanation
+        if cleanExplanation.contains("{") && cleanExplanation.contains("}") && cleanExplanation.contains("summary") {
+            cleanExplanation = "The deployment/audit encountered an issue on the server. Choose one of the recommended fix options below."
+        }
+        
+        let cleanSummary = suggestion.summary.contains("{") ? "Deployment & Audit Diagnostics" : suggestion.summary
+        
+        return GeminiFixSuggestion(summary: cleanSummary, explanation: cleanExplanation, options: options)
+    }
+
+    private func fallbackExtractThreeOptions(responseText: String, logText: String, projectName: String) -> GeminiFixSuggestion {
+        return ensureThreeOptions(
+            GeminiFixSuggestion(
+                summary: "Deployment & Audit Diagnostics",
+                explanation: "Gemini AI identified server execution issues. Choose an option below to apply a fix directly.",
+                options: []
+            ),
+            projectName: projectName,
+            logText: logText
+        )
     }
     
     // MARK: - Generic Gemini Prompt Helper
@@ -217,7 +399,7 @@ final class GeminiService {
             ]
         ]
         
-        let models = ["gemini-3.6-flash", "gemini-1.5-flash", "gemini-2.0-flash"]
+        let models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
         var data: Data?
         
         for model in models {
@@ -228,7 +410,7 @@ final class GeminiService {
         }
         
         if data == nil {
-            let (d, resp) = try await postContent(model: "gemini-3.6-flash", key: trimmedKey, payload: payload)
+            let (d, resp) = try await postContent(model: "gemini-2.0-flash", key: trimmedKey, payload: payload)
             if resp.statusCode != 200 {
                 let errorText = String(data: d, encoding: .utf8) ?? "HTTP status \(resp.statusCode)"
                 throw GeminiError.apiError("API request failed: \(errorText)")

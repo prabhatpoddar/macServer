@@ -547,6 +547,9 @@ struct JobTerminalPane: View {
                 STTButton(title: "Copy log", symbol: "doc.on.doc", kind: .ghost, enabled: !controller.lines.isEmpty) {
                     copyLog()
                 }
+                STTButton(title: "Redeploy", symbol: "bolt.fill", kind: .primary, enabled: !controller.running) {
+                    redeployCurrentProject()
+                }
                 Spacer()
                 if controller.running {
                     STTButton(title: "Cancel", symbol: "stop.fill", kind: .destructive, action: onCancel)
@@ -618,63 +621,54 @@ struct JobTerminalPane: View {
                 .background(STT.zinc950)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             } else if let suggestion = aiSuggestion {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Image(systemName: "sparkles")
+                            .font(.system(size: 14))
                             .foregroundStyle(STT.cyan)
-                        Text(suggestion.summary)
-                            .font(.system(size: 13, weight: .bold))
+                        Text(suggestion.summary.uppercased())
+                            .font(STT.monoSm)
+                            .fontWeight(.bold)
                             .foregroundStyle(STT.cyan)
                         Spacer()
+                        STTButton(title: "Redeploy", symbol: "bolt.fill", kind: .primary) {
+                            redeployCurrentProject()
+                        }
                         STTButton(title: "Re-analyze", symbol: "arrow.clockwise", kind: .ghost) {
                             executeAIAnalysis()
                         }
                     }
 
-                    Text(suggestion.explanation)
-                        .font(.system(size: 11))
-                        .foregroundStyle(STT.zinc300)
+                    if !suggestion.explanation.isEmpty {
+                        Text(suggestion.explanation)
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc300)
+                            .padding(.bottom, 2)
+                    }
 
-                    if !suggestion.suggestedCommands.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("SUGGESTED FIX COMMANDS:")
-                                .font(STT.monoXs)
-                                .foregroundStyle(STT.zinc400)
+                    if !suggestion.options.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("SELECT AN ACTION OPTION TO SOLVE THIS:")
+                                    .font(STT.monoXs)
+                                    .tracking(0.8)
+                                    .foregroundStyle(STT.zinc400)
+                                Spacer()
+                                Text("\(suggestion.options.count) ACTIONABLE OPTIONS")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.cyan.opacity(0.8))
+                            }
 
-                            ForEach(suggestion.suggestedCommands) { cmd in
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(cmd.command)
-                                            .font(STT.monoSm)
-                                            .foregroundStyle(STT.emerald)
-                                            .textSelection(.enabled)
-                                        Text(cmd.description)
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(STT.zinc400)
-                                    }
-
-                                    Spacer()
-
-                                    STTButton(title: "Insert", symbol: "square.and.pencil", kind: .ghost) {
-                                        manualCommandInput = cmd.command
-                                        resolutionMode = .manual
-                                    }
-
-                                    STTButton(title: "Run Command", symbol: "play.fill", kind: .primary) {
-                                        runSuggestedCommand(cmd.command)
-                                    }
-                                }
-                                .padding(6)
-                                .background(STT.zinc900)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                            ForEach(suggestion.options) { option in
+                                optionCard(option: option)
                             }
                         }
                     }
                 }
-                .padding(10)
-                .background(STT.cyan.opacity(0.08))
+                .padding(12)
+                .background(STT.cyan.opacity(0.06))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.cyan.opacity(0.2), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.cyan.opacity(0.25), lineWidth: 1))
             } else {
                 HStack(spacing: 10) {
                     if let error = aiError {
@@ -803,7 +797,19 @@ struct JobTerminalPane: View {
 
     private func runSuggestedCommand(_ command: String) {
         hasExecutedManual = true
+        resolutionMode = .manual
+        aiSuggestion = nil
         controller.appendAndExecute(session: app.session, workingDirectory: projectPath, command: command)
+    }
+
+    private func redeployCurrentProject() {
+        hasExecutedManual = true
+        resolutionMode = .manual
+        aiSuggestion = nil
+        
+        let path = projectPath ?? app.projectsRoot
+        let cmd = app.session.deployCommand(path: path, stack: "node", pm2Target: nil, githubToken: app.githubToken)
+        controller.appendAndExecute(session: app.session, workingDirectory: path, command: cmd)
     }
 
     private func executeAIAnalysis() {
@@ -840,6 +846,84 @@ struct JobTerminalPane: View {
                 }
             }
         }
+    }
+
+    private func optionCard(option: GeminiFixOption) -> some View {
+        let badgeColor: Color = {
+            switch option.badgeText?.uppercased() {
+            case "RECOMMENDED": return STT.emerald
+            case "ALTERNATIVE": return STT.amber
+            default: return STT.cyan
+            }
+        }()
+        
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("OPTION \(option.optionNumber)")
+                    .font(STT.monoXs)
+                    .fontWeight(.bold)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(STT.zinc800)
+                    .foregroundStyle(STT.zinc200)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                
+                Text(option.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(STT.zinc100)
+                
+                Spacer()
+                
+                if let badge = option.badgeText {
+                    Text(badge.uppercased())
+                        .font(STT.monoXs)
+                        .fontWeight(.semibold)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(badgeColor.opacity(0.15))
+                        .foregroundStyle(badgeColor)
+                        .overlay(RoundedRectangle(cornerRadius: 3).stroke(badgeColor.opacity(0.3), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+            }
+            
+            Text(option.explanation)
+                .font(.system(size: 11))
+                .foregroundStyle(STT.zinc400)
+                .fixedSize(horizontal: false, vertical: true)
+            
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("$")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.cyan)
+                    Text(option.command)
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.emerald)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(STT.zinc950)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                
+                STTButton(title: "Insert", symbol: "square.and.pencil", kind: .ghost) {
+                    manualCommandInput = option.command
+                    resolutionMode = .manual
+                }
+                
+                STTButton(title: "Run Option \(option.optionNumber)", symbol: "play.fill", kind: .primary) {
+                    runSuggestedCommand(option.command)
+                }
+            }
+        }
+        .padding(10)
+        .background(STT.zinc900)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(badgeColor.opacity(0.3), lineWidth: 1))
     }
 
     private func copyLog() {
