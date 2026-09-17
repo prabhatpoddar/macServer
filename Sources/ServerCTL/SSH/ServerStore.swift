@@ -1,10 +1,33 @@
 import Foundation
 
+enum SSHAuthMethod: String, Codable, CaseIterable, Identifiable {
+    case password = "password"
+    case pemKey = "pemKey"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .password: return "Password"
+        case .pemKey: return "Private Key (.pem)"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .password: return "key.fill"
+        case .pemKey: return "doc.text.fill"
+        }
+    }
+}
+
 struct SavedServer: Codable, Identifiable, Equatable, Hashable {
     var name: String
     var host: String
     var port: String
     var username: String
+    var authMethod: SSHAuthMethod
+    var keyPath: String?
     var useSudo: Bool
     var lastConnected: Date
 
@@ -20,6 +43,14 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
 
     var subtitle: String {
         var parts = ["\(username)@\(host)", "port \(port)"]
+        if authMethod == .pemKey {
+            if let keyPath, !keyPath.isEmpty {
+                let fname = URL(fileURLWithPath: keyPath).lastPathComponent
+                parts.append(fname.isEmpty ? ".pem" : fname)
+            } else {
+                parts.append(".pem")
+            }
+        }
         if useSudo { parts.append("sudo") }
         return parts.joined(separator: " · ")
     }
@@ -35,14 +66,25 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, host, port, username, useSudo, lastConnected
+        case name, host, port, username, authMethod, keyPath, useSudo, lastConnected
     }
 
-    init(name: String, host: String, port: String, username: String, useSudo: Bool, lastConnected: Date) {
+    init(
+        name: String,
+        host: String,
+        port: String,
+        username: String,
+        authMethod: SSHAuthMethod = .password,
+        keyPath: String? = nil,
+        useSudo: Bool,
+        lastConnected: Date
+    ) {
         self.name = name
         self.host = host
         self.port = port
         self.username = username
+        self.authMethod = authMethod
+        self.keyPath = keyPath
         self.useSudo = useSudo
         self.lastConnected = lastConnected
     }
@@ -53,6 +95,14 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
         host = try c.decode(String.self, forKey: .host)
         port = try c.decode(String.self, forKey: .port)
         username = try c.decode(String.self, forKey: .username)
+        keyPath = try c.decodeIfPresent(String.self, forKey: .keyPath)
+        if let decodedMethod = try c.decodeIfPresent(SSHAuthMethod.self, forKey: .authMethod) {
+            authMethod = decodedMethod
+        } else if let kp = keyPath, !kp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            authMethod = .pemKey
+        } else {
+            authMethod = .password
+        }
         useSudo = try c.decodeIfPresent(Bool.self, forKey: .useSudo) ?? false
         lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected) ?? Date()
     }
@@ -101,6 +151,8 @@ enum ServerStore {
             host: host,
             port: UserDefaults.standard.string(forKey: "stt.port") ?? "22",
             username: UserDefaults.standard.string(forKey: "stt.user") ?? "",
+            authMethod: .password,
+            keyPath: nil,
             useSudo: UserDefaults.standard.bool(forKey: "stt.sudo"),
             lastConnected: Date()
         )

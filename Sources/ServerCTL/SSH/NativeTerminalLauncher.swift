@@ -7,7 +7,8 @@ struct NativeTerminalLauncher {
         port: String,
         username: String,
         workingDirectory: String? = nil,
-        controlPath: String? = nil
+        controlPath: String? = nil,
+        keyPath: String? = nil
     ) {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "22" : port.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -18,6 +19,9 @@ struct NativeTerminalLauncher {
         var sshOpts = "-t -p \(cleanPort)"
         if let controlPath, !controlPath.isEmpty, FileManager.default.fileExists(atPath: controlPath) {
             sshOpts += " -o ControlPath='\(controlPath)'"
+        } else if let keyPath, !keyPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = (keyPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+            sshOpts += " -i '\(expanded)' -o IdentitiesOnly=yes"
         }
 
         let dir = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

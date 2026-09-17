@@ -1,11 +1,14 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 struct ConnectView: View {
     @EnvironmentObject var app: AppState
     @Environment(\.openWindow) private var openWindow
     @FocusState private var focused: Field?
-    enum Field { case name, host, port, user, password, sudoPassword }
+    @State private var isDraggingKey: Bool = false
+
+    enum Field { case name, host, port, user, password, sudoPassword, keyPath }
 
     var body: some View {
         ZStack {
@@ -59,7 +62,7 @@ struct ConnectView: View {
             formColumn
                 .frame(maxWidth: .infinity)
         }
-        .frame(height: 600)
+        .frame(height: 630)
         .background(STT.card.opacity(0.92))
         .background(.ultraThinMaterial)
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(STT.border, lineWidth: 1))
@@ -120,55 +123,77 @@ struct ConnectView: View {
         .background(STT.zinc900.opacity(0.45))
     }
 
+    private var sshCommandPreview: String {
+        let u = app.username.isEmpty ? "user" : app.username
+        let h = app.host.isEmpty ? "host" : app.host
+        let p = app.port.isEmpty ? "PORT" : app.port
+        if app.authMethod == .pemKey {
+            let keyName = app.keyPath.isEmpty ? "key.pem" : URL(fileURLWithPath: app.keyPath).lastPathComponent
+            return "ssh -i \(keyName) -p \(p) \(u)@\(h)"
+        }
+        return "ssh -p \(p) \(u)@\(h)"
+    }
+
     private var formColumn: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("SSH connect").font(.system(size: 15, weight: .semibold)).foregroundStyle(STT.zinc100)
-                Text("ssh -p PORT user@host")
+                Text(sshCommandPreview)
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc500)
+                    .lineLimit(1)
             }
 
-            STTField(label: "Server name", text: $app.serverName, placeholder: "RnD / Production")
-                .focused($focused, equals: .name)
-            HStack(spacing: 10) {
-                STTField(label: "Host", text: $app.host, placeholder: "010-p")
-                    .focused($focused, equals: .host)
-                STTField(label: "Port", text: $app.port, placeholder: "49779")
-                    .frame(width: 110)
-                    .focused($focused, equals: .port)
-            }
-            STTField(label: "Username", text: $app.username, placeholder: "prabhat_stt")
-                .focused($focused, equals: .user)
-            STTField(label: "Password", text: $app.password, placeholder: "leave blank for SSH key", secure: true)
-                .focused($focused, equals: .password)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    STTField(label: "Server name", text: $app.serverName, placeholder: "RnD / Production")
+                        .focused($focused, equals: .name)
+                    HStack(spacing: 10) {
+                        STTField(label: "Host", text: $app.host, placeholder: "010-p")
+                            .focused($focused, equals: .host)
+                        STTField(label: "Port", text: $app.port, placeholder: "49779")
+                            .frame(width: 110)
+                            .focused($focused, equals: .port)
+                    }
+                    STTField(label: "Username", text: $app.username, placeholder: "prabhat_stt")
+                        .focused($focused, equals: .user)
 
-            Toggle(isOn: $app.useSudo) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Become sudo user").font(.system(size: 12, weight: .medium)).foregroundStyle(STT.zinc200)
-                    Text("Run dashboard, files, and terminal as root")
-                        .font(.system(size: 11))
-                        .foregroundStyle(STT.zinc500)
+                    authSelector
+
+                    if app.authMethod == .password {
+                        STTField(label: "Password", text: $app.password, placeholder: "leave blank for SSH key / agent", secure: true)
+                            .focused($focused, equals: .password)
+                    } else {
+                        pemKeySection
+                    }
+
+                    Toggle(isOn: $app.useSudo) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Become sudo user").font(.system(size: 12, weight: .medium)).foregroundStyle(STT.zinc200)
+                            Text("Run dashboard, files, and terminal as root")
+                                .font(.system(size: 11))
+                                .foregroundStyle(STT.zinc500)
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+
+                    if app.useSudo {
+                        STTField(
+                            label: "Sudo password",
+                            text: $app.sudoPassword,
+                            placeholder: "blank = SSH password / NOPASSWD",
+                            secure: true
+                        )
+                        .focused($focused, equals: .sudoPassword)
+                    }
+
+                    Toggle(isOn: $app.rememberPassword) {
+                        Text("Save credentials in Keychain").font(.system(size: 11)).foregroundStyle(STT.zinc400)
+                    }
+                    .toggleStyle(.checkbox)
                 }
+                .padding(.bottom, 4)
             }
-            .toggleStyle(.checkbox)
-
-            if app.useSudo {
-                STTField(
-                    label: "Sudo password",
-                    text: $app.sudoPassword,
-                    placeholder: "blank = SSH password / NOPASSWD",
-                    secure: true
-                )
-                .focused($focused, equals: .sudoPassword)
-            }
-
-            Toggle(isOn: $app.rememberPassword) {
-                Text("Save passwords in Keychain").font(.system(size: 11)).foregroundStyle(STT.zinc400)
-            }
-            .toggleStyle(.checkbox)
-
-            Spacer(minLength: 0)
 
             if !app.connectError.isEmpty {
                 ErrorBanner(text: app.connectError)
@@ -199,10 +224,184 @@ struct ConnectView: View {
         .padding(24)
     }
 
+    private var authSelector: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Authentication")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(STT.zinc400)
+
+            HStack(spacing: 4) {
+                ForEach(SSHAuthMethod.allCases) { method in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            app.authMethod = method
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: method.icon)
+                                .font(.system(size: 11))
+                            Text(method.label)
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
+                        .background(app.authMethod == method ? STT.zinc800 : Color.clear)
+                        .foregroundStyle(app.authMethod == method ? STT.zinc100 : STT.zinc400)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4)
+                                .stroke(app.authMethod == method ? STT.cyan.opacity(0.6) : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(STT.zinc900)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    private var pemKeySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Private Key (.pem)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(STT.zinc400)
+                    Spacer()
+                    if !app.keyPath.isEmpty {
+                        Text("chmod 600 enforced")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.emerald)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: app.keyPath.isEmpty ? "doc.text" : "doc.text.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(app.keyPath.isEmpty ? STT.zinc500 : STT.cyan)
+                        .frame(width: 18)
+
+                    if app.keyPath.isEmpty {
+                        Text("Select or drop a .pem private key file…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(STT.zinc600)
+                            .lineLimit(1)
+                    } else {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(URL(fileURLWithPath: app.keyPath).lastPathComponent)
+                                .font(STT.monoSm)
+                                .foregroundStyle(STT.zinc100)
+                                .lineLimit(1)
+                            Text(app.keyPath)
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc500)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if !app.keyPath.isEmpty {
+                        Button {
+                            app.keyPath = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(STT.zinc500)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear selected key")
+                    }
+
+                    Button {
+                        choosePemFile()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 10))
+                            Text(app.keyPath.isEmpty ? "Browse…" : "Change…")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(STT.zinc800)
+                        .foregroundStyle(STT.zinc200)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc700, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 38)
+                .background(isDraggingKey ? STT.cyan.opacity(0.12) : STT.zinc900)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(
+                            isDraggingKey ? STT.cyan : (app.keyPath.isEmpty ? STT.zinc800 : STT.cyan.opacity(0.5)),
+                            lineWidth: 1
+                        )
+                )
+                .onDrop(of: [.fileURL], isTargeted: $isDraggingKey) { providers in
+                    guard let provider = providers.first else { return false }
+                    _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                        if let url = url {
+                            DispatchQueue.main.async {
+                                app.keyPath = url.path
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+
+            STTField(
+                label: "Key Passphrase (optional)",
+                text: $app.password,
+                placeholder: "leave blank if key has no passphrase",
+                secure: true
+            )
+            .focused($focused, equals: .password)
+        }
+    }
+
+    private func choosePemFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Select Private Key (.pem)"
+        panel.prompt = "Choose Key"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "pem") ?? .data,
+            UTType(filenameExtension: "key") ?? .data,
+            UTType(filenameExtension: "cer") ?? .data,
+            UTType(filenameExtension: "id_rsa") ?? .data,
+            .data,
+            .item
+        ]
+        if panel.runModal() == .OK, let url = panel.url {
+            app.keyPath = url.path
+        }
+    }
+
     private func savedRow(_ server: SavedServer) -> some View {
         let selected = app.selectedServerID == server.id
+        let iconName: String
+        if server.useSudo {
+            iconName = "bolt.shield.fill"
+        } else if server.authMethod == .pemKey {
+            iconName = "key.horizontal.fill"
+        } else {
+            iconName = "server.rack"
+        }
+
         return HStack(spacing: 10) {
-            Image(systemName: server.useSudo ? "bolt.shield.fill" : "server.rack")
+            Image(systemName: iconName)
                 .font(.system(size: 12))
                 .foregroundStyle(selected ? STT.cyan : STT.zinc500)
                 .frame(width: 16)

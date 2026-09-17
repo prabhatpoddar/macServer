@@ -26,6 +26,7 @@ final class SSHSession: @unchecked Sendable {
     private var host = ""
     private var port = 22
     private var username = ""
+    private var keyPath: String?
     private var passwordFile: URL?
     private var askPass: URL?
     private var useSudo = false
@@ -41,6 +42,11 @@ final class SSHSession: @unchecked Sendable {
         return controlPath
     }
 
+    var sessionKeyPath: String? {
+        lock.lock(); defer { lock.unlock() }
+        return keyPath
+    }
+
     var isSudo: Bool {
         lock.lock(); defer { lock.unlock() }
         return useSudo
@@ -53,7 +59,15 @@ final class SSHSession: @unchecked Sendable {
 
     var target: String { "\(username)@\(host)" }
 
-    func connect(host: String, port: Int, username: String, password: String, useSudo: Bool = false, sudoPassword: String = "") async throws {
+    func connect(
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        keyPath: String? = nil,
+        useSudo: Bool = false,
+        sudoPassword: String = ""
+    ) async throws {
         disconnect()
 
         let socket = FileManager.default.temporaryDirectory
@@ -62,6 +76,18 @@ final class SSHSession: @unchecked Sendable {
         var passFile: URL?
         var env = ProcessInfo.processInfo.environment
         env["DISPLAY"] = env["DISPLAY"] ?? ":0"
+
+        var resolvedKeyPath: String?
+        if let kp = keyPath?.trimmingCharacters(in: .whitespacesAndNewlines), !kp.isEmpty {
+            let expanded = (kp as NSString).expandingTildeInPath
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue else {
+                throw SSHError.connectFailed("Private key file not found: \(kp)")
+            }
+            // Ensure permissions are strictly private (0600) so OpenSSH won't abort
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: expanded)
+            resolvedKeyPath = expanded
+        }
 
         if !password.isEmpty {
             let pf = FileManager.default.temporaryDirectory.appendingPathComponent("sctl-pw-\(UUID().uuidString.prefix(8))")
@@ -74,13 +100,19 @@ final class SSHSession: @unchecked Sendable {
         }
 
         var args = optionArgs(controlPath: socket.path, master: true, port: port)
+        if let key = resolvedKeyPath {
+            args += [
+                "-i", key,
+                "-o", "IdentitiesOnly=yes"
+            ]
+        }
         args += [
             "-o", "ConnectTimeout=15",
             "-o", "NumberOfPasswordPrompts=1",
             "-o", "BatchMode=no",
             "-o", password.isEmpty
                 ? "PreferredAuthentications=publickey,keyboard-interactive"
-                : "PreferredAuthentications=password,keyboard-interactive,publickey",
+                : "PreferredAuthentications=publickey,password,keyboard-interactive",
             "\(username)@\(host)",
             "true"
         ]
@@ -103,7 +135,7 @@ final class SSHSession: @unchecked Sendable {
         }
 
         if let passFile { try? FileManager.default.removeItem(at: passFile) }
-        storeConnection(path: socket.path, host: host, port: port, username: username, ask: ask)
+        storeConnection(path: socket.path, host: host, port: port, username: username, keyPath: resolvedKeyPath, ask: ask)
 
         if useSudo {
             let pw = sudoPassword.isEmpty ? password : sudoPassword
@@ -123,6 +155,7 @@ final class SSHSession: @unchecked Sendable {
         let port = self.port
         let user = username
         controlPath = nil
+        keyPath = nil
         useSudo = false
         sudoPassword = ""
         lock.unlock()
@@ -250,12 +283,13 @@ final class SSHSession: @unchecked Sendable {
         return sudoPassword.isEmpty ? nil : sudoPassword
     }
 
-    private func storeConnection(path: String, host: String, port: Int, username: String, ask: URL) {
+    private func storeConnection(path: String, host: String, port: Int, username: String, keyPath: String?, ask: URL) {
         lock.lock()
         self.controlPath = path
         self.host = host
         self.port = port
         self.username = username
+        self.keyPath = keyPath
         self.askPass = ask
         self.passwordFile = nil
         lock.unlock()
@@ -386,8 +420,14 @@ final class SSHSession: @unchecked Sendable {
 
     private static func cleanConnectError(_ raw: String, status: Int32) -> String {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.localizedCaseInsensitiveContains("bad permissions") || text.localizedCaseInsensitiveContains("unprotected private key") {
+            return "Private key has unsafe permissions — it must be readable only by you (chmod 600)"
+        }
+        if text.localizedCaseInsensitiveContains("no such identity") || text.localizedCaseInsensitiveContains("cannot read") {
+            return "Private key file could not be read"
+        }
         if text.localizedCaseInsensitiveContains("permission denied") {
-            return "Permission denied — check username and password"
+            return "Permission denied — check username, password, or key"
         }
         if text.localizedCaseInsensitiveContains("could not resolve") || text.localizedCaseInsensitiveContains("nodename") {
             return "Could not resolve host — check the hostname or ~/.ssh/config alias"

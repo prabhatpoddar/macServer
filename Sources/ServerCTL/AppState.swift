@@ -115,6 +115,14 @@ final class AppState: ObservableObject {
     @Published var port = UserDefaults.standard.string(forKey: "stt.port") ?? "49779"
     @Published var username = UserDefaults.standard.string(forKey: "stt.user") ?? "prabhat_stt"
     @Published var serverName = UserDefaults.standard.string(forKey: "stt.serverName") ?? ""
+    @Published var authMethod: SSHAuthMethod = {
+        if let raw = UserDefaults.standard.string(forKey: "stt.authMethod"),
+           let method = SSHAuthMethod(rawValue: raw) {
+            return method
+        }
+        return .password
+    }()
+    @Published var keyPath: String = UserDefaults.standard.string(forKey: "stt.keyPath") ?? ""
     @Published var password = ""
     @Published var rememberPassword = true
     @Published var useSudo = UserDefaults.standard.bool(forKey: "stt.sudo")
@@ -163,7 +171,10 @@ final class AppState: ObservableObject {
     var connectionLabel: String {
         let name = serverName.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = name.isEmpty ? host : name
-        let base = "\(label) · \(username)@\(host):\(port)"
+        var base = "\(label) · \(username)@\(host):\(port)"
+        if authMethod == .pemKey {
+            base += " · pem"
+        }
         return sudoActive ? "\(base) · sudo" : base
     }
 
@@ -261,12 +272,21 @@ final class AppState: ObservableObject {
         connecting = true
         defer { connecting = false }
 
+        let effectiveKeyPath = authMethod == .pemKey ? keyPath.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        if authMethod == .pemKey {
+            guard let key = effectiveKeyPath, !key.isEmpty else {
+                connectError = "Please select or enter a .pem private key file"
+                return
+            }
+        }
+
         do {
             try await session.connect(
                 host: host,
                 port: portNum,
                 username: user,
                 password: password,
+                keyPath: effectiveKeyPath,
                 useSudo: useSudo,
                 sudoPassword: sudoPassword
             )
@@ -275,6 +295,8 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(user, forKey: "stt.user")
             UserDefaults.standard.set(useSudo, forKey: "stt.sudo")
             UserDefaults.standard.set(serverName, forKey: "stt.serverName")
+            UserDefaults.standard.set(authMethod.rawValue, forKey: "stt.authMethod")
+            UserDefaults.standard.set(keyPath, forKey: "stt.keyPath")
             let account = "\(user)@\(host):\(port)"
             if rememberPassword, !password.isEmpty {
                 Keychain.save(password: password, account: account)
@@ -407,6 +429,8 @@ final class AppState: ObservableObject {
         host = server.host
         port = server.port
         username = server.username
+        authMethod = server.authMethod
+        keyPath = server.keyPath ?? ""
         useSudo = server.useSudo
         selectedServerID = server.id
         password = Keychain.password(account: server.account) ?? ""
@@ -425,6 +449,8 @@ final class AppState: ObservableObject {
             selectedServerID = nil
             password = ""
             sudoPassword = ""
+            keyPath = ""
+            authMethod = .password
         }
     }
 
@@ -434,6 +460,8 @@ final class AppState: ObservableObject {
         host = ""
         port = "22"
         username = ""
+        authMethod = .password
+        keyPath = ""
         password = ""
         sudoPassword = ""
         useSudo = false
@@ -447,6 +475,8 @@ final class AppState: ObservableObject {
             host: host,
             port: port,
             username: user,
+            authMethod: authMethod,
+            keyPath: authMethod == .pemKey ? keyPath.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             useSudo: useSudo,
             lastConnected: Date()
         )

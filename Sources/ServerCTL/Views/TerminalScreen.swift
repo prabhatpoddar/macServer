@@ -278,7 +278,8 @@ struct TerminalScreen: View {
                     port: app.port,
                     username: app.username,
                     workingDirectory: activeTab?.initialDir ?? workingDirectory,
-                    controlPath: app.session.activeControlPath
+                    controlPath: app.session.activeControlPath,
+                    keyPath: app.authMethod == .pemKey ? app.keyPath : nil
                 )
             }
             .help("Open real session directly in macOS Terminal.app")

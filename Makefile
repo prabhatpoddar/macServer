@@ -6,9 +6,11 @@ ICON_ICNS = Resources/AppIcon.icns
 
 .PHONY: build icon app run clean apk dmg pkg
 
+export SDKROOT ?= $(shell if [ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]; then echo /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk; else xcrun --show-sdk-path; fi)
+
 build:
 	-killall ServerCTL 2>/dev/null || true
-	swift build -c release
+	swift build -c release -j 2
 
 icon: $(ICON_PNG)
 	mkdir -p Resources/AppIcon.iconset
