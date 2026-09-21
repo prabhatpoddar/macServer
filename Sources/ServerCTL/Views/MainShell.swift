@@ -5,9 +5,7 @@ struct MainShell: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if app.sudoActive {
-                RootTopSafetyBanner()
-            }
+            UnifiedTopStatusStrip()
             HStack(spacing: 0) {
                 SidebarView()
                 Group {
@@ -32,42 +30,101 @@ struct MainShell: View {
     }
 }
 
-struct RootTopSafetyBanner: View {
+struct UnifiedTopStatusStrip: View {
     @EnvironmentObject var app: AppState
 
+    var showEnv: Bool { app.serverColor != .slate }
+    var showRoot: Bool { app.sudoActive }
+    var isVisible: Bool { showEnv || showRoot }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "shield.checkered")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(STT.amber)
-            Text("ROOT PRIVILEGES ACTIVE")
-                .font(STT.monoXs)
-                .fontWeight(.bold)
-                .tracking(1)
-                .foregroundStyle(STT.amber)
-            Text("· Full system & root directory access enabled")
-                .font(.system(size: 11))
-                .foregroundStyle(STT.zinc400)
-                .lineLimit(1)
-            Spacer()
-            HStack(spacing: 5) {
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 9))
-                    .foregroundStyle(STT.amber)
-                Text("sudo: root")
-                    .font(STT.monoXs)
-                    .foregroundStyle(STT.amber)
+        if isVisible {
+            HStack(spacing: 8) {
+                if showEnv {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(app.serverColor.color)
+                            .frame(width: 7, height: 7)
+                        if !app.serverColor.envTag.isEmpty {
+                            Text(app.serverColor.envTag)
+                                .font(STT.monoXs)
+                                .fontWeight(.black)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(app.serverColor.color.opacity(0.22))
+                                .foregroundStyle(app.serverColor.color)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 3)
+                                        .stroke(app.serverColor.color.opacity(0.4), lineWidth: 0.5)
+                                )
+                        }
+                        Text(app.serverTitle)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(STT.zinc200)
+                    }
+                }
+
+                if showEnv && showRoot {
+                    Text("·")
+                        .foregroundStyle(STT.zinc600)
+                }
+
+                if showRoot {
+                    HStack(spacing: 5) {
+                        Image(systemName: "shield.checkered")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(STT.amber)
+                        Text("ROOT PRIVILEGES ACTIVE")
+                            .font(STT.monoXs)
+                            .fontWeight(.bold)
+                            .tracking(0.5)
+                            .foregroundStyle(STT.amber)
+                        Text("· full access")
+                            .font(.system(size: 10))
+                            .foregroundStyle(STT.zinc500)
+                    }
+                }
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    if showRoot {
+                        HStack(spacing: 3) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 8))
+                            Text("sudo: root")
+                                .font(STT.monoXs)
+                        }
+                        .foregroundStyle(STT.amber)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(STT.amber.opacity(0.12))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(STT.amber.opacity(0.25), lineWidth: 0.5))
+                    }
+
+                    Text(app.connectionLabel)
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc500)
+                        .lineLimit(1)
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(STT.amber.opacity(0.12))
-            .clipShape(Capsule())
-            .overlay(Capsule().stroke(STT.amber.opacity(0.3), lineWidth: 1))
+            .padding(.horizontal, 12)
+            .frame(height: 26)
+            .background(
+                showEnv && app.serverColor == .red
+                    ? Color(red: 26 / 255, green: 10 / 255, blue: 12 / 255)
+                    : (showRoot
+                        ? Color(red: 22 / 255, green: 18 / 255, blue: 12 / 255)
+                        : Color(red: 16 / 255, green: 16 / 255, blue: 19 / 255))
+            )
+            .overlay(alignment: .bottom) {
+                (showEnv ? app.serverColor.color : STT.amber)
+                    .opacity(0.25)
+                    .frame(height: 1)
+            }
         }
-        .padding(.horizontal, 14)
-        .frame(height: 28)
-        .background(Color(red: 24 / 255, green: 20 / 255, blue: 12 / 255))
-        .overlay(alignment: .bottom) { STT.amber.opacity(0.25).frame(height: 1) }
     }
 }
 
@@ -77,39 +134,62 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 4).fill(app.sudoActive ? STT.amber : STT.cyan).frame(width: 22, height: 22)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(app.serverColor != .slate ? app.serverColor.color : (app.sudoActive ? STT.amber : STT.cyan))
+                        .frame(width: 22, height: 22)
                     Image(systemName: app.sudoActive ? "shield.fill" : "bolt.fill")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(Color(red: 9 / 255, green: 9 / 255, blue: 11 / 255))
                 }
                 if !app.sidebarCollapsed {
-                    Text("OpsDeck").font(.system(size: 13, weight: .semibold)).foregroundStyle(STT.zinc100)
+                    Text("OpsDeck")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(STT.zinc100)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .layoutPriority(1)
+
+                    if app.serverColor != .slate && !app.serverColor.envTag.isEmpty {
+                        Text(app.serverColor.envTag)
+                            .font(STT.monoXs)
+                            .fontWeight(.bold)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(app.serverColor.color.opacity(0.18))
+                            .foregroundStyle(app.serverColor.color)
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(app.serverColor.color.opacity(0.35), lineWidth: 0.5))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                     if app.sudoActive {
-                        HStack(spacing: 3) {
-                            Image(systemName: "shield.fill").font(.system(size: 8))
+                        HStack(spacing: 2) {
+                            Image(systemName: "shield.fill").font(.system(size: 7))
                             Text("ROOT").font(STT.monoXs).fontWeight(.bold)
                         }
                         .foregroundStyle(STT.amber)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(STT.amber.opacity(0.12))
                         .clipShape(Capsule())
                         .overlay(Capsule().stroke(STT.amber.opacity(0.3), lineWidth: 1))
+                        .lineLimit(1)
+                        .fixedSize()
                     }
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { app.sidebarCollapsed.toggle() }
                 } label: {
                     Image(systemName: app.sidebarCollapsed ? "sidebar.left" : "sidebar.right")
-                        .font(.system(size: 12))
+                        .font(.system(size: 11))
                         .foregroundStyle(STT.zinc600)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .frame(height: 44)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
@@ -163,7 +243,7 @@ struct SidebarView: View {
             .padding(12)
             .overlay(alignment: .top) { STT.border.frame(height: 1) }
         }
-        .frame(width: app.sidebarCollapsed ? 56 : 210)
+        .frame(width: app.sidebarCollapsed ? 56 : 228)
         .background(STT.sidebar)
         .overlay(alignment: .trailing) { STT.border.frame(width: 1) }
     }

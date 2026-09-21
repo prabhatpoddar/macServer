@@ -115,6 +115,7 @@ final class AppState: ObservableObject {
     @Published var port = UserDefaults.standard.string(forKey: "stt.port") ?? "49779"
     @Published var username = UserDefaults.standard.string(forKey: "stt.user") ?? "prabhat_stt"
     @Published var serverName = UserDefaults.standard.string(forKey: "stt.serverName") ?? ""
+    @Published var serverColor: ServerColor = .slate
     @Published var authMethod: SSHAuthMethod = {
         if let raw = UserDefaults.standard.string(forKey: "stt.authMethod"),
            let method = SSHAuthMethod(rawValue: raw) {
@@ -440,6 +441,7 @@ final class AppState: ObservableObject {
         authMethod = server.authMethod
         keyPath = server.keyPath ?? ""
         useSudo = server.useSudo
+        serverColor = server.color
         selectedServerID = server.id
         password = Keychain.password(account: server.account) ?? ""
         sudoPassword = Keychain.password(account: "sudo:\(server.account)") ?? ""
@@ -465,6 +467,7 @@ final class AppState: ObservableObject {
     func clearForm() {
         selectedServerID = nil
         serverName = ""
+        serverColor = .slate
         host = ""
         port = "22"
         username = ""
@@ -486,7 +489,8 @@ final class AppState: ObservableObject {
             authMethod: authMethod,
             keyPath: authMethod == .pemKey ? keyPath.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
             useSudo: useSudo,
-            lastConnected: Date()
+            lastConnected: Date(),
+            color: serverColor
         )
         savedServers = ServerStore.upsert(server)
         selectedServerID = server.id

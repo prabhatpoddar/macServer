@@ -158,6 +158,8 @@ struct ConnectView: View {
                     STTField(label: "Username", text: $app.username, placeholder: "prabhat_stt")
                         .focused($focused, equals: .user)
 
+                    serverColorSelector
+
                     authSelector
 
                     if app.authMethod == .password {
@@ -257,6 +259,58 @@ struct ConnectView: View {
                 }
             }
             .padding(3)
+            .background(STT.zinc900)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    private var serverColorSelector: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Environment / Tab Color")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(STT.zinc400)
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(app.serverColor.color)
+                        .frame(width: 8, height: 8)
+                    Text(app.serverColor.label)
+                        .font(STT.monoXs)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(app.serverColor.color)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(ServerColor.allCases) { sc in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.12)) {
+                            app.serverColor = sc
+                        }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(sc.color)
+                                .frame(width: 20, height: 20)
+                            if app.serverColor == sc {
+                                Circle()
+                                    .strokeBorder(Color.white, lineWidth: 2)
+                                    .frame(width: 22, height: 22)
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                        .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(sc.label)
+                }
+            }
+            .padding(.vertical, 5)
+            .padding(.horizontal, 8)
             .background(STT.zinc900)
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -400,16 +454,29 @@ struct ConnectView: View {
             iconName = "server.rack"
         }
 
+        let accentColor = server.color != .slate ? server.color.color : STT.cyan
+
         return HStack(spacing: 10) {
             Image(systemName: iconName)
                 .font(.system(size: 12))
-                .foregroundStyle(selected ? STT.cyan : STT.zinc500)
+                .foregroundStyle(selected ? accentColor : (server.color != .slate ? server.color.color : STT.zinc500))
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
-                Text(server.displayName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(STT.zinc100)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(server.displayName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(STT.zinc100)
+                        .lineLimit(1)
+                    if server.color != .slate && !server.color.envTag.isEmpty {
+                        Text(server.color.envTag)
+                            .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(server.color.color.opacity(0.25))
+                            .foregroundStyle(server.color.color)
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
+                }
                 Text(server.subtitle)
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc500)
@@ -433,7 +500,7 @@ struct ConnectView: View {
             } label: {
                 Image(systemName: "arrow.right.circle.fill")
                     .font(.system(size: 16))
-                    .foregroundStyle(STT.cyan)
+                    .foregroundStyle(accentColor)
             }
             .buttonStyle(.plain)
             .help("Connect")
@@ -453,7 +520,7 @@ struct ConnectView: View {
         .background(selected ? STT.zinc800 : Color.clear)
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(selected ? STT.cyan.opacity(0.55) : Color.clear, lineWidth: 1)
+                .stroke(selected ? accentColor.opacity(0.65) : Color.clear, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())

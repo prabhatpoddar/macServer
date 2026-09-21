@@ -30,6 +30,7 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
     var keyPath: String?
     var useSudo: Bool
     var lastConnected: Date
+    var color: ServerColor
 
     var id: String { "\(username)@\(host):\(port)" }
     var account: String { id }
@@ -66,7 +67,7 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, host, port, username, authMethod, keyPath, useSudo, lastConnected
+        case name, host, port, username, authMethod, keyPath, useSudo, lastConnected, color
     }
 
     init(
@@ -77,7 +78,8 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
         authMethod: SSHAuthMethod = .password,
         keyPath: String? = nil,
         useSudo: Bool,
-        lastConnected: Date
+        lastConnected: Date,
+        color: ServerColor = .slate
     ) {
         self.name = name
         self.host = host
@@ -87,6 +89,7 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
         self.keyPath = keyPath
         self.useSudo = useSudo
         self.lastConnected = lastConnected
+        self.color = color
     }
 
     init(from decoder: Decoder) throws {
@@ -105,6 +108,14 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
         }
         useSudo = try c.decodeIfPresent(Bool.self, forKey: .useSudo) ?? false
         lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected) ?? Date()
+        if let decodedColor = try c.decodeIfPresent(ServerColor.self, forKey: .color) {
+            color = decodedColor
+        } else if let rawColor = try c.decodeIfPresent(String.self, forKey: .color),
+                  let resolved = ServerColor(rawValue: rawColor) {
+            color = resolved
+        } else {
+            color = .slate
+        }
     }
 }
 

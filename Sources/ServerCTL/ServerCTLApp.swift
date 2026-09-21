@@ -78,6 +78,17 @@ struct RootView: View {
         return "OpsDeck"
     }
 
+    private var currentServerColor: ServerColor {
+        if app.isConnected || app.connecting {
+            return app.serverColor
+        }
+        if let serverId = targetServerId, serverId != "new",
+           let server = app.savedServers.first(where: { $0.id == serverId }) {
+            return server.color
+        }
+        return app.serverColor
+    }
+
     var body: some View {
         ZStack {
             STT.bg.ignoresSafeArea()
@@ -93,7 +104,8 @@ struct RootView: View {
         .background(
             WindowTitleAccessor(
                 title: currentWindowTitle,
-                tooltip: app.isConnected ? app.connectionLabel : nil
+                tooltip: app.isConnected ? app.connectionLabel : nil,
+                color: currentServerColor
             )
         )
         .navigationTitle(currentWindowTitle)
@@ -143,6 +155,11 @@ final class WindowTitleNSView: NSView {
             applyTitle()
         }
     }
+    var color: ServerColor = .slate {
+        didSet {
+            applyTitle()
+        }
+    }
 
     private var observers: [NSObjectProtocol] = []
 
@@ -187,31 +204,96 @@ final class WindowTitleNSView: NSView {
         if window.title != effectiveTitle {
             window.title = effectiveTitle
         }
-        if window.tab.title != effectiveTitle {
-            window.tab.title = effectiveTitle
+
+        // Native tab title with environment emoji and tag (e.g. "🔴 PROD · markflow_prod")
+        let tabTitle: String
+        if color != .slate && !color.envTag.isEmpty {
+            tabTitle = "\(color.emoji) \(color.envTag) · \(effectiveTitle)"
+        } else if color != .slate && !color.emoji.isEmpty {
+            tabTitle = "\(color.emoji) \(effectiveTitle)"
+        } else {
+            tabTitle = effectiveTitle
+        }
+
+        if window.tab.title != tabTitle {
+            window.tab.title = tabTitle
         }
         if let tip = tooltip, !tip.isEmpty {
             window.tab.toolTip = tip
         } else {
             window.tab.toolTip = nil
         }
+
+        // Clear accessoryView and attributedTitle to prevent stretching / box-highlight artifacts
+        window.tab.accessoryView = nil
+        window.tab.attributedTitle = nil
+
+        // Clean dark window background without harsh colored border lines
+        window.backgroundColor = NSColor(red: 9 / 255, green: 9 / 255, blue: 11 / 255, alpha: 1)
+
+        tintTabButton()
+    }
+
+    private func tintTabButton() {
+        guard let window = self.window else { return }
+        guard let rootContainer = window.standardWindowButton(.closeButton)?.superview?.superview else {
+            return
+        }
+        let tabButtons = findSubviews(in: rootContainer) { view in
+            NSStringFromClass(type(of: view)).contains("TabButton")
+        }
+
+        for button in tabButtons {
+            let isCurrentTab: Bool
+            if let btnWindow = button.value(forKey: "window") as? NSWindow {
+                isCurrentTab = (btnWindow == window)
+            } else if let btnTitle = (button as? NSButton)?.title {
+                isCurrentTab = btnTitle.contains(self.title)
+            } else {
+                isCurrentTab = (button.value(forKey: "isSelected") as? Bool ?? false)
+            }
+
+            if isCurrentTab {
+                button.wantsLayer = true
+                if color == .slate {
+                    button.layer?.backgroundColor = nil
+                    button.layer?.borderWidth = 0
+                } else {
+                    button.layer?.backgroundColor = color.nsColor.withAlphaComponent(0.18).cgColor
+                    button.layer?.cornerRadius = 5
+                    button.layer?.borderWidth = 0
+                }
+            }
+        }
+    }
+
+    private func findSubviews(in root: NSView, matching: (NSView) -> Bool) -> [NSView] {
+        var results: [NSView] = []
+        if matching(root) { results.append(root) }
+        for sub in root.subviews {
+            results.append(contentsOf: findSubviews(in: sub, matching: matching))
+        }
+        return results
     }
 }
 
 struct WindowTitleAccessor: NSViewRepresentable {
     let title: String
     var tooltip: String? = nil
+    var color: ServerColor = .slate
 
     func makeNSView(context: Context) -> WindowTitleNSView {
         let view = WindowTitleNSView()
         view.title = title
         view.tooltip = tooltip
+        view.color = color
         return view
     }
 
     func updateNSView(_ nsView: WindowTitleNSView, context: Context) {
         nsView.title = title
         nsView.tooltip = tooltip
+        nsView.color = color
         nsView.applyTitle()
     }
 }
