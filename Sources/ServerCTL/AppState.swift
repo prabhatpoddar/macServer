@@ -168,6 +168,14 @@ final class AppState: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
 
+    var serverTitle: String {
+        let name = serverName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !h.isEmpty { return h }
+        return "OpsDeck"
+    }
+
     var connectionLabel: String {
         let name = serverName.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = name.isEmpty ? host : name

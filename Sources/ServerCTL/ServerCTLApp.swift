@@ -67,6 +67,17 @@ struct RootView: View {
         self.targetServerId = targetServerId
     }
 
+    private var currentWindowTitle: String {
+        if app.isConnected || app.connecting {
+            return app.serverTitle
+        }
+        if let serverId = targetServerId, serverId != "new",
+           let server = app.savedServers.first(where: { $0.id == serverId }) {
+            return server.displayName
+        }
+        return "OpsDeck"
+    }
+
     var body: some View {
         ZStack {
             STT.bg.ignoresSafeArea()
@@ -79,6 +90,13 @@ struct RootView: View {
             }
         }
         .environmentObject(app)
+        .background(
+            WindowTitleAccessor(
+                title: currentWindowTitle,
+                tooltip: app.isConnected ? app.connectionLabel : nil
+            )
+        )
+        .navigationTitle(currentWindowTitle)
         .overlay(alignment: .top) {
             if let toast = app.toast {
                 ToastBanner(text: toast.message, isError: toast.isError)
@@ -101,13 +119,100 @@ struct RootView: View {
                 if serverId == "new" {
                     app.clearForm()
                 } else if let server = app.savedServers.first(where: { $0.id == serverId }) {
-                    await app.connect(to: server)
+                    app.apply(server: server)
+                    await app.connect()
                 }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             app.disconnect(quiet: true)
         }
+    }
+}
+
+// MARK: - Native macOS Window & Tab Title Synchronization
+
+final class WindowTitleNSView: NSView {
+    var title: String = "" {
+        didSet {
+            applyTitle()
+        }
+    }
+    var tooltip: String? = nil {
+        didSet {
+            applyTitle()
+        }
+    }
+
+    private var observers: [NSObjectProtocol] = []
+
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        setupWindowObservers()
+        applyTitle()
+    }
+
+    private func setupWindowObservers() {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+
+        guard let window = self.window else { return }
+
+        let nc = NotificationCenter.default
+        observers.append(
+            nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                self?.applyTitle()
+            }
+        )
+        observers.append(
+            nc.addObserver(forName: NSWindow.didBecomeMainNotification, object: window, queue: .main) { [weak self] _ in
+                self?.applyTitle()
+            }
+        )
+    }
+
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    func applyTitle() {
+        guard let window = self.window else { return }
+        let effectiveTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "OpsDeck" : title
+        if window.title != effectiveTitle {
+            window.title = effectiveTitle
+        }
+        if window.tab.title != effectiveTitle {
+            window.tab.title = effectiveTitle
+        }
+        if let tip = tooltip, !tip.isEmpty {
+            window.tab.toolTip = tip
+        } else {
+            window.tab.toolTip = nil
+        }
+    }
+}
+
+struct WindowTitleAccessor: NSViewRepresentable {
+    let title: String
+    var tooltip: String? = nil
+
+    func makeNSView(context: Context) -> WindowTitleNSView {
+        let view = WindowTitleNSView()
+        view.title = title
+        view.tooltip = tooltip
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowTitleNSView, context: Context) {
+        nsView.title = title
+        nsView.tooltip = tooltip
+        nsView.applyTitle()
     }
 }
 
