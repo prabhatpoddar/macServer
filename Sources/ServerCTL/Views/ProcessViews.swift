@@ -684,6 +684,7 @@ struct DockerView: View {
     @State private var inspectTarget: DockerContainer?
     @State private var inspectJSON: String = ""
     @State private var loadingInspect = false
+    @State private var copyInspectFeedback = false
 
     private var runningCount: Int {
         containers.filter { $0.status == "running" }.count
@@ -800,6 +801,22 @@ struct DockerView: View {
                         if loadingInspect {
                             ProgressView().controlSize(.small).padding(20)
                         } else {
+                            HStack {
+                                Spacer()
+                                STTButton(
+                                    title: copyInspectFeedback ? "Copied!" : "Copy JSON",
+                                    symbol: copyInspectFeedback ? "checkmark" : "doc.on.doc",
+                                    kind: .ghost,
+                                    enabled: !inspectJSON.isEmpty
+                                ) {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(inspectJSON, forType: .string)
+                                    withAnimation(.easeInOut(duration: 0.15)) { copyInspectFeedback = true }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                        withAnimation(.easeInOut(duration: 0.15)) { copyInspectFeedback = false }
+                                    }
+                                }
+                            }
                             ScrollView {
                                 Text(inspectJSON.isEmpty ? "No inspection data" : inspectJSON)
                                     .font(STT.monoXs)

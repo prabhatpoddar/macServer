@@ -264,6 +264,197 @@ private extension LogLevelFilter {
     }
 }
 
+struct SelectableLogView: NSViewRepresentable {
+    var lines: [LogLine]
+    var follow: Bool
+    var selectedText: Binding<String>? = nil
+    var showPromptPrefix: Bool = false
+
+    static let errColor = NSColor(red: 248 / 255, green: 113 / 255, blue: 113 / 255, alpha: 1.0)
+    static let warnColor = NSColor(red: 251 / 255, green: 191 / 255, blue: 36 / 255, alpha: 1.0)
+    static let infoColor = NSColor(red: 212 / 255, green: 212 / 255, blue: 216 / 255, alpha: 1.0)
+    static let debugColor = NSColor(red: 113 / 255, green: 113 / 255, blue: 122 / 255, alpha: 1.0)
+    static let promptColor = NSColor(red: 6 / 255, green: 182 / 255, blue: 212 / 255, alpha: 0.75)
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: SelectableLogView
+        weak var textView: NSTextView?
+        var lastRenderedLineCount: Int = 0
+        var lastFirstLineId: UInt64? = nil
+        var lastLastLineId: UInt64? = nil
+
+        init(_ parent: SelectableLogView) {
+            self.parent = parent
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let tv = textView else { return }
+            let range = tv.selectedRange()
+            let text: String
+            if range.length > 0 {
+                text = (tv.string as NSString).substring(with: range)
+            } else {
+                text = ""
+            }
+            if parent.selectedText?.wrappedValue != text {
+                DispatchQueue.main.async {
+                    self.parent.selectedText?.wrappedValue = text
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = NSColor(red: 18 / 255, green: 18 / 255, blue: 20 / 255, alpha: 1.0)
+
+        let textView = NSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.allowsUndo = false
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.autoresizingMask = [.width]
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.lineFragmentPadding = 2
+        textView.textContainerInset = NSSize(width: 8, height: 8)
+
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.smartInsertDeleteEnabled = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+
+        textView.delegate = context.coordinator
+        context.coordinator.textView = textView
+        scrollView.documentView = textView
+
+        if !lines.isEmpty {
+            let attr = Self.buildAttributedString(for: lines, showPrompt: showPromptPrefix)
+            textView.textStorage?.setAttributedString(attr)
+            context.coordinator.lastRenderedLineCount = lines.count
+            context.coordinator.lastFirstLineId = lines.first?.id
+            context.coordinator.lastLastLineId = lines.last?.id
+            if follow {
+                textView.scrollToEndOfDocument(nil)
+            }
+        }
+
+        return scrollView
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        guard let textView = nsView.documentView as? NSTextView else { return }
+        let coordinator = context.coordinator
+        coordinator.parent = self
+
+        let currentCount = lines.count
+        let firstId = lines.first?.id
+        let lastId = lines.last?.id
+
+        if currentCount == 0 {
+            if coordinator.lastRenderedLineCount != 0 {
+                textView.textStorage?.setAttributedString(NSAttributedString())
+                coordinator.lastRenderedLineCount = 0
+                coordinator.lastFirstLineId = nil
+                coordinator.lastLastLineId = nil
+            }
+            return
+        }
+
+        let prevCount = coordinator.lastRenderedLineCount
+        if prevCount > 0 && currentCount > prevCount && coordinator.lastFirstLineId == firstId && lines[prevCount - 1].id == coordinator.lastLastLineId {
+            let appended = Array(lines[prevCount..<currentCount])
+            let newAttr = Self.buildAttributedString(for: appended, showPrompt: showPromptPrefix)
+            textView.textStorage?.append(newAttr)
+        } else if prevCount != currentCount || coordinator.lastFirstLineId != firstId || coordinator.lastLastLineId != lastId {
+            let fullAttr = Self.buildAttributedString(for: lines, showPrompt: showPromptPrefix)
+            textView.textStorage?.setAttributedString(fullAttr)
+        }
+
+        coordinator.lastRenderedLineCount = currentCount
+        coordinator.lastFirstLineId = firstId
+        coordinator.lastLastLineId = lastId
+
+        if follow && textView.selectedRange().length == 0 {
+            textView.scrollToEndOfDocument(nil)
+        }
+    }
+
+    static func buildAttributedString(for lines: [LogLine], showPrompt: Bool = false) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let monoFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let boldMonoFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .bold)
+        let promptFont = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 2.0
+        paragraphStyle.lineBreakMode = .byCharWrapping
+
+        let defaultAttrs: [NSAttributedString.Key: Any] = [
+            .font: monoFont,
+            .paragraphStyle: paragraphStyle
+        ]
+
+        for line in lines {
+            let lineAttr = NSMutableAttributedString()
+
+            if showPrompt {
+                let pColor = line.isErr ? errColor.withAlphaComponent(0.8) : promptColor
+                let pAttrs: [NSAttributedString.Key: Any] = [
+                    .font: promptFont,
+                    .foregroundColor: pColor,
+                    .paragraphStyle: paragraphStyle
+                ]
+                lineAttr.append(NSAttributedString(string: "›  ", attributes: pAttrs))
+            }
+
+            if line.isErr {
+                let badgeAttrs: [NSAttributedString.Key: Any] = [
+                    .font: boldMonoFont,
+                    .foregroundColor: errColor,
+                    .paragraphStyle: paragraphStyle
+                ]
+                lineAttr.append(NSAttributedString(string: "[ERR] ", attributes: badgeAttrs))
+            }
+
+            let textColor: NSColor
+            if line.isErr {
+                textColor = errColor
+            } else {
+                switch line.level {
+                case .error: textColor = errColor
+                case .warn: textColor = warnColor
+                case .info: textColor = infoColor
+                case .debug: textColor = debugColor
+                }
+            }
+
+            var textAttrs = defaultAttrs
+            textAttrs[.foregroundColor] = textColor
+            lineAttr.append(NSAttributedString(string: line.text, attributes: textAttrs))
+            lineAttr.append(NSAttributedString(string: "\n", attributes: defaultAttrs))
+
+            result.append(lineAttr)
+        }
+
+        return result
+    }
+}
+
 struct LiveLogPane: View {
     @ObservedObject var controller: LogStreamController
     var sources: [LogSource]
@@ -271,6 +462,9 @@ struct LiveLogPane: View {
     var allowsEmptySelection: Bool = false
     var emptyHint: String = "Select a source to stream logs"
     var onStart: (String) -> Void
+
+    @State private var selectedLogText: String = ""
+    @State private var copyFeedback = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -331,6 +525,14 @@ struct LiveLogPane: View {
                     } else {
                         kickoff()
                     }
+                }
+                STTButton(
+                    title: copyFeedback ? "Copied!" : (selectedLogText.isEmpty ? "Copy Logs" : "Copy Selection"),
+                    symbol: copyFeedback ? "checkmark" : "doc.on.doc",
+                    kind: .ghost,
+                    enabled: !controller.filtered.isEmpty
+                ) {
+                    copyLogs()
                 }
                 STTButton(title: "Clear", symbol: "trash", kind: .ghost) {
                     controller.clear()
@@ -400,34 +602,36 @@ struct LiveLogPane: View {
                 .foregroundStyle(STT.zinc600)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(rows) { line in
-                            HStack(alignment: .top, spacing: 8) {
-                                if line.isErr {
-                                    Text("ERR")
-                                        .font(STT.monoXs)
-                                        .foregroundStyle(STT.red)
-                                        .frame(width: 28, alignment: .leading)
-                                }
-                                Text(line.text)
-                                    .font(STT.monoSm)
-                                    .foregroundStyle(line.level.color)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(.vertical, 1)
-                            .id(line.id)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+            SelectableLogView(
+                lines: rows,
+                follow: controller.follow,
+                selectedText: $selectedLogText
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func copyLogs() {
+        let textToCopy: String
+        if !selectedLogText.isEmpty {
+            textToCopy = selectedLogText
+        } else {
+            textToCopy = controller.filtered.map { line in
+                if line.isErr {
+                    return "[ERR] \(line.text)"
                 }
-                .onChange(of: rows.last?.id) { _, id in
-                    guard controller.follow, let id else { return }
-                    proxy.scrollTo(id, anchor: .bottom)
-                }
+                return line.text
+            }.joined(separator: "\n")
+        }
+        guard !textToCopy.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(textToCopy, forType: .string)
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copyFeedback = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                copyFeedback = false
             }
         }
     }
@@ -479,6 +683,8 @@ struct JobTerminalPane: View {
     @State private var pm2LogMode: String = "all"
     @State private var selectedLogTarget = ""
     @State private var hasAutoOpenedPm2Logs = false
+    @State private var copyFeedbackPm2 = false
+    @State private var copyFeedbackTerminal = false
 
     private var resolvedPm2Target: String? {
         if let target = pm2Target?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
@@ -624,14 +830,14 @@ struct JobTerminalPane: View {
             // Footer Bar
             HStack(spacing: 8) {
                 if resolutionMode == .pm2Logs {
-                    STTButton(title: "Copy PM2 log", symbol: "doc.on.doc", kind: .ghost, enabled: !pm2LogsController.lines.isEmpty) {
+                    STTButton(title: copyFeedbackPm2 ? "Copied!" : "Copy PM2 log", symbol: copyFeedbackPm2 ? "checkmark" : "doc.on.doc", kind: .ghost, enabled: !pm2LogsController.lines.isEmpty) {
                         copyPm2Log()
                     }
                     STTButton(title: "Deploy Output", symbol: "terminal", kind: .ghost) {
                         resolutionMode = .manual
                     }
                 } else {
-                    STTButton(title: "Copy log", symbol: "doc.on.doc", kind: .ghost, enabled: !controller.lines.isEmpty) {
+                    STTButton(title: copyFeedbackTerminal ? "Copied!" : "Copy log", symbol: copyFeedbackTerminal ? "checkmark" : "doc.on.doc", kind: .ghost, enabled: !controller.lines.isEmpty) {
                         copyLog()
                     }
                     if let target = resolvedPm2Target {
@@ -783,6 +989,10 @@ struct JobTerminalPane: View {
         let text = pm2LogsController.lines.map(\.text).joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        withAnimation(.easeInOut(duration: 0.15)) { copyFeedbackPm2 = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeInOut(duration: 0.15)) { copyFeedbackPm2 = false }
+        }
     }
 
     private var aiAssistantDrawer: some View {
@@ -905,92 +1115,69 @@ struct JobTerminalPane: View {
 
     private var terminal: some View {
         let rows = controller.lines
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    if rows.isEmpty {
-                        Text(controller.running ? "Waiting for remote output…" : "No output")
-                            .font(STT.monoSm)
-                            .foregroundStyle(STT.zinc600)
-                            .padding(.vertical, 8)
-                    }
-                    ForEach(rows) { line in
-                        HStack(alignment: .top, spacing: 10) {
-                            Text(prompt)
-                                .font(STT.monoXs)
-                                .foregroundStyle(line.isErr ? STT.red.opacity(0.7) : STT.cyan.opacity(0.55))
-                            Text(line.text)
-                                .font(STT.monoSm)
-                                .foregroundStyle(line.isErr ? STT.red : line.level.color)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .id(line.id)
-                    }
+        return VStack(spacing: 0) {
+            if rows.isEmpty {
+                Text(controller.running ? "Waiting for remote output…" : "No output")
+                    .font(STT.monoSm)
+                    .foregroundStyle(STT.zinc600)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                SelectableLogView(
+                    lines: rows,
+                    follow: controller.follow,
+                    showPromptPrefix: true
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
 
-                    if controller.running {
-                        HStack(spacing: 8) {
-                            Text(prompt)
-                                .font(STT.monoXs)
-                                .foregroundStyle(STT.cyan.opacity(0.55))
-                            Rectangle()
-                                .fill(STT.cyan)
-                                .frame(width: 7, height: 13)
-                                .opacity(0.85)
+            if controller.running {
+                HStack(spacing: 8) {
+                    Text(prompt)
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.cyan.opacity(0.55))
+                    ProgressView().controlSize(.small)
+                    Text("Executing remote command…")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.95))
+                .overlay(alignment: .top) { STT.border.frame(height: 1) }
+            } else {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(prompt)
+                        .font(STT.monoSm)
+                        .fontWeight(.bold)
+                        .foregroundStyle(STT.cyan)
+
+                    TextField(workingDirPrompt, text: $manualCommandInput)
+                        .textFieldStyle(.plain)
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc100)
+                        .onSubmit {
+                            executeManualCommand()
                         }
-                        .id("cursor")
-                    } else {
-                        // Live Interactive Prompt Line right inside the terminal flow!
-                        HStack(alignment: .center, spacing: 8) {
-                            Text(prompt)
-                                .font(STT.monoSm)
-                                .fontWeight(.bold)
+
+                    if !manualCommandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            executeManualCommand()
+                        } label: {
+                            Image(systemName: "arrow.right.circle.fill")
+                                .font(.system(size: 14))
                                 .foregroundStyle(STT.cyan)
-
-                            TextField(workingDirPrompt, text: $manualCommandInput)
-                                .textFieldStyle(.plain)
-                                .font(STT.monoSm)
-                                .foregroundStyle(STT.zinc100)
-                                .onSubmit {
-                                    executeManualCommand()
-                                }
-
-                            if !manualCommandInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Button {
-                                    executeManualCommand()
-                                } label: {
-                                    Image(systemName: "arrow.right.circle.fill")
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(STT.cyan)
-                                }
-                                .buttonStyle(.plain)
-                            }
                         }
-                        .padding(.vertical, 6)
-                        .id("terminal-prompt")
+                        .buttonStyle(.plain)
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .background(Color.black.opacity(0.85))
-            .onChange(of: controller.lines.count) {
-                guard controller.follow else { return }
-                if controller.running {
-                    proxy.scrollTo("cursor", anchor: .bottom)
-                } else {
-                    proxy.scrollTo("terminal-prompt", anchor: .bottom)
-                }
-            }
-            .onChange(of: controller.running) {
-                guard controller.follow else { return }
-                if controller.running {
-                    proxy.scrollTo("cursor", anchor: .bottom)
-                } else {
-                    proxy.scrollTo("terminal-prompt", anchor: .bottom)
-                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.95))
+                .overlay(alignment: .top) { STT.border.frame(height: 1) }
             }
         }
+        .background(Color.black.opacity(0.85))
     }
 
     private var prompt: String { "›" }
@@ -1142,6 +1329,10 @@ struct JobTerminalPane: View {
         let text = controller.lines.map(\.text).joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        withAnimation(.easeInOut(duration: 0.15)) { copyFeedbackTerminal = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            withAnimation(.easeInOut(duration: 0.15)) { copyFeedbackTerminal = false }
+        }
     }
 }
 
