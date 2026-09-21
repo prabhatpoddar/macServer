@@ -37,6 +37,7 @@ struct PM2Process: Identifiable, Hashable {
     var execMode: String = "fork"
     var instances: Int = 1
     var maxMemoryRestart: String = ""
+    var startedAtMs: Double = 0
 
     var isRestartingLoop: Bool {
         let st = status.lowercased()
@@ -376,6 +377,56 @@ struct ProjectEntry: Identifiable, Hashable {
     var pm2Name: String?
     var dockerName: String?
     var updatedAt: String?
+    var pm2Uptime: TimeInterval?
+    var pm2Restarts: Int?
+    var pm2StartedAt: Date?
+
+    var lastRestartText: String? {
+        guard let started = pm2StartedAt else {
+            if let up = pm2Uptime, up > 0 {
+                return "\(Formatters.uptime(up)) ago"
+            }
+            return nil
+        }
+        let elapsed = max(0, Date().timeIntervalSince(started))
+        if elapsed < 45 {
+            return "just now"
+        }
+        return Formatters.relative(started)
+    }
+
+    var lastRestartTooltip: String? {
+        guard let started = pm2StartedAt else {
+            if let up = pm2Uptime, up > 0 {
+                return "PM2 Uptime: \(Formatters.uptime(up))"
+            }
+            return nil
+        }
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .medium
+        var tip = "Last PM2 Restart: \(f.string(from: started))"
+        if let up = pm2Uptime, up > 0 {
+            tip += " • Uptime: \(Formatters.uptime(up))"
+        }
+        if let r = pm2Restarts, r > 0 {
+            tip += " • \(r) restart\(r == 1 ? "" : "s")"
+        }
+        return tip
+    }
+
+    var lastRestartFullText: String? {
+        guard let started = pm2StartedAt else {
+            if let up = pm2Uptime, up > 0 {
+                return "\(Formatters.uptime(up)) ago"
+            }
+            return nil
+        }
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return "\(f.string(from: started)) (\(Formatters.relative(started)))"
+    }
 
     var needsPm2: Bool {
         let s = stack.lowercased()
@@ -437,6 +488,13 @@ struct ProjectEntry: Identifiable, Hashable {
             pm2Name = hit.name
             if pm2Target == nil || pm2Target?.isEmpty == true { pm2Target = hit.name }
             status = (hit.status == "online") ? "running" : hit.status
+            pm2Uptime = hit.uptime
+            pm2Restarts = hit.restarts
+            if hit.startedAtMs > 0 {
+                pm2StartedAt = Date(timeIntervalSince1970: hit.startedAtMs / 1000)
+            } else if hit.uptime > 0 {
+                pm2StartedAt = Date().addingTimeInterval(-hit.uptime / 1000)
+            }
             if type != "docker" { type = "pm2" }
             return
         }

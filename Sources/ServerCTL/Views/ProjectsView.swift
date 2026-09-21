@@ -3,6 +3,10 @@ import SwiftUI
 struct ProjectsView: View {
     @EnvironmentObject var app: AppState
     @StateObject private var jobLogs = LogStreamController()
+    @StateObject private var pm2Logs = LogStreamController()
+    @State private var showPm2Logs = false
+    @State private var pm2LogTarget = ""
+    @State private var pm2LogMode = "all"
     @State private var path = ""
     @State private var parent: String?
     @State private var entries: [ProjectEntry] = []
@@ -37,6 +41,7 @@ struct ProjectsView: View {
         var project: String
         var projectPath: String?
         var kind: Kind
+        var pm2Target: String?
         enum Kind: String { case pull, push, deploy, create }
     }
 
@@ -94,7 +99,14 @@ struct ProjectsView: View {
                         if lower.contains("push") { kind = .push }
                         else if lower.contains("pull") && !lower.contains("deploy") { kind = .pull }
                         else { kind = .deploy }
-                        startCommand(title: title, project: name, kind: kind, command: command)
+                        startCommand(
+                            title: title,
+                            project: name,
+                            projectPath: selected.path,
+                            kind: kind,
+                            command: command,
+                            pm2Target: selected.pm2Target ?? selected.pm2Name
+                        )
                     },
                     onRefresh: { Task { await load() } },
                     onDelete: { pendingDelete = selected },
@@ -135,6 +147,62 @@ struct ProjectsView: View {
                 .zIndex(20)
             }
 
+            if showPm2Logs {
+                STTModal(
+                    title: "PM2 logs",
+                    subtitle: pm2LogTarget,
+                    width: 920,
+                    height: 580,
+                    onClose: {
+                        pm2Logs.stop()
+                        showPm2Logs = false
+                    }
+                ) {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("Stream Mode:").font(STT.monoXs).foregroundStyle(STT.zinc400)
+                            Button("All Logs") {
+                                pm2LogMode = "all"
+                                pm2Logs.start(session: app.session, command: app.session.pm2LogsCommand(target: pm2LogTarget, mode: "all"))
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(pm2LogMode == "all" ? STT.cyan : STT.zinc400)
+
+                            Button("Error Only (--err)") {
+                                pm2LogMode = "err"
+                                pm2Logs.start(session: app.session, command: app.session.pm2LogsCommand(target: pm2LogTarget, mode: "err"))
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(pm2LogMode == "err" ? STT.cyan : STT.zinc400)
+
+                            Button("Output Only (--out)") {
+                                pm2LogMode = "out"
+                                pm2Logs.start(session: app.session, command: app.session.pm2LogsCommand(target: pm2LogTarget, mode: "out"))
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(pm2LogMode == "out" ? STT.cyan : STT.zinc400)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 4)
+
+                        LiveLogPane(
+                            controller: pm2Logs,
+                            sources: [LogSource(id: pm2LogTarget, label: pm2LogTarget)],
+                            selected: $pm2LogTarget,
+                            allowsEmptySelection: false,
+                            emptyHint: pm2LogTarget
+                        ) { target in
+                            pm2Logs.start(session: app.session, command: app.session.pm2LogsCommand(target: target, mode: pm2LogMode))
+                        }
+                    }
+                    .padding(12)
+                }
+                .zIndex(28)
+            }
+
             if let job {
                 STTModal(
                     title: job.title,
@@ -147,6 +215,7 @@ struct ProjectsView: View {
                         controller: jobLogs,
                         projectPath: job.projectPath ?? selected?.path ?? cloneParent,
                         projectName: job.project,
+                        pm2Target: job.pm2Target ?? selected?.pm2Target ?? selected?.pm2Name ?? entries.first(where: { $0.name == job.project })?.pm2Target ?? entries.first(where: { $0.name == job.project })?.pm2Name,
                         onCancel: {
                             jobLogs.stop()
                             busy = nil
@@ -445,7 +514,8 @@ struct ProjectsView: View {
                         },
                         onPull: { startJob(.pull, entry) },
                         onDeploy: { startJob(.deploy, entry) },
-                        onDelete: { pendingDelete = entry }
+                        onDelete: { pendingDelete = entry },
+                        onLogs: { openProjectLogs(entry) }
                     )
                 }
             }
@@ -459,7 +529,7 @@ struct ProjectsView: View {
                 Text("NAME & PATH").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 240, alignment: .leading)
                 Text("STACK / TYPE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 130, alignment: .leading)
                 Text("BRANCH & REMOTE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 160, alignment: .leading)
-                Text("RUNTIME STATUS").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 120, alignment: .leading)
+                Text("STATUS & RESTART").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(minWidth: 160, alignment: .leading)
                 Spacer()
                 Text("ACTIONS").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 240, alignment: .trailing)
             }
@@ -492,7 +562,8 @@ struct ProjectsView: View {
                         },
                         onPull: { startJob(.pull, entry) },
                         onDeploy: { startJob(.deploy, entry) },
-                        onDelete: { pendingDelete = entry }
+                        onDelete: { pendingDelete = entry },
+                        onLogs: { openProjectLogs(entry) }
                     )
                 }
             }
@@ -546,7 +617,14 @@ struct ProjectsView: View {
         case .create:
             return
         }
-        startCommand(title: kind == .pull ? "git pull" : (kind == .push ? "git push" : entry.deployLabel), project: entry.name, projectPath: entry.path, kind: kind, command: command)
+        startCommand(
+            title: kind == .pull ? "git pull" : (kind == .push ? "git push" : entry.deployLabel),
+            project: entry.name,
+            projectPath: entry.path,
+            kind: kind,
+            command: command,
+            pm2Target: entry.pm2Target ?? entry.pm2Name
+        )
         busy = "\(entry.id)-\(kind.rawValue)"
     }
 
@@ -580,14 +658,23 @@ struct ProjectsView: View {
             pm2Start: plan.pm2Start
         )
         let createdPath = "\(plan.parent)/\(plan.folder)"
-        startCommand(title: "Add project", project: plan.folder, projectPath: createdPath, kind: .create, command: command)
+        startCommand(title: "Add project", project: plan.folder, projectPath: createdPath, kind: .create, command: command, pm2Target: plan.pm2Name)
         busy = "create-\(plan.folder)"
     }
 
-    private func startCommand(title: String, project: String, projectPath: String? = nil, kind: ProjectJob.Kind, command: String) {
-        job = ProjectJob(title: title, project: project, projectPath: projectPath, kind: kind)
+    private func startCommand(title: String, project: String, projectPath: String? = nil, kind: ProjectJob.Kind, command: String, pm2Target: String? = nil) {
+        job = ProjectJob(title: title, project: project, projectPath: projectPath, kind: kind, pm2Target: pm2Target)
         jobLogs.clear()
         jobLogs.start(session: app.session, command: command)
+    }
+
+    private func openProjectLogs(_ entry: ProjectEntry) {
+        let target = entry.pm2Target ?? entry.pm2Name ?? entry.name
+        pm2LogTarget = target
+        pm2LogMode = "all"
+        pm2Logs.clear()
+        showPm2Logs = true
+        pm2Logs.start(session: app.session, command: app.session.pm2LogsCommand(target: target, mode: "all"))
     }
 
     private func closeJob() {
@@ -607,6 +694,7 @@ struct ProjectCardView: View {
     let onPull: () -> Void
     let onDeploy: () -> Void
     let onDelete: () -> Void
+    var onLogs: (() -> Void)? = nil
 
     @State private var isHovered = false
 
@@ -702,6 +790,34 @@ struct ProjectCardView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 4))
             }
 
+            if let restartText = entry.lastRestartText {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(STT.emerald)
+                    Text("Restarted \(restartText)")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+                    if let restarts = entry.pm2Restarts, restarts > 0 {
+                        Text("(↺ \(restarts))")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc600)
+                    }
+                    Spacer()
+                    if let target = entry.pm2Target ?? entry.pm2Name {
+                        Text(target)
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc500)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(STT.zinc950)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.zinc800.opacity(0.7), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .help(entry.lastRestartTooltip ?? "")
+            }
+
             Divider()
                 .background(STT.border)
 
@@ -764,6 +880,20 @@ struct ProjectCardView: View {
                 .disabled(busy != nil)
 
                 Spacer(minLength: 0)
+
+                if entry.needsPm2 || entry.pm2Target != nil || entry.type == "pm2", let onLogs {
+                    Button(action: onLogs) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(STT.emerald)
+                            .frame(width: 28, height: 28)
+                            .background(STT.emerald.opacity(0.12))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open PM2 Logs (\(entry.pm2Target ?? entry.pm2Name ?? entry.name))")
+                }
 
                 // Deploy Button (Sleek accent border & background fill)
                 Button(action: onDeploy) {
@@ -984,6 +1114,7 @@ struct ProjectListRowView: View {
     let onPull: () -> Void
     let onDeploy: () -> Void
     let onDelete: () -> Void
+    var onLogs: (() -> Void)? = nil
 
     @State private var isHovered = false
 
@@ -1037,20 +1168,39 @@ struct ProjectListRowView: View {
             }
             .frame(width: 160, alignment: .leading)
 
-            // Runtime Status Column
-            HStack(spacing: 5) {
-                StatusDot(status: entry.status)
-                Text(entry.status.uppercased())
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .tracking(0.5)
-                    .foregroundStyle(statusColor)
+            // Runtime Status & Last Restart Column
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    StatusDot(status: entry.status)
+                    Text(entry.status.uppercased())
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .tracking(0.5)
+                        .foregroundStyle(statusColor)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(statusColor.opacity(0.12))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(statusColor.opacity(0.3), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                if let restartText = entry.lastRestartText {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(STT.emerald.opacity(0.9))
+                        Text(restartText)
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc300)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(STT.zinc900)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .help(entry.lastRestartTooltip ?? "")
+                }
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(statusColor.opacity(0.12))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(statusColor.opacity(0.3), lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-            .frame(width: 120, alignment: .leading)
+            .frame(minWidth: 120, alignment: .leading)
 
             Spacer()
 
@@ -1100,6 +1250,20 @@ struct ProjectListRowView: View {
                 .buttonStyle(.plain)
                 .disabled(busy != nil)
                 .help("Git Pull")
+
+                if entry.needsPm2 || entry.pm2Target != nil || entry.type == "pm2", let onLogs {
+                    Button(action: onLogs) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(STT.emerald)
+                            .frame(width: 26, height: 26)
+                            .background(STT.emerald.opacity(0.12))
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open PM2 Logs (\(entry.pm2Target ?? entry.pm2Name ?? entry.name))")
+                }
 
                 Button(action: onDeploy) {
                     HStack(spacing: 4) {

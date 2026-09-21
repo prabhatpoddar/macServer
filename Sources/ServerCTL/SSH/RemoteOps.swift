@@ -2363,7 +2363,8 @@ extension SSHSession {
                 cwd: String(describing: env["pm_cwd"] ?? ""),
                 execMode: execModeRaw,
                 instances: instancesVal,
-                maxMemoryRestart: maxMem
+                maxMemoryRestart: maxMem,
+                startedAtMs: started
             )
         }
     }

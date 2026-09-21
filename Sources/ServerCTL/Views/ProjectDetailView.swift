@@ -238,6 +238,13 @@ struct ProjectDetailView: View {
                                     }
                                 }
                                 .padding(.top, 4)
+
+                                if let restartTime = project.lastRestartFullText {
+                                    detail("Last PM2 Restart", restartTime)
+                                }
+                                if let restarts = project.pm2Restarts {
+                                    detail("Restart Count", "\(restarts)")
+                                }
                             } else if project.needsPm2 {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("No PM2 process linked yet")

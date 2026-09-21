@@ -456,10 +456,12 @@ struct JobTerminalPane: View {
     @ObservedObject var controller: LogStreamController
     var projectPath: String? = nil
     var projectName: String? = nil
+    var pm2Target: String? = nil
     var onCancel: () -> Void
 
     enum ResolutionMode: String, CaseIterable, Identifiable {
-        case manual = "Interactive Terminal 💻"
+        case manual = "Terminal 💻"
+        case pm2Logs = "PM2 Logs 📋"
         case ai = "Solve with AI ✨"
         var id: String { rawValue }
     }
@@ -472,7 +474,61 @@ struct JobTerminalPane: View {
     @State private var inlineApiKeyInput = ""
     @State private var hasExecutedManual = false
 
+    // PM2 Logs streaming state
+    @StateObject private var pm2LogsController = LogStreamController()
+    @State private var pm2LogMode: String = "all"
+    @State private var selectedLogTarget = ""
+    @State private var hasAutoOpenedPm2Logs = false
+
+    private var resolvedPm2Target: String? {
+        if let target = pm2Target?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+            return target
+        }
+        for line in controller.lines {
+            // e.g. "== pm2 restart markflow_user_backend =="
+            if let range = line.text.range(of: "== pm2 restart ") {
+                let sub = line.text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = sub.trimmingCharacters(in: CharacterSet(charactersIn: " ='\";"))
+                if !name.isEmpty { return name }
+            }
+            // e.g. "[PM2] Applying action restartProcessId on app [markflow_user_backend]"
+            if let range = line.text.range(of: "on app [") {
+                let sub = line.text[range.upperBound...]
+                if let end = sub.firstIndex(of: "]") {
+                    let name = String(sub[..<end]).trimmingCharacters(in: CharacterSet(charactersIn: " '\"[]"))
+                    if !name.isEmpty { return name }
+                }
+            }
+            // e.g. "[PM2] [markflow_user_backend](2) ✓"
+            if line.text.hasPrefix("[PM2] [") {
+                let sub = line.text.dropFirst(7)
+                if let end = sub.firstIndex(of: "]") {
+                    let name = String(sub[..<end]).trimmingCharacters(in: CharacterSet(charactersIn: " '\"[]"))
+                    if !name.isEmpty { return name }
+                }
+            }
+            // e.g. "pm2 restart 'markflow_user_backend'"
+            if let range = line.text.range(of: "pm2 restart ") {
+                let sub = line.text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                let firstWord = sub.components(separatedBy: .whitespaces).first ?? ""
+                let name = firstWord.trimmingCharacters(in: CharacterSet(charactersIn: " ='\";"))
+                if !name.isEmpty && !name.hasPrefix("-") { return name }
+            }
+        }
+        return nil
+    }
+
+    private var availableModes: [ResolutionMode] {
+        if resolvedPm2Target != nil {
+            return [.manual, .pm2Logs, .ai]
+        }
+        return [.manual, .ai]
+    }
+
     private var statusText: String {
+        if resolutionMode == .pm2Logs {
+            return pm2LogsController.running ? "Streaming PM2 Logs" : (pm2LogsController.cancelled ? "Logs Paused" : "PM2 Logs")
+        }
         if controller.running { return "Running" }
         if controller.cancelled { return "Cancelled" }
         if let code = controller.exitCode {
@@ -482,11 +538,18 @@ struct JobTerminalPane: View {
     }
 
     private var statusColor: Color {
+        if resolutionMode == .pm2Logs {
+            return pm2LogsController.running ? STT.emerald : STT.zinc400
+        }
         if controller.running { return STT.amber }
         if controller.cancelled { return STT.zinc400 }
         if controller.exitCode == 0 { return STT.emerald }
         if controller.exitCode != nil { return STT.red }
         return STT.cyan
+    }
+
+    private var currentLinesCount: Int {
+        resolutionMode == .pm2Logs ? pm2LogsController.lines.count : controller.lines.count
     }
 
     private var workingDirPrompt: String {
@@ -504,54 +567,91 @@ struct JobTerminalPane: View {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 8, height: 8)
-                    .shadow(color: controller.running ? statusColor.opacity(0.85) : .clear, radius: 4)
+                    .shadow(color: (resolutionMode == .pm2Logs ? pm2LogsController.running : controller.running) ? statusColor.opacity(0.85) : .clear, radius: 4)
                 Text(statusText.uppercased())
                     .font(STT.monoXs)
                     .tracking(0.8)
                     .foregroundStyle(statusColor)
 
-                Text("\(controller.lines.count) lines")
+                Text("\(currentLinesCount) lines")
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc600)
 
                 Spacer()
 
                 Picker("Mode", selection: $resolutionMode) {
-                    ForEach(ResolutionMode.allCases) { mode in
+                    ForEach(availableModes) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 290)
+                .frame(width: availableModes.count >= 3 ? 340 : 250)
+                .onChange(of: resolutionMode) { _, newMode in
+                    if newMode == .pm2Logs, let target = resolvedPm2Target {
+                        selectedLogTarget = target
+                        if !pm2LogsController.running && pm2LogsController.lines.isEmpty {
+                            startPm2Logs(target: target)
+                        }
+                    }
+                }
 
-                Toggle("Follow", isOn: $controller.follow)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
-                    .foregroundStyle(STT.zinc400)
+                if resolutionMode != .pm2Logs {
+                    Toggle("Follow", isOn: $controller.follow)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc400)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-            // AI Resolution Drawer (when AI mode selected)
-            if resolutionMode == .ai {
-                aiAssistantDrawer
-            }
+            // Content Area
+            if resolutionMode == .pm2Logs, let target = resolvedPm2Target {
+                pm2LogsView(target: target)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // AI Resolution Drawer (when AI mode selected)
+                if resolutionMode == .ai {
+                    aiAssistantDrawer
+                }
 
-            // Main Live Interactive Terminal
-            terminal
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Main Live Interactive Terminal
+                terminal
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
 
             // Footer Bar
             HStack(spacing: 8) {
-                STTButton(title: "Copy log", symbol: "doc.on.doc", kind: .ghost, enabled: !controller.lines.isEmpty) {
-                    copyLog()
+                if resolutionMode == .pm2Logs {
+                    STTButton(title: "Copy PM2 log", symbol: "doc.on.doc", kind: .ghost, enabled: !pm2LogsController.lines.isEmpty) {
+                        copyPm2Log()
+                    }
+                    STTButton(title: "Deploy Output", symbol: "terminal", kind: .ghost) {
+                        resolutionMode = .manual
+                    }
+                } else {
+                    STTButton(title: "Copy log", symbol: "doc.on.doc", kind: .ghost, enabled: !controller.lines.isEmpty) {
+                        copyLog()
+                    }
+                    if let target = resolvedPm2Target {
+                        STTButton(title: "PM2 Logs", symbol: "waveform.path.ecg", kind: .ghost) {
+                            resolutionMode = .pm2Logs
+                            selectedLogTarget = target
+                            startPm2Logs(target: target)
+                        }
+                    }
                 }
+
                 STTButton(title: "Redeploy", symbol: "bolt.fill", kind: .primary, enabled: !controller.running) {
                     redeployCurrentProject()
                 }
+
                 Spacer()
-                if controller.running {
+
+                if resolutionMode == .pm2Logs {
+                    Badge(text: "Live PM2 Logs", kind: .success)
+                } else if controller.running {
                     STTButton(title: "Cancel", symbol: "stop.fill", kind: .destructive, action: onCancel)
                 } else if controller.exitCode == 0 && !hasExecutedManual {
                     Badge(text: "Done", kind: .success)
@@ -568,13 +668,121 @@ struct JobTerminalPane: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
         .onAppear {
-            if controller.exitCode != nil && controller.exitCode != 0 {
-                resolutionMode = .ai
+            if let code = controller.exitCode {
+                if code != 0 {
+                    resolutionMode = .ai
+                    if app.hasGeminiApiKey && aiSuggestion == nil {
+                        executeAIAnalysis()
+                    }
+                } else if !hasAutoOpenedPm2Logs, let target = resolvedPm2Target {
+                    hasAutoOpenedPm2Logs = true
+                    selectedLogTarget = target
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        if resolutionMode == .manual && !hasExecutedManual {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                resolutionMode = .pm2Logs
+                            }
+                            startPm2Logs(target: target)
+                        }
+                    }
+                }
+            }
+        }
+        .onDisappear {
+            pm2LogsController.stop()
+        }
+        .onChange(of: controller.exitCode) { _, code in
+            if code == 0, !hasAutoOpenedPm2Logs, let target = resolvedPm2Target {
+                hasAutoOpenedPm2Logs = true
+                selectedLogTarget = target
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    if resolutionMode == .manual && !hasExecutedManual {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            resolutionMode = .pm2Logs
+                        }
+                        startPm2Logs(target: target)
+                    }
+                }
+            } else if let code, code != 0 {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    resolutionMode = .ai
+                }
                 if app.hasGeminiApiKey && aiSuggestion == nil {
                     executeAIAnalysis()
                 }
             }
         }
+    }
+
+    private func pm2LogsView(target: String) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Stream:").font(STT.monoXs).foregroundStyle(STT.zinc400)
+                Button("All Logs") {
+                    pm2LogMode = "all"
+                    startPm2Logs(target: target)
+                }
+                .buttonStyle(.plain)
+                .font(STT.monoXs)
+                .foregroundStyle(pm2LogMode == "all" ? STT.cyan : STT.zinc400)
+
+                Button("Error (--err)") {
+                    pm2LogMode = "err"
+                    startPm2Logs(target: target)
+                }
+                .buttonStyle(.plain)
+                .font(STT.monoXs)
+                .foregroundStyle(pm2LogMode == "err" ? STT.cyan : STT.zinc400)
+
+                Button("Output (--out)") {
+                    pm2LogMode = "out"
+                    startPm2Logs(target: target)
+                }
+                .buttonStyle(.plain)
+                .font(STT.monoXs)
+                .foregroundStyle(pm2LogMode == "out" ? STT.cyan : STT.zinc400)
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 10))
+                        .foregroundStyle(STT.emerald)
+                    Text("pm2: \(target)")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.emerald)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(STT.emerald.opacity(0.12))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(STT.zinc950)
+            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+
+            LiveLogPane(
+                controller: pm2LogsController,
+                sources: [LogSource(id: target, label: target)],
+                selected: $selectedLogTarget,
+                allowsEmptySelection: false
+            ) { _ in
+                startPm2Logs(target: target)
+            }
+        }
+    }
+
+    private func startPm2Logs(target: String) {
+        selectedLogTarget = target
+        pm2LogsController.start(session: app.session, command: app.session.pm2LogsCommand(target: target, lines: 100, mode: pm2LogMode))
+    }
+
+    private func copyPm2Log() {
+        let text = pm2LogsController.lines.map(\.text).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     private var aiAssistantDrawer: some View {
@@ -804,11 +1012,15 @@ struct JobTerminalPane: View {
 
     private func redeployCurrentProject() {
         hasExecutedManual = true
+        pm2LogsController.stop()
+        pm2LogsController.clear()
+        hasAutoOpenedPm2Logs = false
         resolutionMode = .manual
         aiSuggestion = nil
         
         let path = projectPath ?? app.projectsRoot
-        let cmd = app.session.deployCommand(path: path, stack: "node", pm2Target: nil, githubToken: app.githubToken)
+        let target = resolvedPm2Target
+        let cmd = app.session.deployCommand(path: path, stack: "node", pm2Target: target, githubToken: app.githubToken)
         controller.appendAndExecute(session: app.session, workingDirectory: path, command: cmd)
     }
 
