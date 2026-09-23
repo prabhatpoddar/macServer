@@ -42,7 +42,7 @@ struct ProjectsView: View {
         var projectPath: String?
         var kind: Kind
         var pm2Target: String?
-        enum Kind: String { case pull, push, deploy, create }
+        enum Kind: String { case pull, push, deploy, create, runScript }
     }
 
     private var cloneParent: String {
@@ -98,6 +98,7 @@ struct ProjectsView: View {
                         let lower = title.lowercased()
                         if lower.contains("push") { kind = .push }
                         else if lower.contains("pull") && !lower.contains("deploy") { kind = .pull }
+                        else if lower.hasPrefix("run ") || lower.contains(".sh") { kind = .runScript }
                         else { kind = .deploy }
                         startCommand(
                             title: title,
@@ -257,6 +258,7 @@ struct ProjectsView: View {
             case .push: action = "git push"
             case .deploy: action = "deploy"
             case .create: action = "add project"
+            case .runScript: action = job.title
             }
             if jobLogs.cancelled {
                 app.log("\(action) cancelled", status: .failure, project: job.project)
@@ -624,7 +626,7 @@ struct ProjectsView: View {
                 pm2Target: entry.pm2Target,
                 githubToken: app.githubToken
             )
-        case .create:
+        case .create, .runScript:
             return
         }
         startCommand(

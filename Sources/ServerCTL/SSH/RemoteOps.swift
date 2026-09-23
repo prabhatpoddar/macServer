@@ -3362,11 +3362,16 @@ extension SSHSession {
         cd '\(safe)' 2>/dev/null || exit 0
         if [ -f package.json ]; then
           node -e "try { const p = require('./package.json'); if (p.scripts) { Object.entries(p.scripts).forEach(([k, v]) => console.log('SCRIPT:' + k + ':::' + v)); } } catch(e){}" 2>/dev/null
-        elif [ -f Makefile ]; then
+        fi
+        if [ -f Makefile ]; then
           grep -E '^[a-zA-Z0-9_-]+:' Makefile | cut -d: -f1 | while read -r t; do echo "SCRIPT:$t:::make $t"; done 2>/dev/null
         fi
+        find . -maxdepth 2 -not -path '*/.*' -not -path './node_modules/*' -not -path './vendor/*' -not -path './venv/*' -not -path './.venv/*' -not -path './env/*' -name "*.sh" -type f 2>/dev/null | sort | while read -r f; do
+          clean="${f#./}"
+          echo "SCRIPT:$clean:::bash $clean"
+        done
         """
-        let res = await execAllowFail(script, timeout: 5)
+        let res = await execAllowFail(script, timeout: 6)
         var scripts: [ProjectScript] = []
         for line in res.stdout.components(separatedBy: .newlines) {
             if line.hasPrefix("SCRIPT:") {
@@ -3383,6 +3388,29 @@ extension SSHSession {
         }
         return scripts
     }
+
+    func fetchProjectShellScripts(path: String) async -> [ProjectShellScript] {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        cd '\(safe)' 2>/dev/null || exit 0
+        find . -maxdepth 3 -not -path '*/.*' -not -path './node_modules/*' -not -path './vendor/*' -not -path './venv/*' -not -path './.venv/*' -not -path './env/*' -name "*.sh" -type f 2>/dev/null | sort
+        """
+        let res = await execAllowFail(script, timeout: 6)
+        var list: [ProjectShellScript] = []
+        for line in res.stdout.components(separatedBy: .newlines) {
+            var trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("./") {
+                trimmed.removeFirst(2)
+            }
+            guard !trimmed.isEmpty else { continue }
+            let name = (trimmed as NSString).lastPathComponent
+            let normalizedPath = path.hasSuffix("/") ? String(path.dropLast()) : path
+            let full = "\(normalizedPath)/\(trimmed)"
+            list.append(ProjectShellScript(name: name, relativePath: trimmed, fullPath: full))
+        }
+        return list
+    }
+
 
     func fetchGitCommits(path: String, limit: Int = 5) async -> [GitCommitItem] {
         let safe = path.replacingOccurrences(of: "'", with: "'\\''")

@@ -567,6 +567,18 @@ struct ProjectScript: Identifiable, Hashable {
     var command: String
 }
 
+struct ProjectShellScript: Identifiable, Hashable, Codable {
+    var id: String { relativePath }
+    var name: String
+    var relativePath: String
+    var fullPath: String
+    
+    var commandPreview: String {
+        "bash \(relativePath)"
+    }
+}
+
+
 struct GitCommitItem: Identifiable, Hashable {
     var id: String { hash }
     var hash: String

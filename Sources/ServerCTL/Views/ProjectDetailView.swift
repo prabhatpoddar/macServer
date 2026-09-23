@@ -28,6 +28,7 @@ struct ProjectDetailView: View {
     @State private var showRollback = false
     @State private var showContainerDebugger = false
     @State private var projectScripts: [ProjectScript] = []
+    @State private var shellScripts: [ProjectShellScript] = []
     @State private var gitCommits: [GitCommitItem] = []
     @State private var healthResult: ProjectHealthResult? = nil
     @State private var healthPingUrl: String = "http://localhost:3000"
@@ -96,9 +97,11 @@ struct ProjectDetailView: View {
             }
         }
         .sheet(item: $editing) { file in
-            ProjectFileEditorSheet(file: file, text: $fileText, busy: fileBusy) {
+            ProjectFileEditorSheet(file: file, text: $fileText, busy: fileBusy, onSave: {
                 Task { await saveFile() }
-            }
+            }, onRun: {
+                runShellFile(file)
+            })
         }
         .sheet(isPresented: $showConflictResolver) {
             MergeConflictResolverSheet(projectPath: project.path) {
@@ -163,6 +166,41 @@ struct ProjectDetailView: View {
             Spacer()
 
             HStack(spacing: 8) {
+                if !shellScripts.isEmpty {
+                    if shellScripts.count == 1, let single = shellScripts.first {
+                        STTButton(title: "Run \(single.name)", symbol: "play.fill", kind: .outline) {
+                            runShellScript(single)
+                        }
+                    } else {
+                        Menu {
+                            ForEach(shellScripts) { s in
+                                Button {
+                                    runShellScript(s)
+                                } label: {
+                                    Label("Run \(s.name)", systemImage: "play.fill")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(STT.emerald)
+                                Text("Run Script")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(STT.zinc200)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(STT.zinc500)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(STT.zinc800)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                        }
+                        .menuStyle(.borderlessButton)
+                    }
+                }
                 STTButton(title: "Terminal", symbol: "terminal", kind: .ghost) {
                     tab = .terminal
                 }
@@ -325,6 +363,60 @@ struct ProjectDetailView: View {
                     }
                 }
 
+                // Shell Scripts Card (if .sh files detected)
+                if !shellScripts.isEmpty {
+                    STTCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "terminal.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(STT.emerald)
+                                    Text("SHELL SCRIPTS (.SH)")
+                                        .font(STT.monoXs)
+                                        .tracking(1)
+                                        .foregroundStyle(STT.zinc400)
+                                }
+                                Spacer()
+                                Badge(text: "\(shellScripts.count) script\(shellScripts.count > 1 ? "s" : "")", kind: .success)
+                            }
+
+                            VStack(spacing: 8) {
+                                ForEach(shellScripts) { s in
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "doc.text.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(STT.emerald)
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(s.name)
+                                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(STT.zinc100)
+                                            Text(s.commandPreview)
+                                                .font(STT.monoXs)
+                                                .foregroundStyle(STT.zinc500)
+                                        }
+
+                                        Spacer()
+
+                                        STTButton(title: "Edit", symbol: "pencil", kind: .ghost) {
+                                            Task { await openScriptForEdit(s) }
+                                        }
+
+                                        STTButton(title: "Run \(s.name)", symbol: "play.fill", kind: .primary) {
+                                            runShellScript(s)
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(STT.zinc900.opacity(0.6))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Project Scripts Card (if scripts available)
                 if !projectScripts.isEmpty {
                     STTCard {
@@ -337,7 +429,14 @@ struct ProjectDetailView: View {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 8)], spacing: 8) {
                                 ForEach(projectScripts) { s in
                                     Button {
-                                        let cmd = s.command.hasPrefix("make") ? "cd '\(project.path)' && \(s.command)" : "cd '\(project.path)' && npm run '\(s.name)'"
+                                        let cmd: String
+                                        if s.command.hasPrefix("bash ") || s.command.hasPrefix("./") || s.command.hasSuffix(".sh") {
+                                            cmd = "cd '\(project.path)' && \(s.command)"
+                                        } else if s.command.hasPrefix("make") {
+                                            cmd = "cd '\(project.path)' && \(s.command)"
+                                        } else {
+                                            cmd = "cd '\(project.path)' && npm run '\(s.name)'"
+                                        }
                                         onRun("Run \(s.name)", project.name, cmd, project.pm2Target ?? project.pm2Name)
                                     } label: {
                                         HStack(spacing: 6) {
@@ -425,6 +524,11 @@ struct ProjectDetailView: View {
                             }
                             if project.needsPm2 {
                                 action("Assign PM2 Process", "link", .outline) { Task { await openPm2Picker() } }
+                            }
+                            ForEach(shellScripts) { s in
+                                action("Run \(s.name)", "play.fill", .outline) {
+                                    runShellScript(s)
+                                }
                             }
                             action("Delete Project", "trash", .destructive, run: onDelete)
                         }
@@ -529,6 +633,26 @@ struct ProjectDetailView: View {
                                     .foregroundStyle(STT.zinc200)
                                 Spacer()
                                 if !file.isDirectory {
+                                    if file.name.hasSuffix(".sh") {
+                                        Button {
+                                            runShellFile(file)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "play.fill")
+                                                    .font(.system(size: 8))
+                                                Text("Run")
+                                                    .font(STT.monoXs)
+                                            }
+                                            .foregroundStyle(STT.emerald)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(STT.emerald.opacity(0.12))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Run \(file.name)")
+                                    }
                                     Text(Formatters.bytes(file.size))
                                         .font(STT.monoXs)
                                         .foregroundStyle(STT.zinc600)
@@ -583,6 +707,7 @@ struct ProjectDetailView: View {
         if isDir { return "folder.fill" }
         let lower = name.lowercased()
         if lower == ".env" { return "key.fill" }
+        if lower.hasSuffix(".sh") { return "terminal.fill" }
         if lower.hasSuffix(".json") { return "curlybraces" }
         if lower.hasSuffix(".js") || lower.hasSuffix(".ts") || lower.hasSuffix(".jsx") || lower.hasSuffix(".tsx") { return "text.badge.checkmark" }
         if lower.hasSuffix(".md") { return "doc.text.fill" }
@@ -651,8 +776,10 @@ struct ProjectDetailView: View {
 
             // Async load scripts and commits
             async let scripts = app.session.fetchProjectScripts(path: project.path)
+            async let shScripts = app.session.fetchProjectShellScripts(path: project.path)
             async let commits = app.session.fetchGitCommits(path: project.path)
             self.projectScripts = await scripts
+            self.shellScripts = await shScripts
             self.gitCommits = await commits
         }
     }
@@ -771,9 +898,36 @@ struct ProjectDetailView: View {
         do {
             files = try await app.session.listFiles(path: project.path)
             fileError = nil
+            self.shellScripts = await app.session.fetchProjectShellScripts(path: project.path)
         } catch {
             fileError = error.localizedDescription
         }
+    }
+
+    private func runShellScript(_ script: ProjectShellScript) {
+        let safePath = project.path.replacingOccurrences(of: "'", with: "'\\''")
+        let safeRel = script.relativePath.replacingOccurrences(of: "'", with: "'\\''")
+        let cmd = "cd '\(safePath)' && bash '\(safeRel)'"
+        run("Run \(script.name)", cmd)
+    }
+
+    private func runShellFile(_ file: RemoteFile) {
+        let safePath = project.path.replacingOccurrences(of: "'", with: "'\\''")
+        let safeFilePath = file.path.replacingOccurrences(of: "'", with: "'\\''")
+        let cmd = "cd '\(safePath)' && bash '\(safeFilePath)'"
+        run("Run \(file.name)", cmd)
+    }
+
+    private func openScriptForEdit(_ script: ProjectShellScript) async {
+        let file = RemoteFile(
+            name: script.name,
+            path: script.fullPath,
+            isDirectory: false,
+            size: 0,
+            modified: nil,
+            mode: "755"
+        )
+        await openFile(file)
     }
 
     private func openFile(_ file: RemoteFile) async {
@@ -870,13 +1024,19 @@ private struct ProjectFileEditorSheet: View {
     @Binding var text: String
     var busy: Bool
     var onSave: () -> Void
+    var onRun: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(file.path).font(STT.monoSm).foregroundStyle(STT.zinc400).lineLimit(1)
                 Spacer()
+                if file.name.hasSuffix(".sh"), let onRun {
+                    STTButton(title: "Run Script", symbol: "play.fill", kind: .outline) {
+                        onRun()
+                    }
+                }
                 STTButton(title: "Save", symbol: "checkmark", kind: .primary, loading: busy, action: onSave)
                 Button { dismiss() } label: {
                     Image(systemName: "xmark").foregroundStyle(STT.zinc400)
