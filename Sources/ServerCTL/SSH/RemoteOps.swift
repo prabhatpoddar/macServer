@@ -10,6 +10,11 @@ extension SSHSession {
         arch=$(uname -m 2>/dev/null || echo unknown)
         public_ip=$(curl -s --connect-timeout 2 https://api.ipify.org 2>/dev/null || echo "—")
 
+        # CPU core count, model and frequency
+        cpu_cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || nproc --all 2>/dev/null || echo 1)
+        cpu_model=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed -e 's/^[ \t]*//' || uname -p 2>/dev/null || echo "—")
+        cpu_mhz=$(grep -m1 'cpu MHz' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed -e 's/^[ \t]*//' | cut -d. -f1 || echo "")
+
         if [ -r /proc/stat ]; then
           read -r _ u1 n1 s1 i1 w1 irq1 sirq1 st1 rest1 < /proc/stat
           idle1=$((i1 + w1))
@@ -20,18 +25,47 @@ extension SSHSession {
           tot2=$((u2 + n2 + s2 + i2 + w2 + irq2 + sirq2 + st2))
           dt=$((tot2 - tot1))
           di=$((idle2 - idle1))
+          dw=$((w2 - w1))
+          dst=$((st2 - st1))
           if [ "$dt" -gt 0 ]; then
             cpu=$(awk -v dt="$dt" -v di="$di" 'BEGIN { printf "%.1f", (1 - di / dt) * 100 }')
+            iowait=$(awk -v dt="$dt" -v dw="$dw" 'BEGIN { printf "%.1f", (dw / dt) * 100 }')
+            steal=$(awk -v dt="$dt" -v dst="$dst" 'BEGIN { printf "%.1f", (dst / dt) * 100 }')
           else
-            cpu=0
+            cpu=0; iowait=0; steal=0
           fi
         else
-          cpu=0
+          cpu=0; iowait=0; steal=0
         fi
+
+        ram_tot_kb=0; ram_avail_kb=0; ram_free_kb=0; ram_buf_cache_kb=0
+        swap_tot_kb=0; swap_free_kb=0; swap_used_kb=0; swap_pct=0
         if [ -r /proc/meminfo ]; then
           mt=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
           ma=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
-          ram=$(awk -v t="$mt" -v a="$ma" 'BEGIN { if (t>0) printf "%.1f", ((t-a)/t)*100; else print 0 }')
+          mf=$(awk '/MemFree:/ {print $2}' /proc/meminfo)
+          mb=$(awk '/Buffers:/ {print $2}' /proc/meminfo)
+          mc=$(awk '/^Cached:/ {print $2}' /proc/meminfo)
+          ms=$(awk '/SReclaimable:/ {print $2}' /proc/meminfo)
+          ram_tot_kb=${mt:-0}
+          ram_avail_kb=${ma:-0}
+          ram_free_kb=${mf:-0}
+          ram_buf_cache_kb=$(( ${mb:-0} + ${mc:-0} + ${ms:-0} ))
+          if [ "$ram_tot_kb" -gt 0 ]; then
+            ram=$(awk -v t="$ram_tot_kb" -v a="$ram_avail_kb" 'BEGIN { printf "%.1f", ((t-a)/t)*100 }')
+          else
+            ram=0
+          fi
+          st=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo)
+          sf=$(awk '/SwapFree:/ {print $2}' /proc/meminfo)
+          swap_tot_kb=${st:-0}
+          swap_free_kb=${sf:-0}
+          swap_used_kb=$(( swap_tot_kb - swap_free_kb ))
+          if [ "$swap_tot_kb" -gt 0 ]; then
+            swap_pct=$(awk -v t="$swap_tot_kb" -v u="$swap_used_kb" 'BEGIN { printf "%.1f", (u/t)*100 }')
+          else
+            swap_pct=0
+          fi
         else
           ram=0
         fi
@@ -57,6 +91,33 @@ extension SSHSession {
           conn=${conn:-0}
         fi
 
+        # Server Type & Virtualization & Cloud Provider
+        dmi_prod=$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo "")
+        dmi_vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo "")
+        virt=$(systemd-detect-virt 2>/dev/null || echo "")
+        if [ -z "$virt" ] || [ "$virt" = "none" ]; then
+          if [ -d /proc/xen ]; then virt="xen"; elif grep -qi "hypervisor" /proc/cpuinfo 2>/dev/null; then virt="hypervisor"; else virt="bare-metal"; fi
+        fi
+
+        cloud="Custom / Dedicated"
+        if echo "$dmi_vendor $dmi_prod" | grep -qi "amazon"; then
+          cloud="Amazon Web Services (AWS)"
+        elif echo "$dmi_vendor $dmi_prod" | grep -qi "google"; then
+          cloud="Google Cloud (GCP)"
+        elif echo "$dmi_vendor $dmi_prod" | grep -qi "digitalocean"; then
+          cloud="DigitalOcean"
+        elif echo "$dmi_vendor $dmi_prod" | grep -qi "microsoft"; then
+          cloud="Microsoft Azure"
+        elif echo "$dmi_vendor $dmi_prod" | grep -qi "hetzner"; then
+          cloud="Hetzner Cloud"
+        elif echo "$dmi_vendor $dmi_prod" | grep -qi "linode\|akamai"; then
+          cloud="Akamai / Linode"
+        elif echo "$dmi_vendor $dmi_prod" | grep -qi "ovh"; then
+          cloud="OVHcloud"
+        elif echo "$dmi_vendor $dmi_prod" | grep -qi "oracle"; then
+          cloud="Oracle Cloud (OCI)"
+        fi
+
         # Listening ports
         ports=$(ss -tulpn 2>/dev/null | awk 'NR>1 {print $5}' | sed -E 's/.*://' | sort -n -u | tr '\n' ',' | sed 's/,$//')
         if [ -z "$ports" ]; then
@@ -67,11 +128,12 @@ extension SSHSession {
         nginx_st=$(pgrep nginx >/dev/null && echo 1 || echo 0)
         mongo_st=$( (pgrep mongod >/dev/null || docker ps --format '{{.Image}}' 2>/dev/null | grep -qi mongo) && echo 1 || echo 0)
         docker_st=$(pgrep dockerd >/dev/null && echo 1 || echo 0)
-        pm2_st=$(pgrep pm2 >/dev/null && echo 1 || echo 0)
+        pm2_st=$( (pgrep -f "[p]m2" >/dev/null || pgrep -f "[P]M2" >/dev/null || which pm2 >/dev/null 2>&1) && echo 1 || echo 0)
         ufw_st=$(ufw status 2>/dev/null | grep -qi "active" && echo 1 || echo 0)
+        redis_st=$( (pgrep -i valkey >/dev/null || pgrep -i redis >/dev/null || ss -tulpn 2>/dev/null | grep -q ":6379 ") && echo 1 || echo 0)
 
-        printf 'HOST=%s\nCPU=%s\nRAM=%s\nDISK=%s\nUPTIME=%s\nLOAD=%s %s %s\nCONN=%s\nOS=%s\nKERNEL=%s\nARCH=%s\nIP=%s\nPORTS=%s\nNGINX=%s\nMONGO=%s\nDOCKER=%s\nPM2=%s\nUFW=%s\n' \
-          "$hostname" "$cpu" "$ram" "$disk" "$uptime" "$l1" "$l5" "$l15" "$conn" "$os_name" "$kernel" "$arch" "$public_ip" "$ports" "$nginx_st" "$mongo_st" "$docker_st" "$pm2_st" "$ufw_st"
+        printf 'HOST=%s\nCPU=%s\nRAM=%s\nDISK=%s\nUPTIME=%s\nLOAD=%s %s %s\nCONN=%s\nOS=%s\nKERNEL=%s\nARCH=%s\nIP=%s\nPORTS=%s\nNGINX=%s\nMONGO=%s\nDOCKER=%s\nPM2=%s\nUFW=%s\nREDIS=%s\nCORES=%s\nCPU_MODEL=%s\nCPU_MHZ=%s\nIOWAIT=%s\nSTEAL=%s\nRAM_TOT_KB=%s\nRAM_AVAIL_KB=%s\nRAM_FREE_KB=%s\nRAM_BUF_CACHE_KB=%s\nSWAP_TOT_KB=%s\nSWAP_USED_KB=%s\nSWAP_FREE_KB=%s\nSWAP_PCT=%s\nSERVER_TYPE=%s\nSERVER_VENDOR=%s\nVIRT=%s\nCLOUD=%s\n' \
+          "$hostname" "$cpu" "$ram" "$disk" "$uptime" "$l1" "$l5" "$l15" "$conn" "$os_name" "$kernel" "$arch" "$public_ip" "$ports" "$nginx_st" "$mongo_st" "$docker_st" "$pm2_st" "$ufw_st" "$redis_st" "$cpu_cores" "$cpu_model" "$cpu_mhz" "$iowait" "$steal" "$ram_tot_kb" "$ram_avail_kb" "$ram_free_kb" "$ram_buf_cache_kb" "$swap_tot_kb" "$swap_used_kb" "$swap_free_kb" "$swap_pct" "$dmi_prod" "$dmi_vendor" "$virt" "$cloud"
         """#
         let out = try await exec(script, timeout: 14)
         return Self.parseHealth(out)
@@ -2308,6 +2370,28 @@ extension SSHSession {
         let rawPorts = map["PORTS"] ?? ""
         let portsList = rawPorts.isEmpty ? [] : rawPorts.split(separator: ",").map(String.init)
 
+        let ramTotKb = Int64(map["RAM_TOT_KB"] ?? "0") ?? 0
+        let ramAvailKb = Int64(map["RAM_AVAIL_KB"] ?? "0") ?? 0
+        let ramFreeKb = Int64(map["RAM_FREE_KB"] ?? "0") ?? 0
+        let ramBufCacheKb = Int64(map["RAM_BUF_CACHE_KB"] ?? "0") ?? 0
+        let ramUsedKb = max(0, ramTotKb - ramAvailKb)
+
+        let swapTotKb = Int64(map["SWAP_TOT_KB"] ?? "0") ?? 0
+        let swapUsedKb = Int64(map["SWAP_USED_KB"] ?? "0") ?? 0
+        let swapFreeKb = Int64(map["SWAP_FREE_KB"] ?? "0") ?? 0
+        let swapPct = Double(map["SWAP_PCT"] ?? "0") ?? 0
+
+        let cores = Int(map["CORES"] ?? "1") ?? 1
+        let cpuModel = map["CPU_MODEL"] ?? "—"
+        let cpuMhz = map["CPU_MHZ"] ?? "—"
+        let iowait = Double(map["IOWAIT"] ?? "0") ?? 0
+        let steal = Double(map["STEAL"] ?? "0") ?? 0
+
+        let serverType = map["SERVER_TYPE"] ?? ""
+        let serverVendor = map["SERVER_VENDOR"] ?? ""
+        let virt = map["VIRT"] ?? ""
+        let cloud = map["CLOUD"] ?? "Custom / Dedicated"
+
         let overview = SystemOverview(
             osName: map["OS"] ?? "—",
             kernel: map["KERNEL"] ?? "—",
@@ -2318,7 +2402,15 @@ extension SSHSession {
             mongoRunning: map["MONGO"] == "1",
             dockerRunning: map["DOCKER"] == "1",
             pm2Running: map["PM2"] == "1",
-            ufwActive: map["UFW"] == "1"
+            ufwActive: map["UFW"] == "1",
+            redisRunning: map["REDIS"] == "1",
+            cpuCores: cores,
+            cpuModel: cpuModel,
+            cpuMhz: cpuMhz,
+            serverType: serverType.isEmpty ? (serverVendor.isEmpty ? "Linux Host" : serverVendor) : serverType,
+            serverVendor: serverVendor.isEmpty ? "—" : serverVendor,
+            virtualization: virt.isEmpty ? "—" : virt.uppercased(),
+            cloudProvider: cloud
         )
 
         return ServerHealth(
@@ -2329,7 +2421,18 @@ extension SSHSession {
             load: [load.first ?? 0, load.dropFirst().first ?? 0, load.dropFirst(2).first ?? 0],
             connections: Int(map["CONN"] ?? "0") ?? 0,
             hostname: map["HOST"] ?? "",
-            overview: overview
+            overview: overview,
+            ramTotalBytes: ramTotKb * 1024,
+            ramUsedBytes: ramUsedKb * 1024,
+            ramAvailableBytes: ramAvailKb * 1024,
+            ramFreeBytes: ramFreeKb * 1024,
+            ramBuffersCachedBytes: ramBufCacheKb * 1024,
+            swapTotalBytes: swapTotKb * 1024,
+            swapUsedBytes: swapUsedKb * 1024,
+            swapFreeBytes: swapFreeKb * 1024,
+            swapPercent: swapPct,
+            iowait: iowait,
+            cpuSteal: steal
         )
     }
 

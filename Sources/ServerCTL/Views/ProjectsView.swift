@@ -227,6 +227,12 @@ struct ProjectsView: View {
             }
         }
         .task { await load() }
+        .onChange(of: app.selectedProjectId) { _, pid in
+            if let pid, let target = entries.first(where: { $0.id == pid || $0.name == pid }) {
+                self.selected = target
+                app.selectedProjectId = nil
+            }
+        }
         .alert("Delete project?", isPresented: Binding(
             get: { pendingDelete != nil },
             set: { if !$0 { pendingDelete = nil } }
@@ -589,6 +595,10 @@ struct ProjectsView: View {
             error = nil
             if let selected, let updated = list.first(where: { $0.id == selected.id }) {
                 self.selected = updated
+            }
+            if let pid = app.selectedProjectId, let target = list.first(where: { $0.id == pid || $0.name == pid }) {
+                self.selected = target
+                app.selectedProjectId = nil
             }
         } catch {
             self.error = error.localizedDescription

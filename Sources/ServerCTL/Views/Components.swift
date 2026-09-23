@@ -278,14 +278,24 @@ struct ProgressBar: View {
 struct MetricBar: View {
     var value: Double
     var label: String
+    var detail: String? = nil
+    var icon: String? = nil
     var tint: Color = STT.cyan
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(label).font(STT.monoXs).foregroundStyle(STT.zinc500)
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10))
+                        .foregroundStyle(tint)
+                }
+                Text(label).font(STT.monoXs).foregroundStyle(STT.zinc400)
+                if let detail {
+                    Text("· \(detail)").font(.system(size: 10, design: .monospaced)).foregroundStyle(STT.zinc500)
+                }
                 Spacer()
-                Text(String(format: "%.1f%%", value)).font(STT.monoXs).foregroundStyle(STT.zinc300)
+                Text(String(format: "%.1f%%", value)).font(STT.monoXs).fontWeight(.semibold).foregroundStyle(barColor)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {

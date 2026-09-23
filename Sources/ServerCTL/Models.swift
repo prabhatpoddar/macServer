@@ -11,6 +11,16 @@ struct SystemOverview: Equatable {
     var dockerRunning: Bool = false
     var pm2Running: Bool = false
     var ufwActive: Bool = false
+    var redisRunning: Bool = false
+
+    // Hardware & Server Details
+    var cpuCores: Int = 1
+    var cpuModel: String = "—"
+    var cpuMhz: String = "—"
+    var serverType: String = "—"       // e.g. "t3.medium"
+    var serverVendor: String = "—"     // e.g. "Amazon EC2"
+    var virtualization: String = "—"   // e.g. "KVM"
+    var cloudProvider: String = "—"    // e.g. "Amazon Web Services (AWS)"
 }
 
 struct ServerHealth: Equatable {
@@ -22,6 +32,22 @@ struct ServerHealth: Equatable {
     var connections: Int = 0
     var hostname: String = ""
     var overview: SystemOverview = SystemOverview()
+
+    // Granular Memory & Swap Details (in Bytes)
+    var ramTotalBytes: Int64 = 0
+    var ramUsedBytes: Int64 = 0
+    var ramAvailableBytes: Int64 = 0
+    var ramFreeBytes: Int64 = 0
+    var ramBuffersCachedBytes: Int64 = 0
+
+    var swapTotalBytes: Int64 = 0
+    var swapUsedBytes: Int64 = 0
+    var swapFreeBytes: Int64 = 0
+    var swapPercent: Double = 0
+
+    // Performance & Health Metrics
+    var iowait: Double = 0
+    var cpuSteal: Double = 0
 }
 
 struct PM2Process: Identifiable, Hashable {

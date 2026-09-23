@@ -161,6 +161,11 @@ final class AppState: ObservableObject {
     @Published var sslCerts: [SSLCertInfo] = []
     @Published var loadingSecurity: Bool = false
 
+    // MARK: - Dashboard & Deep-Linking State
+    @Published var selectedProjectId: String? = nil
+    @Published var dashboardCpuHistory: [Double] = []
+    @Published var dashboardRamHistory: [Double] = []
+
 
 
 
@@ -391,6 +396,16 @@ final class AppState: ObservableObject {
 
     func openTaskManager() {
         settingsTab = .taskManager
+        page = .settings
+    }
+
+    func openProject(id: String) {
+        selectedProjectId = id
+        page = .projects
+    }
+
+    func openSecurity() {
+        settingsTab = .security
         page = .settings
     }
 
