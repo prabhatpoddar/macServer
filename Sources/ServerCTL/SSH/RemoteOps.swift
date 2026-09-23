@@ -1578,7 +1578,7 @@ extension SSHSession {
             with open(p, "w") as f:
                 json.dump(data, f, indent=2)
         except Exception as e:
-            sys.stderr.write("Failed writing central projects.json: " + str(e) + "\n")
+            print("Failed writing central projects.json:", e, file=sys.stderr)
 
         if proj_path and os.path.isdir(proj_path):
             stt_p = os.path.join(proj_path, ".stt-project.json")
@@ -1598,7 +1598,7 @@ extension SSHSession {
                 with open(stt_p, "w") as f:
                     json.dump(lmeta, f, indent=2)
             except Exception as e:
-                sys.stderr.write("Failed writing local .stt-project.json: " + str(e) + "\n")
+                print("Failed writing local .stt-project.json:", e, file=sys.stderr)
         print("ok")
         PY
         """

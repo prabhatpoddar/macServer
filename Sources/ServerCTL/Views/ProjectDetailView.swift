@@ -4,7 +4,7 @@ struct ProjectDetailView: View {
     @EnvironmentObject var app: AppState
     @State var project: ProjectEntry
     var onBack: () -> Void
-    var onRun: (_ title: String, _ projectName: String, _ command: String) -> Void
+    var onRun: (_ title: String, _ projectName: String, _ command: String, _ pm2Target: String?) -> Void
     var onRefresh: () -> Void
     var onDelete: () -> Void
     var initialTab: Tab = .overview
@@ -338,7 +338,7 @@ struct ProjectDetailView: View {
                                 ForEach(projectScripts) { s in
                                     Button {
                                         let cmd = s.command.hasPrefix("make") ? "cd '\(project.path)' && \(s.command)" : "cd '\(project.path)' && npm run '\(s.name)'"
-                                        onRun("Run \(s.name)", project.name, cmd)
+                                        onRun("Run \(s.name)", project.name, cmd, project.pm2Target ?? project.pm2Name)
                                     } label: {
                                         HStack(spacing: 6) {
                                             Image(systemName: "play.fill")
@@ -604,7 +604,7 @@ struct ProjectDetailView: View {
     }
 
     private func run(_ title: String, _ command: String) {
-        onRun(title, project.name, command)
+        onRun(title, project.name, command, project.pm2Target ?? project.pm2Name)
     }
 
     private func runDeploy() {
@@ -698,7 +698,7 @@ struct ProjectDetailView: View {
           pip audit || true
         fi
         """
-        onRun("Audit Dependencies", project.name, cmd)
+        onRun("Audit Dependencies", project.name, cmd, project.pm2Target ?? project.pm2Name)
     }
 
     private func runCleanModules() {
@@ -711,7 +711,7 @@ struct ProjectDetailView: View {
           npm install
         fi
         """
-        onRun("Clean & Reinstall", project.name, cmd)
+        onRun("Clean & Reinstall", project.name, cmd, project.pm2Target ?? project.pm2Name)
     }
 
 
@@ -729,6 +729,11 @@ struct ProjectDetailView: View {
             showPm2 = false
             app.showToast("Linked PM2 \(target)")
             logSource = target
+            if tab == .logs {
+                logs.stop()
+                startLogs()
+            }
+            onRefresh()
         } catch {
             app.showToast(error.localizedDescription, isError: true)
         }

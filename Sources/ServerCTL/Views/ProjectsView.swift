@@ -93,7 +93,7 @@ struct ProjectsView: View {
                         self.selected = nil
                         openInTerminal = false
                     },
-                    onRun: { title, name, command in
+                    onRun: { title, name, command, target in
                         let kind: ProjectJob.Kind
                         let lower = title.lowercased()
                         if lower.contains("push") { kind = .push }
@@ -105,7 +105,7 @@ struct ProjectsView: View {
                             projectPath: selected.path,
                             kind: kind,
                             command: command,
-                            pm2Target: selected.pm2Target ?? selected.pm2Name
+                            pm2Target: target ?? selected.pm2Target ?? selected.pm2Name
                         )
                     },
                     onRefresh: { Task { await load() } },

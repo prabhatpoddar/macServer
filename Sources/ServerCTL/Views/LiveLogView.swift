@@ -690,14 +690,21 @@ struct JobTerminalPane: View {
         if let target = pm2Target?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
             return target
         }
-        for line in controller.lines {
-            // e.g. "== pm2 restart markflow_user_backend =="
+        for line in controller.lines.reversed() {
+            // e.g. "== pm2 restart devserver =="
             if let range = line.text.range(of: "== pm2 restart ") {
                 let sub = line.text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
                 let name = sub.trimmingCharacters(in: CharacterSet(charactersIn: " ='\";"))
                 if !name.isEmpty { return name }
             }
-            // e.g. "[PM2] Applying action restartProcessId on app [markflow_user_backend]"
+            // e.g. "pm2 restart 'devserver'"
+            if let range = line.text.range(of: "pm2 restart ") {
+                let sub = line.text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                let firstWord = sub.components(separatedBy: .whitespaces).first ?? ""
+                let name = firstWord.trimmingCharacters(in: CharacterSet(charactersIn: " ='\";"))
+                if !name.isEmpty && !name.hasPrefix("-") { return name }
+            }
+            // e.g. "[PM2] Applying action restartProcessId on app [devserver]"
             if let range = line.text.range(of: "on app [") {
                 let sub = line.text[range.upperBound...]
                 if let end = sub.firstIndex(of: "]") {
@@ -705,20 +712,13 @@ struct JobTerminalPane: View {
                     if !name.isEmpty { return name }
                 }
             }
-            // e.g. "[PM2] [markflow_user_backend](2) ✓"
+            // e.g. "[PM2] [devserver](2) ✓"
             if line.text.hasPrefix("[PM2] [") {
                 let sub = line.text.dropFirst(7)
                 if let end = sub.firstIndex(of: "]") {
                     let name = String(sub[..<end]).trimmingCharacters(in: CharacterSet(charactersIn: " '\"[]"))
                     if !name.isEmpty { return name }
                 }
-            }
-            // e.g. "pm2 restart 'markflow_user_backend'"
-            if let range = line.text.range(of: "pm2 restart ") {
-                let sub = line.text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                let firstWord = sub.components(separatedBy: .whitespaces).first ?? ""
-                let name = firstWord.trimmingCharacters(in: CharacterSet(charactersIn: " ='\";"))
-                if !name.isEmpty && !name.hasPrefix("-") { return name }
             }
         }
         return nil

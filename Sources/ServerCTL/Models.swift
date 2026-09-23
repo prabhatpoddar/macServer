@@ -478,8 +478,32 @@ struct ProjectEntry: Identifiable, Hashable {
         let pname = name.lowercased()
         let pathNorm = path.hasSuffix("/") ? String(path.dropLast()) : path
 
+        // 1. If explicit pm2Target is configured, find that exact process and do not fall through to fuzzy matches
+        if let t = pm2Target?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            if let hit = pm2.first(where: { String($0.id) == t || $0.name.lowercased() == t.lowercased() }) {
+                pm2Name = hit.name
+                pm2Target = hit.name
+                status = (hit.status == "online") ? "running" : hit.status
+                pm2Uptime = hit.uptime
+                pm2Restarts = hit.restarts
+                if hit.startedAtMs > 0 {
+                    pm2StartedAt = Date(timeIntervalSince1970: hit.startedAtMs / 1000)
+                } else if hit.uptime > 0 {
+                    pm2StartedAt = Date().addingTimeInterval(-hit.uptime / 1000)
+                }
+                if type != "docker" { type = "pm2" }
+                return
+            } else {
+                // Target is configured but process is not running or not in pm2 list
+                pm2Name = t
+                if type != "docker" { type = "pm2" }
+                if status == "unknown" { status = "stopped" }
+                return
+            }
+        }
+
+        // 2. Auto-detect PM2 process by exact cwd or matching name only if no pm2Target was assigned
         if let hit = pm2.first(where: { p in
-            if let t = pm2Target, !t.isEmpty, String(p.id) == t || p.name == t { return true }
             let cwd = p.cwd.hasSuffix("/") ? String(p.cwd.dropLast()) : p.cwd
             if !cwd.isEmpty && (cwd == pathNorm || cwd.hasPrefix(pathNorm + "/")) { return true }
             let n = p.name.lowercased()
@@ -496,13 +520,6 @@ struct ProjectEntry: Identifiable, Hashable {
                 pm2StartedAt = Date().addingTimeInterval(-hit.uptime / 1000)
             }
             if type != "docker" { type = "pm2" }
-            return
-        }
-
-        if let t = pm2Target, !t.isEmpty {
-            pm2Name = t
-            if type != "docker" { type = "pm2" }
-            if status == "unknown" { status = "stopped" }
             return
         }
 
