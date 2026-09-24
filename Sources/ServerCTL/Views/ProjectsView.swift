@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ProjectsView: View {
     @EnvironmentObject var app: AppState
-    @StateObject private var jobLogs = LogStreamController()
     @StateObject private var pm2Logs = LogStreamController()
     @State private var showPm2Logs = false
     @State private var pm2LogTarget = ""
@@ -15,7 +14,6 @@ struct ProjectsView: View {
     @State private var busy: String?
     @State private var showToken = false
     @State private var showAdd = false
-    @State private var job: ProjectJob?
     @State private var selected: ProjectEntry?
     @State private var pendingDelete: ProjectEntry?
     @State private var openInTerminal = false
@@ -203,29 +201,6 @@ struct ProjectsView: View {
                 }
                 .zIndex(28)
             }
-
-            if let job {
-                STTModal(
-                    title: job.title,
-                    subtitle: job.project,
-                    width: 860,
-                    height: 560,
-                    onClose: closeJob
-                ) {
-                    JobTerminalPane(
-                        controller: jobLogs,
-                        projectPath: job.projectPath ?? selected?.path ?? cloneParent,
-                        projectName: job.project,
-                        pm2Target: job.pm2Target ?? selected?.pm2Target ?? selected?.pm2Name ?? entries.first(where: { $0.name == job.project })?.pm2Target ?? entries.first(where: { $0.name == job.project })?.pm2Name,
-                        onCancel: {
-                            jobLogs.stop()
-                            busy = nil
-                        }
-                    )
-                    .padding(12)
-                }
-                .zIndex(30)
-            }
         }
         .task { await load() }
         .onChange(of: app.selectedProjectId) { _, pid in
@@ -249,34 +224,10 @@ struct ProjectsView: View {
                 Text("Permanently removes \(entry.path) on the server, including files and git history. This cannot be undone.")
             }
         }
-        .onChange(of: jobLogs.exitCode) { _, code in
-            guard let code, let job else { return }
-            busy = nil
-            let action: String
-            switch job.kind {
-            case .pull: action = "git pull"
-            case .push: action = "git push"
-            case .deploy: action = "deploy"
-            case .create: action = "add project"
-            case .runScript: action = job.title
-            }
-            if jobLogs.cancelled {
-                app.log("\(action) cancelled", status: .failure, project: job.project)
-                return
-            }
-            if code == 78 {
-                app.showToast("Choose a PM2 process for this project", isError: true)
-                return
-            }
-            if code == 0 {
-                app.log(action, project: job.project)
-                app.showToast("\(job.title) finished for \(job.project)")
-                if job.kind == .create || job.kind == .pull || job.kind == .deploy {
-                    Task { await load() }
-                }
-            } else {
-                app.log(action, status: .failure, project: job.project)
-                app.showToast("\(job.title) failed (exit \(code))", isError: true)
+        .onChange(of: app.terminalJobs.runningCount) { oldCount, newCount in
+            if newCount < oldCount {
+                busy = nil
+                Task { await load() }
             }
         }
     }
@@ -511,7 +462,7 @@ struct ProjectsView: View {
                 } else {
                     ProjectCardView(
                         entry: entry,
-                        busy: busy,
+                        busy: busy ?? (app.terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-busy" : nil),
                         onSelect: {
                             openInTerminal = false
                             selected = entry
@@ -559,7 +510,7 @@ struct ProjectsView: View {
                 } else {
                     ProjectListRowView(
                         entry: entry,
-                        busy: busy,
+                        busy: busy ?? (app.terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-busy" : nil),
                         onSelect: {
                             openInTerminal = false
                             selected = entry
@@ -675,9 +626,17 @@ struct ProjectsView: View {
     }
 
     private func startCommand(title: String, project: String, projectPath: String? = nil, kind: ProjectJob.Kind, command: String, pm2Target: String? = nil) {
-        job = ProjectJob(title: title, project: project, projectPath: projectPath, kind: kind, pm2Target: pm2Target)
-        jobLogs.clear()
-        jobLogs.start(session: app.session, command: command)
+        let resolvedPath = projectPath ?? selected?.path ?? cloneParent
+        let resolvedPm2 = pm2Target ?? selected?.pm2Target ?? selected?.pm2Name ?? entries.first(where: { $0.name == project })?.pm2Target ?? entries.first(where: { $0.name == project })?.pm2Name
+        _ = app.terminalJobs.start(
+            session: app.session,
+            title: title,
+            project: project,
+            projectPath: resolvedPath,
+            pm2Target: resolvedPm2,
+            kind: kind.rawValue,
+            command: command
+        )
     }
 
     private func openProjectLogs(_ entry: ProjectEntry) {
@@ -687,12 +646,6 @@ struct ProjectsView: View {
         pm2Logs.clear()
         showPm2Logs = true
         pm2Logs.start(session: app.session, command: app.session.pm2LogsCommand(target: target, mode: "all"))
-    }
-
-    private func closeJob() {
-        jobLogs.stop()
-        busy = nil
-        job = nil
     }
 }
 

@@ -171,6 +171,7 @@ final class AppState: ObservableObject {
 
     let session = SSHSession()
     let dockerTasks = DockerTaskCenter()
+    let terminalJobs = TerminalJobCenter()
     private var toastTask: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
 
@@ -268,6 +269,15 @@ final class AppState: ObservableObject {
             else { action = message }
             self?.log(action, status: isError ? .failure : .success)
         }
+        terminalJobs.onNotify = { [weak self] message, isError, project in
+            self?.showToast(message, isError: isError)
+            self?.log(message, status: isError ? .failure : .success, project: project)
+            NotificationManager.shared.sendNotification(
+                title: isError ? "Task Failed: \(project)" : "Task Finished: \(project)",
+                body: message,
+                identifierKey: "terminalJob-\(project)"
+            )
+        }
     }
 
     func connect() async {
@@ -341,6 +351,7 @@ final class AppState: ObservableObject {
         heartbeat?.cancel()
         heartbeat = nil
         dockerTasks.clear()
+        terminalJobs.clear()
         session.disconnect()
         isConnected = false
         sudoActive = false

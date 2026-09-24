@@ -662,6 +662,8 @@ struct JobTerminalPane: View {
     var projectName: String? = nil
     var pm2Target: String? = nil
     var onCancel: () -> Void
+    var onDismiss: (() -> Void)? = nil
+    var onMinimize: (() -> Void)? = nil
 
     enum ResolutionMode: String, CaseIterable, Identifiable {
         case manual = "Terminal 💻"
@@ -851,6 +853,14 @@ struct JobTerminalPane: View {
 
                 STTButton(title: "Redeploy", symbol: "bolt.fill", kind: .primary, enabled: !controller.running) {
                     redeployCurrentProject()
+                }
+
+                if let onMinimize {
+                    STTButton(title: "Minimize", symbol: "arrow.down.right.and.arrow.up.left", kind: .ghost, action: onMinimize)
+                }
+
+                if let onDismiss {
+                    STTButton(title: "Dismiss", symbol: "xmark", kind: .ghost, action: onDismiss)
                 }
 
                 Spacer()

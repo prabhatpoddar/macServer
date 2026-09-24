@@ -1200,13 +1200,81 @@ private struct AIAssistantRecipe: Identifiable {
     let explanation: String
 }
 
-private struct AIAssistantPanel: View {
+@MainActor
+final class AIAssistantState: ObservableObject {
+    @Published var userPrompt = ""
+    @Published var isGenerating = false
+    @Published var aiResult: GeminiTerminalCommandResponse? = nil
+    @Published var errorMessage: String? = nil
+
+    func generate(app: AppState) {
+        guard !userPrompt.isEmpty else { return }
+        errorMessage = nil
+
+        if app.hasGeminiApiKey {
+            isGenerating = true
+            Task {
+                do {
+                    let result = try await GeminiService.shared.generateTerminalCommand(
+                        userPrompt: userPrompt,
+                        osInfo: "Linux / macOS server",
+                        apiKey: app.geminiApiKey
+                    )
+                    await MainActor.run {
+                        self.aiResult = result
+                        self.isGenerating = false
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.errorMessage = error.localizedDescription
+                        self.isGenerating = false
+                    }
+                }
+            }
+        } else {
+            let p = userPrompt.lowercased()
+            let cmd: String
+            let exp: String
+            let risk: String
+
+            if p.contains("log") && p.contains("large") {
+                cmd = "find /var/log -type f -name \"*.log\" -size +50M -exec ls -lh {} \\; | sort -k 5 -hr"
+                exp = "Finds log files larger than 50MB and sorts them by size."
+                risk = "safe"
+            } else if p.contains("port") || p.contains("listen") {
+                cmd = "ss -tulpn | grep LISTEN"
+                exp = "Lists all listening TCP/UDP ports and assigned process PIDs."
+                risk = "safe"
+            } else if p.contains("disk") || p.contains("space") {
+                cmd = "df -h && du -sh /* 2>/dev/null | sort -hr | head -n 10"
+                exp = "Displays disk usage overview and top consumed root directories."
+                risk = "safe"
+            } else if p.contains("process") || p.contains("cpu") {
+                cmd = "ps aux --sort=-%cpu | head -n 15"
+                exp = "Lists top 15 CPU consuming processes."
+                risk = "safe"
+            } else if p.contains("memory") || p.contains("ram") {
+                cmd = "ps aux --sort=-%mem | head -n 15"
+                exp = "Lists top 15 memory consuming processes."
+                risk = "safe"
+            } else if p.contains("kill") {
+                cmd = "pkill -9 -f <process_name>"
+                exp = "Sends SIGKILL signal to matching processes."
+                risk = "destructive"
+            } else {
+                cmd = "grep -rnw '/var/log/' -e '\(userPrompt)' 2>/dev/null"
+                exp = "Searches for matching text pattern in log directory."
+                risk = "safe"
+            }
+            aiResult = GeminiTerminalCommandResponse(command: cmd, explanation: exp, riskLevel: risk)
+        }
+    }
+}
+
+struct AIAssistantPanel: View {
     var onSelectCommand: (String) -> Void
     @EnvironmentObject var app: AppState
-    @State private var userPrompt = ""
-    @State private var isGenerating = false
-    @State private var aiResult: GeminiTerminalCommandResponse? = nil
-    @State private var errorMessage: String? = nil
+    @StateObject private var state = AIAssistantState()
 
     private let recipes: [AIAssistantRecipe] = [
         .init(intent: "Find files larger than 100MB", command: "find / -type f -size +100M 2>/dev/null", explanation: "Scans file system for large files, suppressing permission denied warnings"),
@@ -1246,18 +1314,18 @@ private struct AIAssistantPanel: View {
                     Image(systemName: "sparkles")
                         .foregroundStyle(STT.cyan)
 
-                    TextField("e.g. find top 10 largest log files in /var/log", text: $userPrompt)
+                    TextField("e.g. find top 10 largest log files in /var/log", text: $state.userPrompt)
                         .textFieldStyle(.plain)
                         .font(STT.monoSm)
-                        .onSubmit { generateFromPrompt() }
+                        .onSubmit { state.generate(app: app) }
 
                     STTButton(
-                        title: isGenerating ? "Generating..." : "Generate",
-                        symbol: isGenerating ? "arrow.triangle.2.circlepath" : "bolt.fill",
+                        title: state.isGenerating ? "Generating..." : "Generate",
+                        symbol: state.isGenerating ? "arrow.triangle.2.circlepath" : "bolt.fill",
                         kind: .primary,
-                        enabled: !userPrompt.isEmpty && !isGenerating
+                        enabled: !state.userPrompt.isEmpty && !state.isGenerating
                     ) {
-                        generateFromPrompt()
+                        state.generate(app: app)
                     }
                 }
                 .padding(10)
@@ -1268,7 +1336,7 @@ private struct AIAssistantPanel: View {
             .padding(.horizontal, 16)
             .padding(.top, 16)
 
-            if let err = errorMessage {
+            if let err = state.errorMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(STT.rose)
@@ -1283,7 +1351,7 @@ private struct AIAssistantPanel: View {
                 .padding(.horizontal, 16)
             }
 
-            if let result = aiResult {
+            if let result = state.aiResult {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Suggested Command:")
@@ -1394,70 +1462,6 @@ private struct AIAssistantPanel: View {
             .padding(.vertical, 2)
             .background(STT.emerald.opacity(0.15))
             .clipShape(RoundedRectangle(cornerRadius: 4))
-        }
-    }
-
-    private func generateFromPrompt() {
-        guard !userPrompt.isEmpty else { return }
-        errorMessage = nil
-        
-        if app.hasGeminiApiKey {
-            isGenerating = true
-            Task {
-                do {
-                    let result = try await GeminiService.shared.generateTerminalCommand(
-                        userPrompt: userPrompt,
-                        osInfo: "Linux / macOS server",
-                        apiKey: app.geminiApiKey
-                    )
-                    await MainActor.run {
-                        self.aiResult = result
-                        self.isGenerating = false
-                    }
-                } catch {
-                    await MainActor.run {
-                        self.errorMessage = error.localizedDescription
-                        self.isGenerating = false
-                    }
-                }
-            }
-        } else {
-            // Fallback offline heuristic matching if no key is supplied
-            let p = userPrompt.lowercased()
-            let cmd: String
-            let exp: String
-            let risk: String
-            
-            if p.contains("log") && p.contains("large") {
-                cmd = "find /var/log -type f -name \"*.log\" -size +50M -exec ls -lh {} \\; | sort -k 5 -hr"
-                exp = "Finds log files larger than 50MB and sorts them by size."
-                risk = "safe"
-            } else if p.contains("port") || p.contains("listen") {
-                cmd = "ss -tulpn | grep LISTEN"
-                exp = "Lists all listening TCP/UDP ports and assigned process PIDs."
-                risk = "safe"
-            } else if p.contains("disk") || p.contains("space") {
-                cmd = "df -h && du -sh /* 2>/dev/null | sort -hr | head -n 10"
-                exp = "Displays disk usage overview and top consumed root directories."
-                risk = "safe"
-            } else if p.contains("process") || p.contains("cpu") {
-                cmd = "ps aux --sort=-%cpu | head -n 15"
-                exp = "Lists top 15 CPU consuming processes."
-                risk = "safe"
-            } else if p.contains("memory") || p.contains("ram") {
-                cmd = "ps aux --sort=-%mem | head -n 15"
-                exp = "Lists top 15 memory consuming processes."
-                risk = "safe"
-            } else if p.contains("kill") {
-                cmd = "pkill -9 -f <process_name>"
-                exp = "Sends SIGKILL signal to matching processes."
-                risk = "destructive"
-            } else {
-                cmd = "grep -rnw '/var/log/' -e '\(userPrompt)' 2>/dev/null"
-                exp = "Searches for matching text pattern in log directory."
-                risk = "safe"
-            }
-            aiResult = GeminiTerminalCommandResponse(command: cmd, explanation: exp, riskLevel: risk)
         }
     }
 }

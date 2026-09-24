@@ -437,6 +437,8 @@ struct STTModal<Content: View>: View {
     var subtitle: String = ""
     var width: CGFloat = 640
     var height: CGFloat = 520
+    var closeTooltip: String = "Close"
+    var onMinimize: (() -> Void)? = nil
     var onClose: () -> Void
     @ViewBuilder var content: () -> Content
     @State private var backdropArmed = false
@@ -462,6 +464,18 @@ struct STTModal<Content: View>: View {
                         }
                     }
                     Spacer()
+                    if let onMinimize {
+                        Button(action: onMinimize) {
+                            Image(systemName: "minus")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(STT.zinc400)
+                                .frame(width: 28, height: 28)
+                                .background(STT.zinc800)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Minimize to floating window")
+                    }
                     Button(action: onClose) {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .bold))
@@ -472,7 +486,7 @@ struct STTModal<Content: View>: View {
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(.cancelAction)
-                    .help("Close")
+                    .help(closeTooltip)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)

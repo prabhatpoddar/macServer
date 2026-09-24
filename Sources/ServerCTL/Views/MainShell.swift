@@ -4,29 +4,78 @@ struct MainShell: View {
     @EnvironmentObject var app: AppState
 
     var body: some View {
-        VStack(spacing: 0) {
-            UnifiedTopStatusStrip()
-            HStack(spacing: 0) {
-                SidebarView()
-                Group {
-                    switch app.page {
-                    case .dashboard: DashboardView()
-                    case .files: FilesView()
-                    case .projects: ProjectsView()
-                    case .pm2: PM2View()
-                    case .benchmark: BenchmarkView()
-                    case .docker: DockerView()
-                    case .mongo: MongoView()
-                    case .nginx: NginxView()
-                    case .terminal: TerminalScreen()
-                    case .settings: SettingsView()
+        ZStack {
+            VStack(spacing: 0) {
+                UnifiedTopStatusStrip()
+                HStack(spacing: 0) {
+                    SidebarView()
+                    Group {
+                        switch app.page {
+                        case .dashboard: DashboardView()
+                        case .files: FilesView()
+                        case .projects: ProjectsView()
+                        case .pm2: PM2View()
+                        case .benchmark: BenchmarkView()
+                        case .docker: DockerView()
+                        case .mongo: MongoView()
+                        case .nginx: NginxView()
+                        case .terminal: TerminalScreen()
+                        case .settings: SettingsView()
+                        }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(STT.bg)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(STT.bg)
+            }
+            .background(STT.bg)
+
+            // Global floating background terminal buttons dock
+            FloatingTerminalJobDock()
+                .zIndex(80)
+
+            // Global foreground terminal modal when focused
+            if let job = app.terminalJobs.focusedJob {
+                STTModal(
+                    title: job.title,
+                    subtitle: job.project,
+                    width: 860,
+                    height: 560,
+                    closeTooltip: "Minimize to floating window (keeps running)",
+                    onMinimize: {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            app.terminalJobs.minimize(job)
+                        }
+                    },
+                    onClose: {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            app.terminalJobs.minimize(job)
+                        }
+                    }
+                ) {
+                    JobTerminalPane(
+                        controller: job.logs,
+                        projectPath: job.projectPath,
+                        projectName: job.project,
+                        pm2Target: job.pm2Target,
+                        onCancel: {
+                            app.terminalJobs.cancel(job)
+                        },
+                        onDismiss: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                app.terminalJobs.dismiss(job)
+                            }
+                        },
+                        onMinimize: {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                app.terminalJobs.minimize(job)
+                            }
+                        }
+                    )
+                    .padding(12)
+                }
+                .zIndex(90)
             }
         }
-        .background(STT.bg)
     }
 }
 
