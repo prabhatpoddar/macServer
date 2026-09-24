@@ -99,6 +99,13 @@ final class BackgroundTerminalJob: ObservableObject, Identifiable {
                 }
             }
             .store(in: &cancellables)
+        // Forward controller changes
+        controller.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
 
     var isRunning: Bool {
@@ -161,9 +168,18 @@ final class TerminalJobCenter: ObservableObject {
     @Published var jobs: [BackgroundTerminalJob] = []
     @Published var focusedJobID: UUID? = nil
 
+    private var jobCancellables = [UUID: AnyCancellable]()
     var onNotify: ((_ message: String, _ isError: Bool, _ project: String) -> Void)?
 
     init() {}
+
+    private func observe(job: BackgroundTerminalJob) {
+        jobCancellables[job.id] = job.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+    }
 
     var focusedJob: BackgroundTerminalJob? {
         guard let id = focusedJobID else { return nil }
@@ -191,6 +207,7 @@ final class TerminalJobCenter: ObservableObject {
         kind: String = "job",
         command: String
     ) -> BackgroundTerminalJob {
+        objectWillChange.send()
         let job = BackgroundTerminalJob(
             title: title,
             project: project,
@@ -199,12 +216,14 @@ final class TerminalJobCenter: ObservableObject {
             kind: kind,
             command: command
         )
+        observe(job: job)
         jobs.append(job)
         focusedJobID = job.id
         job.isMinimized = false
 
         job.start(session: session) { [weak self] finishedJob in
             guard let self else { return }
+            self.objectWillChange.send()
             if finishedJob.isSuccess {
                 self.onNotify?("\(finishedJob.title) finished for \(finishedJob.project)", false, finishedJob.project)
             } else if finishedJob.isFailed {
@@ -217,6 +236,7 @@ final class TerminalJobCenter: ObservableObject {
     }
 
     func minimize(_ job: BackgroundTerminalJob) {
+        objectWillChange.send()
         job.isMinimized = true
         if focusedJobID == job.id {
             focusedJobID = nil
@@ -224,14 +244,17 @@ final class TerminalJobCenter: ObservableObject {
     }
 
     func restore(_ job: BackgroundTerminalJob) {
+        objectWillChange.send()
         job.isMinimized = false
         focusedJobID = job.id
     }
 
     func dismiss(_ job: BackgroundTerminalJob) {
+        objectWillChange.send()
         if job.isRunning {
             job.cancel()
         }
+        jobCancellables.removeValue(forKey: job.id)
         jobs.removeAll { $0.id == job.id }
         if focusedJobID == job.id {
             focusedJobID = nil
@@ -239,6 +262,7 @@ final class TerminalJobCenter: ObservableObject {
     }
 
     func cancel(_ job: BackgroundTerminalJob) {
+        objectWillChange.send()
         job.cancel()
     }
 
@@ -247,9 +271,11 @@ final class TerminalJobCenter: ObservableObject {
     }
 
     func clear() {
+        objectWillChange.send()
         for job in jobs where job.isRunning {
             job.cancel()
         }
+        jobCancellables.removeAll()
         jobs.removeAll()
         focusedJobID = nil
     }
@@ -258,18 +284,18 @@ final class TerminalJobCenter: ObservableObject {
 // MARK: - Floating Terminal Job Dock & Button
 
 struct FloatingTerminalJobDock: View {
-    @EnvironmentObject var app: AppState
+    @EnvironmentObject var terminalJobs: TerminalJobCenter
 
     init() {}
 
     var body: some View {
-        let minimized = app.terminalJobs.minimizedJobs
+        let minimized = terminalJobs.minimizedJobs
         if !minimized.isEmpty {
             VStack(alignment: .trailing, spacing: 8) {
                 if minimized.count > 1 {
                     HStack(spacing: 8) {
                         Circle()
-                            .fill(app.terminalJobs.hasRunning ? STT.cyan : STT.zinc500)
+                            .fill(terminalJobs.hasRunning ? STT.cyan : STT.zinc500)
                             .frame(width: 6, height: 6)
                         Text("\(minimized.count) active tasks")
                             .font(STT.monoXs)
@@ -278,14 +304,13 @@ struct FloatingTerminalJobDock: View {
                         Button("Dismiss All") {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 for job in minimized {
-                                    app.terminalJobs.dismiss(job)
+                                    terminalJobs.dismiss(job)
                                 }
                             }
                         }
                         .buttonStyle(.plain)
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc400)
-                        .onHover { if $0 { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -299,12 +324,12 @@ struct FloatingTerminalJobDock: View {
                         job: job,
                         onRestore: {
                             withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                app.terminalJobs.restore(job)
+                                terminalJobs.restore(job)
                             }
                         },
                         onDismiss: {
                             withAnimation(.easeInOut(duration: 0.2)) {
-                                app.terminalJobs.dismiss(job)
+                                terminalJobs.dismiss(job)
                             }
                         }
                     )
@@ -344,92 +369,97 @@ struct FloatingJobPill: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            // Status Icon: Spinner when running, Green checkmark when success, Red danger icon when failed
-            ZStack {
-                if job.isRunning {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(STT.cyan)
-                } else if job.isSuccess {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(STT.emerald)
-                        .shadow(color: STT.emerald.opacity(0.8), radius: 4)
-                } else if job.isFailed {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(STT.red)
-                        .shadow(color: STT.red.opacity(0.8), radius: 5)
-                } else {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(STT.zinc500)
-                }
-            }
-            .frame(width: 24, height: 24)
-
-            // Middle info: Project name, job title, streaming status
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(job.project)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(STT.zinc100)
-                        .lineLimit(1)
-
-                    Text(job.kind.uppercased())
-                        .font(STT.monoXs)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(STT.zinc800)
-                        .foregroundStyle(STT.zinc400)
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                }
-
-                HStack(spacing: 4) {
-                    if job.isRunning {
-                        Text(job.logs.lines.isEmpty ? "Running…" : "\(job.logs.lines.count) lines")
-                            .font(.system(size: 11))
-                            .foregroundStyle(STT.cyan)
-                    } else if job.isSuccess {
-                        Text("Succeeded · \(job.title)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(STT.emerald)
-                            .lineLimit(1)
-                    } else if job.isFailed {
-                        Text(job.logs.error ?? "Failed (exit \(job.logs.exitCode ?? 1))")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(STT.red)
-                            .lineLimit(1)
-                    } else {
-                        Text("Cancelled")
-                            .font(.system(size: 11))
-                            .foregroundStyle(STT.zinc400)
+        HStack(spacing: 8) {
+            // Main clickable restore area
+            Button(action: onRestore) {
+                HStack(spacing: 10) {
+                    // Status Icon: Spinner when running, Green checkmark when success, Red danger icon when failed
+                    ZStack {
+                        if job.isRunning {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(STT.cyan)
+                        } else if job.isSuccess {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(STT.emerald)
+                                .shadow(color: STT.emerald.opacity(0.8), radius: 4)
+                        } else if job.isFailed {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(STT.red)
+                                .shadow(color: STT.red.opacity(0.8), radius: 5)
+                        } else {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(STT.zinc500)
+                        }
                     }
+                    .frame(width: 24, height: 24)
+
+                    // Middle info: Project name, job title, streaming status
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(job.project)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(STT.zinc100)
+                                .lineLimit(1)
+
+                            Text(job.kind.uppercased())
+                                .font(STT.monoXs)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(STT.zinc800)
+                                .foregroundStyle(STT.zinc400)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                        }
+
+                        HStack(spacing: 4) {
+                            if job.isRunning {
+                                Text(job.logs.lines.isEmpty ? "Running…" : "\(job.logs.lines.count) lines")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(STT.cyan)
+                            } else if job.isSuccess {
+                                Text("Succeeded · \(job.title)")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(STT.emerald)
+                                    .lineLimit(1)
+                            } else if job.isFailed {
+                                Text(job.logs.error ?? "Failed (exit \(job.logs.exitCode ?? 1))")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(STT.red)
+                                    .lineLimit(1)
+                            } else {
+                                Text("Cancelled")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(STT.zinc400)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    // Expand icon
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(isHovered ? STT.cyan : STT.zinc400)
+                        .padding(4)
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            Spacer(minLength: 4)
-
-            // Expand / Re-open action button
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(isHovered ? STT.cyan : STT.zinc400)
-                    .padding(4)
-
-                // Dismiss 'x' button
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(STT.zinc400)
-                        .frame(width: 20, height: 20)
-                        .background(STT.zinc800)
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Dismiss floating task")
+            // Dismiss 'x' button
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(STT.zinc400)
+                    .frame(width: 20, height: 20)
+                    .background(STT.zinc800)
+                    .clipShape(Circle())
             }
+            .buttonStyle(.plain)
+            .help("Dismiss floating task")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -447,18 +477,8 @@ struct FloatingJobPill: View {
         .shadow(color: statusGlowColor, radius: 8, x: 0, y: 2)
         .scaleEffect(isHovered ? 1.02 : 1.0)
         .animation(.easeInOut(duration: 0.15), value: isHovered)
-        .contentShape(RoundedRectangle(cornerRadius: 10))
-        .onTapGesture {
-            onRestore()
-        }
-        .onHover { hovering in
-            isHovered = hovering
-            if hovering {
-                NSCursor.pointingHand.push()
-            } else {
-                NSCursor.pop()
-            }
-        }
+        .onHover { isHovered = $0 }
         .help("Click to restore terminal window")
     }
 }
+

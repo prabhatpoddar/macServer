@@ -172,6 +172,7 @@ final class AppState: ObservableObject {
     let session = SSHSession()
     let dockerTasks = DockerTaskCenter()
     let terminalJobs = TerminalJobCenter()
+    private var cancellables = Set<AnyCancellable>()
     private var toastTask: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
 
@@ -278,6 +279,20 @@ final class AppState: ObservableObject {
                 identifierKey: "terminalJob-\(project)"
             )
         }
+
+        terminalJobs.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        dockerTasks.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
 
     func connect() async {

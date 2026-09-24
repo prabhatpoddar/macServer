@@ -96,6 +96,7 @@ struct RootView: View {
                 MainShell()
                     .environment(\.isRootTheme, app.sudoActive)
                     .environmentObject(app.dockerTasks)
+                    .environmentObject(app.terminalJobs)
             } else {
                 ConnectView()
             }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MainShell: View {
     @EnvironmentObject var app: AppState
+    @EnvironmentObject var terminalJobs: TerminalJobCenter
 
     var body: some View {
         ZStack {
@@ -35,7 +36,7 @@ struct MainShell: View {
             }
 
             // Global foreground terminal modal when focused
-            if let job = app.terminalJobs.focusedJob {
+            if let job = terminalJobs.focusedJob {
                 STTModal(
                     title: job.title,
                     subtitle: job.project,
@@ -44,7 +45,7 @@ struct MainShell: View {
                     closeTooltip: "Minimize to floating window (keeps running)",
                     onClose: {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                            app.terminalJobs.minimize(job)
+                            terminalJobs.minimize(job)
                         }
                     }
                 ) {
@@ -54,11 +55,11 @@ struct MainShell: View {
                         projectName: job.project,
                         pm2Target: job.pm2Target,
                         onCancel: {
-                            app.terminalJobs.cancel(job)
+                            terminalJobs.cancel(job)
                         },
                         onDismiss: {
                             withAnimation(.easeInOut(duration: 0.2)) {
-                                app.terminalJobs.dismiss(job)
+                                terminalJobs.dismiss(job)
                             }
                         }
                     )

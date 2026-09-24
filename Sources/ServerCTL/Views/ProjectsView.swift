@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ProjectsView: View {
     @EnvironmentObject var app: AppState
+    @EnvironmentObject var terminalJobs: TerminalJobCenter
     @StateObject private var pm2Logs = LogStreamController()
     @State private var showPm2Logs = false
     @State private var pm2LogTarget = ""
@@ -224,7 +225,7 @@ struct ProjectsView: View {
                 Text("Permanently removes \(entry.path) on the server, including files and git history. This cannot be undone.")
             }
         }
-        .onChange(of: app.terminalJobs.runningCount) { oldCount, newCount in
+        .onChange(of: terminalJobs.runningCount) { oldCount, newCount in
             if newCount < oldCount {
                 busy = nil
                 Task { await load() }
@@ -462,7 +463,7 @@ struct ProjectsView: View {
                 } else {
                     ProjectCardView(
                         entry: entry,
-                        busy: busy ?? (app.terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-busy" : nil),
+                        busy: busy ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-busy" : nil),
                         onSelect: {
                             openInTerminal = false
                             selected = entry
@@ -510,7 +511,7 @@ struct ProjectsView: View {
                 } else {
                     ProjectListRowView(
                         entry: entry,
-                        busy: busy ?? (app.terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-busy" : nil),
+                        busy: busy ?? (terminalJobs.isBusy(project: entry.name) ? "\(entry.id)-busy" : nil),
                         onSelect: {
                             openInTerminal = false
                             selected = entry
@@ -628,7 +629,7 @@ struct ProjectsView: View {
     private func startCommand(title: String, project: String, projectPath: String? = nil, kind: ProjectJob.Kind, command: String, pm2Target: String? = nil) {
         let resolvedPath = projectPath ?? selected?.path ?? cloneParent
         let resolvedPm2 = pm2Target ?? selected?.pm2Target ?? selected?.pm2Name ?? entries.first(where: { $0.name == project })?.pm2Target ?? entries.first(where: { $0.name == project })?.pm2Name
-        _ = app.terminalJobs.start(
+        _ = terminalJobs.start(
             session: app.session,
             title: title,
             project: project,

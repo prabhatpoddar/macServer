@@ -43,6 +43,7 @@ struct STTButton: View {
             .background(bg)
             .overlay(RoundedRectangle(cornerRadius: 4).stroke(border, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 4))
+            .contentShape(RoundedRectangle(cornerRadius: 4))
         }
         .buttonStyle(.plain)
         .disabled(!enabled || loading)
