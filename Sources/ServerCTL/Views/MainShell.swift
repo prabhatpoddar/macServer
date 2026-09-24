@@ -28,24 +28,20 @@ struct MainShell: View {
                 }
             }
             .background(STT.bg)
-
-            // Global floating background terminal buttons dock
-            FloatingTerminalJobDock()
-                .zIndex(80)
+            .overlay(alignment: .bottomTrailing) {
+                FloatingTerminalJobDock()
+                    .padding(.trailing, 20)
+                    .padding(.bottom, 20)
+            }
 
             // Global foreground terminal modal when focused
             if let job = app.terminalJobs.focusedJob {
                 STTModal(
                     title: job.title,
                     subtitle: job.project,
-                    width: 860,
-                    height: 560,
+                    width: 880,
+                    height: 580,
                     closeTooltip: "Minimize to floating window (keeps running)",
-                    onMinimize: {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                            app.terminalJobs.minimize(job)
-                        }
-                    },
                     onClose: {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                             app.terminalJobs.minimize(job)
@@ -64,16 +60,11 @@ struct MainShell: View {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 app.terminalJobs.dismiss(job)
                             }
-                        },
-                        onMinimize: {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                app.terminalJobs.minimize(job)
-                            }
                         }
                     )
                     .padding(12)
                 }
-                .zIndex(90)
+                .zIndex(100)
             }
         }
     }

@@ -442,51 +442,45 @@ struct STTModal<Content: View>: View {
     var onClose: () -> Void
     @ViewBuilder var content: () -> Content
     @State private var backdropArmed = false
+    @State private var isCloseHovered = false
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.55)
+            Color.black.opacity(0.6)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .allowsHitTesting(backdropArmed)
-                .onTapGesture(perform: onClose)
+                .onTapGesture {
+                    if backdropArmed {
+                        onClose()
+                    }
+                }
 
             VStack(spacing: 0) {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(STT.zinc100)
                         if !subtitle.isEmpty {
                             Text(subtitle)
-                                .font(.system(size: 11))
-                                .foregroundStyle(STT.zinc500)
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc400)
                         }
                     }
                     Spacer()
-                    if let onMinimize {
-                        Button(action: onMinimize) {
-                            Image(systemName: "minus")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(STT.zinc400)
-                                .frame(width: 28, height: 28)
-                                .background(STT.zinc800)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Minimize to floating window")
-                    }
                     Button(action: onClose) {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(STT.zinc400)
+                            .foregroundStyle(isCloseHovered ? STT.zinc100 : STT.zinc400)
                             .frame(width: 28, height: 28)
-                            .background(STT.zinc800)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .background(isCloseHovered ? STT.zinc700 : STT.zinc800)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(.cancelAction)
                     .help(closeTooltip)
+                    .onHover { isCloseHovered = $0 }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -499,12 +493,10 @@ struct STTModal<Content: View>: View {
             .background(STT.card)
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(STT.border, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 10))
-            .shadow(color: .black.opacity(0.45), radius: 24, y: 8)
-            .contentShape(Rectangle())
-            .onTapGesture {}
+            .shadow(color: .black.opacity(0.55), radius: 28, y: 10)
         }
         .onAppear {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 backdropArmed = true
             }
         }

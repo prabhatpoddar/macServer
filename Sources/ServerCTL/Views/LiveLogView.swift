@@ -145,7 +145,7 @@ final class LogStreamController: ObservableObject {
             let inbox = self.inbox
             handle = try session.startStream(command, onLine: { [weak self] line, isErr in
                 if inbox.enqueue(line, isErr: isErr) {
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
                         guard let self, self.generation == gen else { return }
                         self.flush()
                     }
@@ -189,7 +189,7 @@ final class LogStreamController: ObservableObject {
             let inbox = self.inbox
             handle = try session.startStream(fullCmd, onLine: { [weak self] line, isErr in
                 if inbox.enqueue(line, isErr: isErr) {
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
                         guard let self, self.generation == gen else { return }
                         self.flush()
                     }
@@ -506,7 +506,7 @@ struct LiveLogPane: View {
                         .foregroundStyle(STT.zinc600)
                 }
                 Spacer()
-                if !sources.isEmpty {
+                if sources.count > 1 {
                     Picker("Source", selection: $selected) {
                         ForEach(sources) { src in
                             Text(src.label).tag(src.id)
@@ -514,6 +514,20 @@ struct LiveLogPane: View {
                     }
                     .pickerStyle(.menu)
                     .frame(maxWidth: 220)
+                } else if let only = sources.first {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 9))
+                            .foregroundStyle(STT.emerald)
+                        Text("pm2: \(only.label)")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.emerald)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(STT.emerald.opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
                 STTButton(
                     title: controller.running ? "Pause" : "Resume",
@@ -666,8 +680,8 @@ struct JobTerminalPane: View {
     var onMinimize: (() -> Void)? = nil
 
     enum ResolutionMode: String, CaseIterable, Identifiable {
-        case manual = "Terminal 💻"
-        case pm2Logs = "PM2 Logs 📋"
+        case manual = "Terminal"
+        case pm2Logs = "PM2 Logs"
         case ai = "Solve with AI ✨"
         var id: String { rawValue }
     }
@@ -776,24 +790,31 @@ struct JobTerminalPane: View {
                     .fill(statusColor)
                     .frame(width: 8, height: 8)
                     .shadow(color: (resolutionMode == .pm2Logs ? pm2LogsController.running : controller.running) ? statusColor.opacity(0.85) : .clear, radius: 4)
+
                 Text(statusText.uppercased())
                     .font(STT.monoXs)
+                    .fontWeight(.bold)
                     .tracking(0.8)
                     .foregroundStyle(statusColor)
 
-                Text("\(currentLinesCount) lines")
+                Text("·")
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc600)
 
+                Text("\(currentLinesCount) lines")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc500)
+
                 Spacer()
 
-                Picker("Mode", selection: $resolutionMode) {
+                Picker("", selection: $resolutionMode) {
                     ForEach(availableModes) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: availableModes.count >= 3 ? 340 : 250)
+                .labelsHidden()
+                .frame(width: availableModes.count >= 3 ? 310 : 210)
                 .onChange(of: resolutionMode) { _, newMode in
                     if newMode == .pm2Logs, let target = resolvedPm2Target {
                         selectedLogTarget = target
@@ -810,8 +831,9 @@ struct JobTerminalPane: View {
                         .foregroundStyle(STT.zinc400)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
+            .background(STT.zinc950)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
             // Content Area
@@ -830,54 +852,73 @@ struct JobTerminalPane: View {
             }
 
             // Footer Bar
-            HStack(spacing: 8) {
-                if resolutionMode == .pm2Logs {
-                    STTButton(title: copyFeedbackPm2 ? "Copied!" : "Copy PM2 log", symbol: copyFeedbackPm2 ? "checkmark" : "doc.on.doc", kind: .ghost, enabled: !pm2LogsController.lines.isEmpty) {
-                        copyPm2Log()
+            HStack(spacing: 12) {
+                // Left: Status details & summary
+                HStack(spacing: 8) {
+                    if controller.running {
+                        ProgressView().controlSize(.small)
+                        Text("Task running…")
+                            .font(STT.monoSm)
+                            .foregroundStyle(STT.amber)
+                    } else if resolutionMode == .pm2Logs {
+                        Circle()
+                            .fill(pm2LogsController.running ? STT.emerald : STT.zinc500)
+                            .frame(width: 7, height: 7)
+                        Text(pm2LogsController.running ? "Streaming PM2 logs" : "PM2 logs paused")
+                            .font(STT.monoSm)
+                            .foregroundStyle(pm2LogsController.running ? STT.emerald : STT.zinc400)
+                    } else if controller.exitCode == 0 && !hasExecutedManual {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(STT.emerald)
+                        Text("Completed successfully")
+                            .font(STT.monoSm)
+                            .foregroundStyle(STT.emerald)
+                    } else if let code = controller.exitCode, code != 0 {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(STT.red)
+                        Text(code == 79 ? "Merge conflict detected" : "Failed with exit code \(code)")
+                            .font(STT.monoSm)
+                            .foregroundStyle(STT.red)
+                    } else {
+                        Text("Press Esc or ✕ to minimize")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc500)
                     }
-                    STTButton(title: "Deploy Output", symbol: "terminal", kind: .ghost) {
-                        resolutionMode = .manual
-                    }
-                } else {
-                    STTButton(title: copyFeedbackTerminal ? "Copied!" : "Copy log", symbol: copyFeedbackTerminal ? "checkmark" : "doc.on.doc", kind: .ghost, enabled: !controller.lines.isEmpty) {
-                        copyLog()
-                    }
-                    if let target = resolvedPm2Target {
-                        STTButton(title: "PM2 Logs", symbol: "waveform.path.ecg", kind: .ghost) {
-                            resolutionMode = .pm2Logs
-                            selectedLogTarget = target
-                            startPm2Logs(target: target)
-                        }
-                    }
-                }
-
-                STTButton(title: "Redeploy", symbol: "bolt.fill", kind: .primary, enabled: !controller.running) {
-                    redeployCurrentProject()
-                }
-
-                if let onMinimize {
-                    STTButton(title: "Minimize", symbol: "arrow.down.right.and.arrow.up.left", kind: .ghost, action: onMinimize)
-                }
-
-                if let onDismiss {
-                    STTButton(title: "Dismiss", symbol: "xmark", kind: .ghost, action: onDismiss)
                 }
 
                 Spacer()
 
-                if resolutionMode == .pm2Logs {
-                    Badge(text: "Live PM2 Logs", kind: .success)
-                } else if controller.running {
-                    STTButton(title: "Cancel", symbol: "stop.fill", kind: .destructive, action: onCancel)
-                } else if controller.exitCode == 0 && !hasExecutedManual {
-                    Badge(text: "Done", kind: .success)
-                } else if controller.exitCode == 79 {
-                    Badge(text: "Merge Conflict", kind: .warning)
-                } else if controller.exitCode != nil {
-                    Badge(text: "Build Failed", kind: .error)
+                // Right: Essential actions only
+                HStack(spacing: 8) {
+                    if controller.running {
+                        STTButton(title: "Cancel", symbol: "stop.fill", kind: .destructive, action: onCancel)
+                    } else {
+                        if resolutionMode == .manual {
+                            STTButton(
+                                title: copyFeedbackTerminal ? "Copied!" : "Copy log",
+                                symbol: copyFeedbackTerminal ? "checkmark" : "doc.on.doc",
+                                kind: .ghost,
+                                enabled: !controller.lines.isEmpty
+                            ) {
+                                copyLog()
+                            }
+                        }
+
+                        STTButton(title: "Redeploy", symbol: "bolt.fill", kind: .primary) {
+                            redeployCurrentProject()
+                        }
+
+                        if let onDismiss {
+                            STTButton(title: "Dismiss", symbol: "xmark", kind: .ghost, action: onDismiss)
+                        }
+                    }
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(STT.zinc950)
             .overlay(alignment: .top) { STT.border.frame(height: 1) }
         }
         .background(STT.zinc900)
@@ -931,62 +972,13 @@ struct JobTerminalPane: View {
     }
 
     private func pm2LogsView(target: String) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("Stream:").font(STT.monoXs).foregroundStyle(STT.zinc400)
-                Button("All Logs") {
-                    pm2LogMode = "all"
-                    startPm2Logs(target: target)
-                }
-                .buttonStyle(.plain)
-                .font(STT.monoXs)
-                .foregroundStyle(pm2LogMode == "all" ? STT.cyan : STT.zinc400)
-
-                Button("Error (--err)") {
-                    pm2LogMode = "err"
-                    startPm2Logs(target: target)
-                }
-                .buttonStyle(.plain)
-                .font(STT.monoXs)
-                .foregroundStyle(pm2LogMode == "err" ? STT.cyan : STT.zinc400)
-
-                Button("Output (--out)") {
-                    pm2LogMode = "out"
-                    startPm2Logs(target: target)
-                }
-                .buttonStyle(.plain)
-                .font(STT.monoXs)
-                .foregroundStyle(pm2LogMode == "out" ? STT.cyan : STT.zinc400)
-
-                Spacer()
-
-                HStack(spacing: 4) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 10))
-                        .foregroundStyle(STT.emerald)
-                    Text("pm2: \(target)")
-                        .font(STT.monoXs)
-                        .foregroundStyle(STT.emerald)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(STT.emerald.opacity(0.12))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(STT.zinc950)
-            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
-
-            LiveLogPane(
-                controller: pm2LogsController,
-                sources: [LogSource(id: target, label: target)],
-                selected: $selectedLogTarget,
-                allowsEmptySelection: false
-            ) { _ in
-                startPm2Logs(target: target)
-            }
+        LiveLogPane(
+            controller: pm2LogsController,
+            sources: [LogSource(id: target, label: target)],
+            selected: $selectedLogTarget,
+            allowsEmptySelection: false
+        ) { _ in
+            startPm2Logs(target: target)
         }
     }
 

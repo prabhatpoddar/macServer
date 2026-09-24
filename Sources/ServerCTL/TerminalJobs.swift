@@ -259,8 +259,6 @@ final class TerminalJobCenter: ObservableObject {
 
 struct FloatingTerminalJobDock: View {
     @EnvironmentObject var app: AppState
-    @State private var dragOffset: CGSize = .zero
-    @GestureState private var activeDrag: CGSize = .zero
 
     init() {}
 
@@ -290,8 +288,8 @@ struct FloatingTerminalJobDock: View {
                         .onHover { if $0 { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.8))
+                    .padding(.vertical, 5)
+                    .background(Color(red: 18 / 255, green: 18 / 255, blue: 22 / 255).opacity(0.95))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
                 }
@@ -312,20 +310,7 @@ struct FloatingTerminalJobDock: View {
                     )
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            .padding(.trailing, 24)
-            .padding(.bottom, 24)
-            .offset(x: dragOffset.width + activeDrag.width, y: dragOffset.height + activeDrag.height)
-            .gesture(
-                DragGesture()
-                    .updating($activeDrag) { value, state, _ in
-                        state = value.translation
-                    }
-                    .onEnded { value in
-                        dragOffset.width += value.translation.width
-                        dragOffset.height += value.translation.height
-                    }
-            )
+            .frame(width: 320)
             .transition(.move(edge: .trailing).combined(with: .opacity))
         }
     }
