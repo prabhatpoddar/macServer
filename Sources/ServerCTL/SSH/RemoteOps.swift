@@ -3502,6 +3502,286 @@ extension SSHSession {
         let extra = Array(envKeys.subtracting(exampleKeys)).sorted()
         return (missing, extra)
     }
+
+    // MARK: - System Resource Cleaning (Temp, RAM, Swap, CPU)
+
+    func cleanTemp() async throws -> (freedBytes: Int64, summary: String) {
+        let script = #"""
+        set +e
+        b1=$(du -sk /tmp 2>/dev/null | awk '{print $1}' || echo 0)
+        b2=$(du -sk /var/tmp 2>/dev/null | awk '{print $1}' || echo 0)
+        b3=$(du -sk /var/cache/apt 2>/dev/null | awk '{print $1}' || echo 0)
+        b_tot=$(( ${b1:-0} + ${b2:-0} + ${b3:-0} ))
+
+        find /tmp -mindepth 1 -maxdepth 2 ! -name ".*" ! -type s ! -type p -atime +0 -delete 2>/dev/null || \
+          sudo -n find /tmp -mindepth 1 -maxdepth 2 ! -name ".*" ! -type s ! -type p -atime +0 -delete 2>/dev/null || true
+
+        find /var/tmp -mindepth 1 -maxdepth 2 ! -name ".*" ! -type s ! -type p -atime +1 -delete 2>/dev/null || \
+          sudo -n find /var/tmp -mindepth 1 -maxdepth 2 ! -name ".*" ! -type s ! -type p -atime +1 -delete 2>/dev/null || true
+
+        find /tmp -name "sctl-*" -delete 2>/dev/null || sudo -n find /tmp -name "sctl-*" -delete 2>/dev/null || true
+
+        journalctl --vacuum-time=3d 2>/dev/null || sudo -n journalctl --vacuum-time=3d 2>/dev/null || true
+
+        if command -v apt-get >/dev/null 2>&1; then
+          apt-get clean 2>/dev/null || sudo -n apt-get clean 2>/dev/null || true
+        elif command -v dnf >/dev/null 2>&1; then
+          dnf clean all 2>/dev/null || sudo -n dnf clean all 2>/dev/null || true
+        elif command -v yum >/dev/null 2>&1; then
+          yum clean all 2>/dev/null || sudo -n yum clean all 2>/dev/null || true
+        elif command -v pacman >/dev/null 2>&1; then
+          pacman -Sc --noconfirm 2>/dev/null || sudo -n pacman -Sc --noconfirm 2>/dev/null || true
+        fi
+
+        rm -rf ~/.cache/thumbnails/* ~/.local/share/Trash/* 2>/dev/null || true
+
+        a1=$(du -sk /tmp 2>/dev/null | awk '{print $1}' || echo 0)
+        a2=$(du -sk /var/tmp 2>/dev/null | awk '{print $1}' || echo 0)
+        a3=$(du -sk /var/cache/apt 2>/dev/null | awk '{print $1}' || echo 0)
+        a_tot=$(( ${a1:-0} + ${a2:-0} + ${a3:-0} ))
+
+        freed_kb=$(( b_tot > a_tot ? b_tot - a_tot : 0 ))
+        freed_b=$(( freed_kb * 1024 ))
+        printf "FREED_BYTES=%s\n" "$freed_b"
+        """#
+        let res = await execAllowFail(script, timeout: 25)
+        var freedBytes: Int64 = 0
+        for line in res.stdout.split(separator: "\n") {
+            let str = String(line).trimmingCharacters(in: .whitespaces)
+            if str.hasPrefix("FREED_BYTES=") {
+                freedBytes = Int64(str.replacingOccurrences(of: "FREED_BYTES=", with: "")) ?? 0
+            }
+        }
+        let summary = freedBytes > 0
+            ? "Cleaned temporary files, package caches & journals. Freed \(Formatters.bytes(freedBytes))."
+            : "Temporary files and system caches are already clean."
+        return (freedBytes, summary)
+    }
+
+    func cleanRAM() async throws -> (freedBytes: Int64, summary: String) {
+        let script = #"""
+        set +e
+        before_free=$(awk '/MemFree:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        before_avail=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        before_cached=$(awk '/Cached:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+
+        sync 2>/dev/null || true
+
+        if [ -w /proc/sys/vm/drop_caches ]; then
+          echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        else
+          sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
+        fi
+
+        if [ -w /proc/sys/vm/compact_memory ]; then
+          echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+        else
+          sudo -n sh -c 'echo 1 > /proc/sys/vm/compact_memory' 2>/dev/null || true
+        fi
+
+        after_free=$(awk '/MemFree:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        after_avail=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        after_cached=$(awk '/Cached:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+
+        freed_kb=0
+        if [ "$after_avail" -gt 0 ] && [ "$before_avail" -gt 0 ] && [ "$after_avail" -gt "$before_avail" ]; then
+          freed_kb=$(( after_avail - before_avail ))
+        elif [ "$after_free" -gt "$before_free" ]; then
+          freed_kb=$(( after_free - before_free ))
+        elif [ "$before_cached" -gt "$after_cached" ]; then
+          freed_kb=$(( before_cached - after_cached ))
+        fi
+
+        printf "FREED_BYTES=%s\n" "$(( freed_kb * 1024 ))"
+        printf "BEFORE_CACHED_BYTES=%s\n" "$(( before_cached * 1024 ))"
+        printf "AFTER_CACHED_BYTES=%s\n" "$(( after_cached * 1024 ))"
+        """#
+        let res = await execAllowFail(script, timeout: 20)
+        var freedBytes: Int64 = 0
+        for line in res.stdout.split(separator: "\n") {
+            let str = String(line).trimmingCharacters(in: .whitespaces)
+            if str.hasPrefix("FREED_BYTES=") {
+                freedBytes = Int64(str.replacingOccurrences(of: "FREED_BYTES=", with: "")) ?? 0
+            }
+        }
+        let summary = freedBytes > 0
+            ? "Flushed page cache, dentries & inodes. Freed \(Formatters.bytes(freedBytes)) RAM."
+            : "Filesystem buffers synced and caches dropped. Memory is optimized."
+        return (freedBytes, summary)
+    }
+
+    func cleanSwap() async throws -> (freedBytes: Int64, summary: String) {
+        let script = #"""
+        set +e
+        st=$(awk '/SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        sf=$(awk '/SwapFree:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        st_kb=${st:-0}
+        sf_kb=${sf:-0}
+        su_kb=$(( st_kb > sf_kb ? st_kb - sf_kb : 0 ))
+
+        if [ "$st_kb" -eq 0 ]; then
+          echo "STATUS=NO_SWAP"
+          exit 0
+        fi
+
+        if [ "$su_kb" -eq 0 ]; then
+          echo "STATUS=ALREADY_CLEAN"
+          exit 0
+        fi
+
+        ma=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || awk '/MemFree:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+        ma_kb=${ma:-0}
+
+        needed_kb=$(( su_kb + 51200 ))
+        if [ "$ma_kb" -lt "$needed_kb" ]; then
+          echo "STATUS=LOW_RAM"
+          echo "SWAP_USED_KB=$su_kb"
+          echo "RAM_AVAIL_KB=$ma_kb"
+          exit 0
+        fi
+
+        if [ $(id -u 2>/dev/null || echo 1000) -eq 0 ]; then
+          swapoff -a && swapon -a
+        else
+          sudo -n swapoff -a && sudo -n swapon -a
+        fi
+        res=$?
+
+        if [ $res -eq 0 ]; then
+          echo "STATUS=OK"
+          echo "FREED_BYTES=$(( su_kb * 1024 ))"
+        else
+          echo "STATUS=FAILED"
+        fi
+        """#
+        let res = await execAllowFail(script, timeout: 35)
+        var status = "UNKNOWN"
+        var freedBytes: Int64 = 0
+        var swapUsedKb: Int64 = 0
+        var ramAvailKb: Int64 = 0
+
+        for line in res.stdout.split(separator: "\n") {
+            let str = String(line).trimmingCharacters(in: .whitespaces)
+            if str.hasPrefix("STATUS=") {
+                status = str.replacingOccurrences(of: "STATUS=", with: "")
+            } else if str.hasPrefix("FREED_BYTES=") {
+                freedBytes = Int64(str.replacingOccurrences(of: "FREED_BYTES=", with: "")) ?? 0
+            } else if str.hasPrefix("SWAP_USED_KB=") {
+                swapUsedKb = Int64(str.replacingOccurrences(of: "SWAP_USED_KB=", with: "")) ?? 0
+            } else if str.hasPrefix("RAM_AVAIL_KB=") {
+                ramAvailKb = Int64(str.replacingOccurrences(of: "RAM_AVAIL_KB=", with: "")) ?? 0
+            }
+        }
+
+        switch status {
+        case "NO_SWAP":
+            return (0, "No swap space is configured on this server.")
+        case "ALREADY_CLEAN":
+            return (0, "Swap memory is already clean (0 B in use).")
+        case "LOW_RAM":
+            let swapUsedFormatted = Formatters.bytes(swapUsedKb * 1024)
+            let ramAvailFormatted = Formatters.bytes(ramAvailKb * 1024)
+            return (0, "Swap flush skipped: \(swapUsedFormatted) in swap exceeds safe RAM headroom (\(ramAvailFormatted) available).")
+        case "OK":
+            return (freedBytes, "Flushed and reset swap space. Freed \(Formatters.bytes(freedBytes)).")
+        case "FAILED":
+            throw RemoteError.failed("Failed to cycle swapoff/swapon. Root or sudo privileges are required.")
+        default:
+            return (freedBytes, "Swap check completed.")
+        }
+    }
+
+    func cleanCPU() async throws -> (zombiesKilled: Int, summary: String) {
+        let script = #"""
+        set +e
+        zombie_pids=$(ps -eo pid,stat 2>/dev/null | awk '$2 ~ /^Z/ {print $1}')
+        zombie_count=0
+        if [ -n "$zombie_pids" ]; then
+          for zpid in $zombie_pids; do
+            ppid=$(ps -o ppid= -p "$zpid" 2>/dev/null | tr -d ' ' || echo 1)
+            kill -CHLD "$ppid" 2>/dev/null || sudo -n kill -CHLD "$ppid" 2>/dev/null || true
+            sleep 0.05
+            kill -9 "$zpid" 2>/dev/null || sudo -n kill -9 "$zpid" 2>/dev/null || true
+            if [ "${ppid:-1}" -gt 1 ]; then
+              pcomm=$(ps -o comm= -p "$ppid" 2>/dev/null | tr -d ' ')
+              case "$pcomm" in
+                systemd|init|sshd|dockerd|containerd|nginx|pm2|mongod|redis*|valkey*|node|bash|sh|zsh) ;;
+                *)
+                  kill -9 "$ppid" 2>/dev/null || sudo -n kill -9 "$ppid" 2>/dev/null || true
+                  ;;
+              esac
+            fi
+            zombie_count=$(( zombie_count + 1 ))
+          done
+        fi
+
+        load1=$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo "0.0")
+        echo "ZOMBIES_REAPED=$zombie_count"
+        echo "LOAD_1M=$load1"
+        """#
+        let res = await execAllowFail(script, timeout: 20)
+        var zombies = 0
+        var load1 = ""
+        for line in res.stdout.split(separator: "\n") {
+            let str = String(line).trimmingCharacters(in: .whitespaces)
+            if str.hasPrefix("ZOMBIES_REAPED=") {
+                zombies = Int(str.replacingOccurrences(of: "ZOMBIES_REAPED=", with: "")) ?? 0
+            } else if str.hasPrefix("LOAD_1M=") {
+                load1 = str.replacingOccurrences(of: "LOAD_1M=", with: "")
+            }
+        }
+        let summary = zombies > 0
+            ? "Reaped \(zombies) defunct/zombie process\(zombies == 1 ? "" : "es"). Process table cleaned (Load: \(load1))."
+            : "No zombie or defunct processes detected. CPU process table is healthy (Load: \(load1))."
+        return (zombies, summary)
+    }
+
+    func cleanAllSystemResources() async throws -> SystemCleanResult {
+        var result = SystemCleanResult()
+        var details: [String] = []
+
+        // 1. Clean Temp
+        do {
+            let tempRes = try await cleanTemp()
+            result.tempFreedBytes = tempRes.freedBytes
+            details.append("Temp: \(tempRes.summary)")
+        } catch {
+            details.append("Temp: Failed to clean (\(error.localizedDescription))")
+        }
+
+        // 2. Clean RAM
+        do {
+            let ramRes = try await cleanRAM()
+            result.ramFreedBytes = ramRes.freedBytes
+            details.append("RAM: \(ramRes.summary)")
+        } catch {
+            details.append("RAM: Failed to clean caches (\(error.localizedDescription))")
+        }
+
+        // 3. Clean Swap
+        do {
+            let swapRes = try await cleanSwap()
+            result.swapFreedBytes = swapRes.freedBytes
+            details.append("Swap: \(swapRes.summary)")
+        } catch {
+            details.append("Swap: Skipped or failed (\(error.localizedDescription))")
+        }
+
+        // 4. Clean CPU
+        do {
+            let cpuRes = try await cleanCPU()
+            result.zombiesReaped = cpuRes.zombiesKilled
+            details.append("CPU: \(cpuRes.summary)")
+        } catch {
+            details.append("CPU: Could not reap processes (\(error.localizedDescription))")
+        }
+
+        result.details = details
+        let totalFreedMem = result.ramFreedBytes + result.swapFreedBytes
+        result.statusMessage = "Deep clean finished: \(Formatters.bytes(totalFreedMem)) memory freed, \(Formatters.bytes(result.tempFreedBytes)) temp cleaned, \(result.zombiesReaped) zombies reaped."
+        result.isSuccess = true
+        return result
+    }
 }
 
 

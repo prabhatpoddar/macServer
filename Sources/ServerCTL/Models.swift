@@ -50,6 +50,18 @@ struct ServerHealth: Equatable {
     var cpuSteal: Double = 0
 }
 
+struct SystemCleanResult: Identifiable, Equatable {
+    var id: UUID = UUID()
+    var tempFreedBytes: Int64 = 0
+    var ramFreedBytes: Int64 = 0
+    var swapFreedBytes: Int64 = 0
+    var zombiesReaped: Int = 0
+    var statusMessage: String = ""
+    var details: [String] = []
+    var isSuccess: Bool = true
+    var date: Date = Date()
+}
+
 struct PM2Process: Identifiable, Hashable {
     var id: Int
     var name: String

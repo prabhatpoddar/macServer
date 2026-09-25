@@ -16,6 +16,8 @@ struct DashboardView: View {
     @State private var isRefreshing = false
     @State private var restartingProjectId: String? = nil
     @State private var killingPid: Int? = nil
+    @State private var showCleanSheet = false
+    @State private var cleaningTarget: String? = nil
 
     var body: some View {
         ZStack {
@@ -32,10 +34,63 @@ struct DashboardView: View {
                 subtitle: app.sudoActive ? "Root session · \(app.username)" : "Welcome back, \(app.username)",
                 actions: AnyView(
                     HStack(spacing: 10) {
-                        if actionBusy {
+                        if actionBusy || app.isCleaningSystem || cleaningTarget != nil {
                             ProgressView()
                                 .controlSize(.small)
                         }
+
+                        // Clean System Menu Button
+                        Menu {
+                            Button {
+                                runDeepClean()
+                            } label: {
+                                Label("Deep Clean All (Temp, RAM, Swap, CPU)", systemImage: "wand.and.stars")
+                            }
+                            Divider()
+                            Button {
+                                runCleanTemp()
+                            } label: {
+                                Label("Clean Temp Files & Journals", systemImage: "trash")
+                            }
+                            Button {
+                                runCleanRAM()
+                            } label: {
+                                Label("Clean RAM Caches (drop_caches)", systemImage: "memorychip")
+                            }
+                            Button {
+                                runCleanSwap()
+                            } label: {
+                                Label("Clean Swap Memory", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            Button {
+                                runCleanCPU()
+                            } label: {
+                                Label("Clean CPU & Defunct Tasks", systemImage: "cpu")
+                            }
+                            Divider()
+                            Button {
+                                cleaningTarget = nil
+                                showCleanSheet = true
+                            } label: {
+                                Label("System Cleaner Panel…", systemImage: "slider.horizontal.3")
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(STT.cyan)
+                                Text("Clean System")
+                                    .font(STT.monoXs)
+                            }
+                            .foregroundStyle(STT.zinc200)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(STT.card)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .help("Clean and optimize Temp, RAM, Swap, and CPU")
 
                         // Manual Refresh Button
                         Button {
@@ -86,6 +141,14 @@ struct DashboardView: View {
 
             overviewContent
         }
+        .sheet(isPresented: $showCleanSheet) {
+            CleanSystemSheet(initialTarget: cleaningTarget) {
+                Task {
+                    await refresh()
+                }
+            }
+            .environmentObject(app)
+        }
         .task { await refresh() }
         .task {
             while !Task.isCancelled {
@@ -110,6 +173,9 @@ struct DashboardView: View {
 
                 // System Daemons & Quick Actions Bar
                 daemonsAndQuickActionsBar
+
+                // System Resource Cleaner (Temp, RAM, Swap, CPU)
+                systemResourceCleanerCard
 
                 // Server Health & System Ports
                 HStack(alignment: .top, spacing: 14) {
@@ -466,6 +532,187 @@ struct DashboardView: View {
         .help("Click to manage \(title) (or right click for options)")
     }
 
+    // MARK: - 3b. System Resource Cleaner Card
+    private var systemResourceCleanerCard: some View {
+        STTCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(STT.cyan)
+                        Text("SYSTEM RESOURCE CLEANER")
+                            .font(STT.monoXs)
+                            .tracking(1)
+                            .foregroundStyle(STT.zinc300)
+                    }
+
+                    Text("· Free RAM buffers, flush swap, purge /tmp caches & reap zombie tasks")
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc500)
+                        .lineLimit(1)
+
+                    Spacer()
+
+                    if actionBusy || app.isCleaningSystem || cleaningTarget != nil {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.trailing, 4)
+                    }
+
+                    HStack(spacing: 8) {
+                        STTButton(
+                            title: "Deep Clean All",
+                            symbol: "wand.and.stars",
+                            kind: .primary,
+                            loading: app.isCleaningSystem || cleaningTarget == "all"
+                        ) {
+                            runDeepClean()
+                        }
+
+                        STTButton(
+                            title: "Cleaner Options…",
+                            symbol: "slider.horizontal.3",
+                            kind: .normal
+                        ) {
+                            cleaningTarget = nil
+                            showCleanSheet = true
+                        }
+                    }
+                }
+
+                // 4 Interactive Cleaner Tiles
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                    // Tile 1: Temp Files
+                    cleanTile(
+                        title: "Clean Temp",
+                        category: "STORAGE & LOGS",
+                        value: "Temp Caches",
+                        detail: "/tmp, /var/tmp, journals, apt",
+                        icon: "trash.fill",
+                        tint: STT.amber,
+                        buttonLabel: "Purge Temp",
+                        isBusy: cleaningTarget == "temp"
+                    ) {
+                        runCleanTemp()
+                    }
+
+                    // Tile 2: RAM
+                    let cacheBytes = health?.ramBuffersCachedBytes ?? 0
+                    cleanTile(
+                        title: "Clean RAM",
+                        category: "MEMORY CACHE",
+                        value: cacheBytes > 0 ? "\(Formatters.bytes(cacheBytes)) Cache" : "Page Cache",
+                        detail: "Drop pagecache, dentries & inodes",
+                        icon: "memorychip",
+                        tint: STT.violet,
+                        buttonLabel: "Drop Cache",
+                        isBusy: cleaningTarget == "ram"
+                    ) {
+                        runCleanRAM()
+                    }
+
+                    // Tile 3: Swap
+                    let swapUsed = health?.swapUsedBytes ?? 0
+                    cleanTile(
+                        title: "Clean Swap",
+                        category: "VIRTUAL MEMORY",
+                        value: swapUsed > 0 ? "\(Formatters.bytes(swapUsed)) Used" : "0 B Used",
+                        detail: "Flush swapped memory to RAM",
+                        icon: "arrow.triangle.2.circlepath",
+                        tint: swapUsed > 0 ? STT.amber : STT.emerald,
+                        buttonLabel: "Flush Swap",
+                        isBusy: cleaningTarget == "swap"
+                    ) {
+                        runCleanSwap()
+                    }
+
+                    // Tile 4: CPU
+                    let zombieCount = taskSnapshot?.zombieCount ?? 0
+                    cleanTile(
+                        title: "Clean CPU",
+                        category: "PROCESS SCHEDULER",
+                        value: zombieCount > 0 ? "\(zombieCount) Defunct Tasks" : "Healthy Queue",
+                        detail: "Reap zombies & signal reapers",
+                        icon: "cpu",
+                        tint: zombieCount > 0 ? STT.red : STT.cyan,
+                        buttonLabel: "Reap CPU",
+                        isBusy: cleaningTarget == "cpu"
+                    ) {
+                        runCleanCPU()
+                    }
+                }
+            }
+        }
+    }
+
+    private func cleanTile(
+        title: String,
+        category: String,
+        value: String,
+        detail: String,
+        icon: String,
+        tint: Color,
+        buttonLabel: String,
+        isBusy: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                HStack(spacing: 5) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11))
+                        .foregroundStyle(tint)
+                    Text(category)
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(STT.zinc500)
+                }
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(STT.zinc100)
+                Text(value)
+                    .font(STT.monoXs)
+                    .foregroundStyle(tint)
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(STT.zinc500)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 2)
+
+            Button(action: action) {
+                HStack(spacing: 4) {
+                    if isBusy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    Text(buttonLabel)
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .foregroundStyle(STT.zinc200)
+                .background(STT.zinc800.opacity(0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(isBusy || actionBusy || app.isCleaningSystem)
+            .opacity((isBusy || actionBusy || app.isCleaningSystem) ? 0.6 : 1.0)
+        }
+        .padding(10)
+        .background(STT.zinc900.opacity(0.4))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border.opacity(0.6), lineWidth: 1))
+    }
+
     // MARK: - 4. Server Health Card with Area Charts
     private var serverHealthCard: some View {
         STTCard {
@@ -486,13 +733,37 @@ struct DashboardView: View {
                 if let health {
                     // CPU Section with Core Details & Performance
                     VStack(alignment: .leading, spacing: 3) {
-                        MetricBar(
-                            value: health.cpu,
-                            label: "CPU",
-                            detail: "\(health.overview.cpuCores) Cores\(health.overview.cpuMhz.isEmpty ? "" : " · \(health.overview.cpuMhz) MHz")",
-                            icon: "cpu",
-                            tint: app.accent
-                        )
+                        HStack {
+                            MetricBar(
+                                value: health.cpu,
+                                label: "CPU",
+                                detail: "\(health.overview.cpuCores) Cores\(health.overview.cpuMhz.isEmpty ? "" : " · \(health.overview.cpuMhz) MHz")",
+                                icon: "cpu",
+                                tint: app.accent
+                            )
+                            Button {
+                                runCleanCPU()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    if cleaningTarget == "cpu" {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "broom.fill").font(.system(size: 8))
+                                    }
+                                    Text("Clean CPU").font(.system(size: 9, weight: .medium, design: .monospaced))
+                                }
+                                .foregroundStyle(STT.cyan)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(STT.cyan.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.cyan.opacity(0.3), lineWidth: 0.5))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(cleaningTarget != nil || actionBusy)
+                            .help("Reap zombie and defunct process entries")
+                        }
+
                         HStack {
                             Text(health.overview.cpuModel)
                                 .font(.system(size: 10, design: .monospaced))
@@ -507,13 +778,37 @@ struct DashboardView: View {
 
                     // RAM Section with Granular Memory Breakdown
                     VStack(alignment: .leading, spacing: 3) {
-                        MetricBar(
-                            value: health.ram,
-                            label: "RAM",
-                            detail: "\(Formatters.bytes(health.ramUsedBytes)) / \(Formatters.bytes(health.ramTotalBytes))",
-                            icon: "memorychip",
-                            tint: STT.violet
-                        )
+                        HStack {
+                            MetricBar(
+                                value: health.ram,
+                                label: "RAM",
+                                detail: "\(Formatters.bytes(health.ramUsedBytes)) / \(Formatters.bytes(health.ramTotalBytes))",
+                                icon: "memorychip",
+                                tint: STT.violet
+                            )
+                            Button {
+                                runCleanRAM()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    if cleaningTarget == "ram" {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "sparkles").font(.system(size: 8))
+                                    }
+                                    Text("Clean RAM").font(.system(size: 9, weight: .medium, design: .monospaced))
+                                }
+                                .foregroundStyle(STT.violet)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(STT.violet.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.violet.opacity(0.3), lineWidth: 0.5))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(cleaningTarget != nil || actionBusy)
+                            .help("Drop pagecache, dentries & inodes via sync and drop_caches")
+                        }
+
                         HStack {
                             Text("Avail: \(Formatters.bytes(health.ramAvailableBytes))")
                                 .font(.system(size: 10, design: .monospaced))
@@ -534,13 +829,38 @@ struct DashboardView: View {
                     // Swap RAM Section
                     VStack(alignment: .leading, spacing: 3) {
                         if health.swapTotalBytes > 0 {
-                            MetricBar(
-                                value: health.swapPercent,
-                                label: "Swap RAM",
-                                detail: "\(Formatters.bytes(health.swapUsedBytes)) / \(Formatters.bytes(health.swapTotalBytes))",
-                                icon: "arrow.triangle.2.circlepath",
-                                tint: STT.amber
-                            )
+                            HStack {
+                                MetricBar(
+                                    value: health.swapPercent,
+                                    label: "Swap RAM",
+                                    detail: "\(Formatters.bytes(health.swapUsedBytes)) / \(Formatters.bytes(health.swapTotalBytes))",
+                                    icon: "arrow.triangle.2.circlepath",
+                                    tint: STT.amber
+                                )
+                                Button {
+                                    runCleanSwap()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        if cleaningTarget == "swap" {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 8))
+                                        }
+                                        Text("Clean Swap").font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    }
+                                    .foregroundStyle(STT.amber)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(STT.amber.opacity(0.12))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.amber.opacity(0.3), lineWidth: 0.5))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(cleaningTarget != nil || actionBusy || health.swapUsedBytes == 0)
+                                .opacity(health.swapUsedBytes == 0 ? 0.5 : 1.0)
+                                .help(health.swapUsedBytes == 0 ? "Swap is already empty" : "Flush swap memory back to RAM")
+                            }
+
                             HStack {
                                 Text("Free Swap: \(Formatters.bytes(health.swapFreeBytes))")
                                     .font(.system(size: 10, design: .monospaced))
@@ -569,13 +889,36 @@ struct DashboardView: View {
                     .padding(.top, 2)
 
                     // Disk Metric
-                    MetricBar(
-                        value: health.disk,
-                        label: "Disk (/)",
-                        detail: "Root Filesystem",
-                        icon: "internaldrive",
-                        tint: STT.emerald
-                    )
+                    HStack {
+                        MetricBar(
+                            value: health.disk,
+                            label: "Disk (/)",
+                            detail: "Root Filesystem",
+                            icon: "internaldrive",
+                            tint: STT.emerald
+                        )
+                        Button {
+                            runCleanTemp()
+                        } label: {
+                            HStack(spacing: 3) {
+                                if cleaningTarget == "temp" {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "trash").font(.system(size: 8))
+                                }
+                                Text("Clean Temp").font(.system(size: 9, weight: .medium, design: .monospaced))
+                            }
+                            .foregroundStyle(STT.emerald)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(STT.emerald.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(cleaningTarget != nil || actionBusy)
+                        .help("Purge /tmp, /var/tmp, journals, and package manager cache")
+                    }
                     .padding(.top, 2)
 
                     // Resource History Sparklines (Rendered as area charts)
@@ -1179,6 +1522,54 @@ struct DashboardView: View {
                 app.log(name, status: .failure)
                 app.showToast(error.localizedDescription, isError: true)
             }
+        }
+    }
+
+    // MARK: - Cleaning Action Runners
+
+    private func runCleanTemp() {
+        cleaningTarget = "temp"
+        Task {
+            defer { cleaningTarget = nil }
+            _ = await app.cleanTemp()
+            await refresh()
+        }
+    }
+
+    private func runCleanRAM() {
+        cleaningTarget = "ram"
+        Task {
+            defer { cleaningTarget = nil }
+            _ = await app.cleanRAM()
+            await refreshHealth()
+        }
+    }
+
+    private func runCleanSwap() {
+        cleaningTarget = "swap"
+        Task {
+            defer { cleaningTarget = nil }
+            _ = await app.cleanSwap()
+            await refreshHealth()
+        }
+    }
+
+    private func runCleanCPU() {
+        cleaningTarget = "cpu"
+        Task {
+            defer { cleaningTarget = nil }
+            _ = await app.cleanCPU()
+            await refreshTasks()
+            await refreshHealth()
+        }
+    }
+
+    private func runDeepClean() {
+        cleaningTarget = "all"
+        Task {
+            defer { cleaningTarget = nil }
+            _ = await app.cleanAllSystemResources()
+            await refresh()
         }
     }
 

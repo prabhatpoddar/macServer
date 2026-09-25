@@ -165,10 +165,8 @@ final class AppState: ObservableObject {
     @Published var selectedProjectId: String? = nil
     @Published var dashboardCpuHistory: [Double] = []
     @Published var dashboardRamHistory: [Double] = []
-
-
-
-
+    @Published var lastCleanResult: SystemCleanResult?
+    @Published var isCleaningSystem = false
     let session = SSHSession()
     let dockerTasks = DockerTaskCenter()
     let terminalJobs = TerminalJobCenter()
@@ -1352,6 +1350,85 @@ final class AppState: ObservableObject {
                     )
                 }
             }
+        }
+    }
+
+    // MARK: - System Resource Cleaning (Temp, RAM, Swap, CPU)
+
+    func cleanTemp() async -> (freedBytes: Int64, summary: String) {
+        guard isConnected else { return (0, "Not connected to server") }
+        do {
+            let res = try await session.cleanTemp()
+            log("Cleaned temporary files (\(Formatters.bytes(res.freedBytes)) freed)", status: .success)
+            showToast(res.summary)
+            return res
+        } catch {
+            log("Failed to clean temp files: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return (0, error.localizedDescription)
+        }
+    }
+
+    func cleanRAM() async -> (freedBytes: Int64, summary: String) {
+        guard isConnected else { return (0, "Not connected to server") }
+        do {
+            let res = try await session.cleanRAM()
+            log("Cleaned RAM cache (\(Formatters.bytes(res.freedBytes)) freed)", status: .success)
+            showToast(res.summary)
+            return res
+        } catch {
+            log("Failed to clean RAM caches: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return (0, error.localizedDescription)
+        }
+    }
+
+    func cleanSwap() async -> (freedBytes: Int64, summary: String) {
+        guard isConnected else { return (0, "Not connected to server") }
+        do {
+            let res = try await session.cleanSwap()
+            log("Cleaned swap space (\(Formatters.bytes(res.freedBytes)) freed)", status: .success)
+            showToast(res.summary)
+            return res
+        } catch {
+            log("Failed to clean swap: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return (0, error.localizedDescription)
+        }
+    }
+
+    func cleanCPU() async -> (zombiesKilled: Int, summary: String) {
+        guard isConnected else { return (0, "Not connected to server") }
+        do {
+            let res = try await session.cleanCPU()
+            log("Cleaned CPU / Defunct processes (\(res.zombiesKilled) reaped)", status: .success)
+            showToast(res.summary)
+            return res
+        } catch {
+            log("Failed to clean CPU: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return (0, error.localizedDescription)
+        }
+    }
+
+    func cleanAllSystemResources() async -> SystemCleanResult {
+        guard isConnected else {
+            return SystemCleanResult(statusMessage: "Not connected to server", isSuccess: false)
+        }
+        isCleaningSystem = true
+        defer { isCleaningSystem = false }
+        do {
+            let res = try await session.cleanAllSystemResources()
+            lastCleanResult = res
+            log(res.statusMessage, status: .success)
+            showToast(res.statusMessage)
+            return res
+        } catch {
+            let fail = SystemCleanResult(statusMessage: error.localizedDescription, isSuccess: false)
+            lastCleanResult = fail
+            log("Deep clean failed: \(error.localizedDescription)", status: .failure)
+            showToast(error.localizedDescription, isError: true)
+            return fail
         }
     }
 }
