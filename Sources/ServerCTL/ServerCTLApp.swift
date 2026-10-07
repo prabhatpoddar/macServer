@@ -409,7 +409,9 @@ struct ToastBanner: View {
                         .help(showDetails ? "Collapse error" : "Expand error details")
                     }
 
-                    Button(action: copyToClipboard) {
+                    Button {
+                        copyToClipboard()
+                    } label: {
                         HStack(spacing: 3) {
                             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 10, weight: .medium))
@@ -440,15 +442,19 @@ struct ToastBanner: View {
         .shadow(color: Color.black.opacity(0.4), radius: 6, x: 0, y: 3)
     }
 
+    @MainActor
     private func copyToClipboard() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         withAnimation {
             copied = true
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            withAnimation {
-                copied = false
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await MainActor.run {
+                withAnimation {
+                    copied = false
+                }
             }
         }
         onCopy?()

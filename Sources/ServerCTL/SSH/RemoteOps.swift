@@ -1357,62 +1357,215 @@ extension SSHSession {
         ls -1 "$en" 2>/dev/null
         echo '---AVAILABLE---'
         ls -1 "$av" 2>/dev/null
+        echo '---FILES---'
+        if [ -f /etc/nginx/nginx.conf ]; then
+          echo "CONF:/etc/nginx/nginx.conf:nginx.conf:1"
+        fi
+        if [ -d /etc/nginx/sites-available ]; then
+          for f in /etc/nginx/sites-available/*; do
+            [ -f "$f" ] || continue
+            bn="$(basename "$f")"
+            if [ -e "/etc/nginx/sites-enabled/$bn" ]; then
+              echo "SITE:$f:$bn:1"
+            else
+              echo "SITE:$f:$bn:0"
+            fi
+          done
+        fi
+        if [ -d /etc/nginx/sites-enabled ]; then
+          for f in /etc/nginx/sites-enabled/*; do
+            [ -f "$f" ] || continue
+            bn="$(basename "$f")"
+            if [ ! -e "/etc/nginx/sites-available/$bn" ]; then
+              echo "SITE:$f:$bn:1"
+            fi
+          done
+        fi
+        if [ -d /etc/nginx/conf.d ]; then
+          for f in /etc/nginx/conf.d/*; do
+            [ -f "$f" ] || continue
+            bn="$(basename "$f")"
+            echo "SITE:$f:$bn:1"
+          done
+        fi
         """#
         let out = try await exec(script, timeout: 10)
         return Self.parseSites(out)
     }
 
-    func readNginxSite(name: String) async throws -> (path: String, content: String) {
-        let safe = name.replacingOccurrences(of: "'", with: "'\\''")
+    func readNginxSite(name: String, path: String? = nil) async throws -> (path: String, content: String) {
+        let safeName = name.replacingOccurrences(of: "'", with: "'\\''")
+        let safePath = (path ?? "").replacingOccurrences(of: "'", with: "'\\''")
         let script = """
-        for p in /etc/nginx/sites-enabled/'\(safe)' /etc/nginx/sites-available/'\(safe)' /etc/nginx/conf.d/'\(safe)'; do
-          if [ -f "$p" ]; then echo "PATH=$p"; echo '---'; cat "$p"; exit 0; fi
+        target='\(safePath)'
+        if [ -n "$target" ] && [ -f "$target" ]; then
+          echo "PATH=$target"
+          echo '---'
+          cat "$target" 2>/dev/null || sudo -n cat "$target" 2>/dev/null || cat "$target"
+          exit 0
+        fi
+        for p in '\(safeName)' /etc/nginx/sites-enabled/'\(safeName)' /etc/nginx/sites-available/'\(safeName)' /etc/nginx/conf.d/'\(safeName)' /etc/nginx/'\(safeName)'; do
+          if [ -f "$p" ]; then
+            echo "PATH=$p"
+            echo '---'
+            cat "$p" 2>/dev/null || sudo -n cat "$p" 2>/dev/null || cat "$p"
+            exit 0
+          fi
         done
         echo 'PATH='
         echo '---'
-        echo 'File not found'
+        echo "File not found: \(safeName)"
         exit 1
         """
         let result = await execAllowFail(script, timeout: 10)
         let text = result.stdout
         guard let range = text.range(of: "---") else {
-            throw RemoteError.failed("Could not read site \(name)")
+            let err = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw RemoteError.failed(err.isEmpty ? "Could not read site \(name)" : err)
         }
         let header = String(text[..<range.lowerBound])
-        let path = header.split(separator: "\n").first(where: { $0.hasPrefix("PATH=") })
+        let pathResult = header.split(separator: "\n").first(where: { $0.hasPrefix("PATH=") })
             .map { String($0.dropFirst(5)).trimmingCharacters(in: .whitespaces) } ?? ""
         let content = String(text[range.upperBound...]).trimmingCharacters(in: .newlines)
-        if result.status != 0 { throw RemoteError.failed(content) }
-        return (path, content)
+        if result.status != 0 { throw RemoteError.failed(content.isEmpty ? "File not found" : content) }
+        return (pathResult, content)
     }
 
-    func saveNginxSite(name: String, content: String, reload: Bool) async throws -> String {
-        let safe = name.replacingOccurrences(of: "'", with: "'\\''")
+    func saveNginxSite(name: String, path: String? = nil, content: String, reload: Bool) async throws -> String {
+        let safeName = name.replacingOccurrences(of: "'", with: "'\\''")
+        let safePath = (path ?? "").replacingOccurrences(of: "'", with: "'\\''")
         let b64 = Data(content.utf8).base64EncodedString()
         let script = """
-        dest=/etc/nginx/sites-available/'\(safe)'
-        [ -d /etc/nginx/sites-available ] || dest=/etc/nginx/conf.d/'\(safe)'
-        echo \(b64) | base64 -d | tee "$dest" >/dev/null 2>/tmp/sctl-tee.err || echo \(b64) | base64 -d | sudo -n tee "$dest" >/dev/null
-        nginx -t 2>&1 || sudo -n nginx -t 2>&1
-        """ + (reload ? "\nnginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1\n" : "")
+        set +e
+
+        # 1. Determine destination path
+        dest='\(safePath)'
+        if [ -z "$dest" ] || [ "$dest" = "/etc/nginx/sites-available" ] || [ "$dest" = "/etc/nginx/sites-enabled" ]; then
+          if [ -f "/etc/nginx/sites-available/'\(safeName)'" ]; then
+            dest="/etc/nginx/sites-available/'\(safeName)'"
+          elif [ -f "/etc/nginx/sites-enabled/'\(safeName)'" ]; then
+            dest="/etc/nginx/sites-enabled/'\(safeName)'"
+          elif [ -f "/etc/nginx/conf.d/'\(safeName)'" ]; then
+            dest="/etc/nginx/conf.d/'\(safeName)'"
+          elif [ -f "/etc/nginx/'\(safeName)'" ]; then
+            dest="/etc/nginx/'\(safeName)'"
+          elif [ -d /etc/nginx/sites-available ]; then
+            dest="/etc/nginx/sites-available/'\(safeName)'"
+          elif [ -d /etc/nginx/conf.d ]; then
+            dest="/etc/nginx/conf.d/'\(safeName)'"
+          else
+            dest="/etc/nginx/'\(safeName)'"
+          fi
+        fi
+
+        # 2. Resolve symlink if destination is a symlink
+        if [ -L "$dest" ]; then
+          real_dest="$(readlink -f "$dest" 2>/dev/null || realpath "$dest" 2>/dev/null || echo "$dest")"
+        else
+          real_dest="$dest"
+        fi
+
+        dest_dir="$(dirname "$real_dest")"
+        mkdir -p "$dest_dir" 2>/dev/null || sudo -n mkdir -p "$dest_dir" 2>/dev/null || true
+
+        # 3. Create backup in /tmp
+        tmp="/tmp/sctl_nginx_$$.tmp"
+        bak="/tmp/sctl_nginx_bak_$$.tmp"
+        if [ -f "$real_dest" ]; then
+          cp -a "$real_dest" "$bak" 2>/dev/null || sudo -n cp -a "$real_dest" "$bak" 2>/dev/null || true
+        fi
+
+        # 4. Decode content to temporary file
+        if ! (printf '%s' '\(b64)' | base64 -d > "$tmp" 2>/dev/null); then
+          rm -f "$bak" 2>/dev/null || sudo -n rm -f "$bak" 2>/dev/null || true
+          echo "Error: Failed to decode base64 configuration data"
+          exit 1
+        fi
+
+        # 5. Write to real_dest (try direct, then sudo -n)
+        write_ok=0
+        if cp "$tmp" "$real_dest" 2>/dev/null; then
+          write_ok=1
+        elif sudo -n cp "$tmp" "$real_dest" 2>/dev/null; then
+          write_ok=1
+        fi
+        rm -f "$tmp" 2>/dev/null || sudo -n rm -f "$tmp" 2>/dev/null || true
+
+        if [ $write_ok -ne 1 ]; then
+          rm -f "$bak" 2>/dev/null || sudo -n rm -f "$bak" 2>/dev/null || true
+          echo "Permission denied: unable to write to $real_dest (root or sudo privilege required)"
+          exit 1
+        fi
+
+        # 6. If real_dest is in sites-available and sites-enabled exists as regular file, keep sites-enabled in sync
+        if [ "$real_dest" = "/etc/nginx/sites-available/'\(safeName)'" ] && [ -f "/etc/nginx/sites-enabled/'\(safeName)'" ] && [ ! -L "/etc/nginx/sites-enabled/'\(safeName)'" ]; then
+          cp "$real_dest" "/etc/nginx/sites-enabled/'\(safeName)'" 2>/dev/null || sudo -n cp "$real_dest" "/etc/nginx/sites-enabled/'\(safeName)'" 2>/dev/null || true
+        fi
+
+        # 7. Test configuration syntax
+        test_out=$(nginx -t 2>&1 || sudo -n nginx -t 2>&1)
+        test_st=$?
+        if [ $test_st -ne 0 ]; then
+          # Syntax error! Restore backup
+          if [ -f "$bak" ]; then
+            cp "$bak" "$real_dest" 2>/dev/null || sudo -n cp "$bak" "$real_dest" 2>/dev/null || true
+            rm -f "$bak" 2>/dev/null || sudo -n rm -f "$bak" 2>/dev/null || true
+          fi
+          echo "Nginx configuration test failed:"
+          echo "$test_out"
+          exit $test_st
+        fi
+
+        rm -f "$bak" 2>/dev/null || sudo -n rm -f "$bak" 2>/dev/null || true
+
+        # 8. Reload if requested
+        if [ "\(reload ? "1" : "0")" = "1" ]; then
+          reload_out=$(nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1 || systemctl reload nginx 2>&1 || sudo -n systemctl reload nginx 2>&1)
+          reload_st=$?
+          if [ $reload_st -ne 0 ]; then
+            echo "Saved, but Nginx reload failed: $reload_out"
+            exit $reload_st
+          fi
+          echo "Saved & Nginx reloaded successfully"
+        else
+          echo "Saved successfully (\(safeName))"
+        fi
+        exit 0
+        """
         let result = await execAllowFail(script, timeout: 20)
         let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Save failed" : msg) }
+        if result.status != 0 {
+            throw RemoteError.failed(msg.isEmpty ? "Save failed" : msg)
+        }
         return msg.isEmpty ? "Saved \(name)" : msg
     }
 
     func toggleNginxSite(name: String, enable: Bool) async throws -> String {
         let safe = name.replacingOccurrences(of: "'", with: "'\\''")
         let script = enable ? """
+        set +e
         if [ -f "/etc/nginx/sites-available/'\(safe)'" ]; then
           ln -sf "/etc/nginx/sites-available/'\(safe)'" "/etc/nginx/sites-enabled/'\(safe)'" 2>/dev/null || sudo -n ln -sf "/etc/nginx/sites-available/'\(safe)'" "/etc/nginx/sites-enabled/'\(safe)'"
+          if [ $? -ne 0 ]; then
+            echo "Failed to enable site in /etc/nginx/sites-enabled (sudo required)"
+            exit 1
+          fi
         fi
-        nginx -t 2>&1 || sudo -n nginx -t 2>&1
-        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1
+        test_out=$(nginx -t 2>&1 || sudo -n nginx -t 2>&1)
+        if [ $? -ne 0 ]; then
+          echo "Nginx test failed:"
+          echo "$test_out"
+          exit 1
+        fi
+        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1 || systemctl reload nginx 2>&1 || sudo -n systemctl reload nginx 2>&1
         """ : """
+        set +e
         rm -f "/etc/nginx/sites-enabled/'\(safe)'" 2>/dev/null || sudo -n rm -f "/etc/nginx/sites-enabled/'\(safe)'"
-        nginx -t 2>&1 || sudo -n nginx -t 2>&1
-        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1
+        if [ $? -ne 0 ]; then
+          echo "Failed to disable site in /etc/nginx/sites-enabled (sudo required)"
+          exit 1
+        fi
+        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1 || systemctl reload nginx 2>&1 || sudo -n systemctl reload nginx 2>&1
         """
         let result = await execAllowFail(script, timeout: 15)
         let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1423,9 +1576,10 @@ extension SSHSession {
     func deleteNginxSite(name: String) async throws -> String {
         let safe = name.replacingOccurrences(of: "'", with: "'\\''")
         let script = """
+        set +e
         rm -f "/etc/nginx/sites-enabled/'\(safe)'" "/etc/nginx/sites-available/'\(safe)'" "/etc/nginx/conf.d/'\(safe)'" 2>/dev/null || sudo -n rm -f "/etc/nginx/sites-enabled/'\(safe)'" "/etc/nginx/sites-available/'\(safe)'" "/etc/nginx/conf.d/'\(safe)'"
         nginx -t 2>&1 || sudo -n nginx -t 2>&1
-        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1
+        nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1 || systemctl reload nginx 2>&1 || sudo -n systemctl reload nginx 2>&1
         """
         let result = await execAllowFail(script, timeout: 15)
         let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2634,23 +2788,57 @@ extension SSHSession {
     }
 
     private static func parseSites(_ text: String) -> [NginxSite] {
+        if text.contains("---FILES---") {
+            var sites: [NginxSite] = []
+            var seenNames: Set<String> = []
+            let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            var inFiles = false
+            for line in lines {
+                if line == "---FILES---" { inFiles = true; continue }
+                guard inFiles, !line.isEmpty else { continue }
+                let parts = line.components(separatedBy: ":")
+                if parts.count >= 4 {
+                    let path = parts[1]
+                    let name = parts[2]
+                    let enabled = (parts[3] == "1")
+                    if !seenNames.contains(name) && name != "." && name != ".." {
+                        seenNames.insert(name)
+                        sites.append(NginxSite(name: name, enabled: enabled, path: path))
+                    }
+                }
+            }
+            if !sites.isEmpty { return sites }
+        }
+
         var section = ""
         var enabled: Set<String> = []
         var available: [String] = []
+        var enabledDir = "/etc/nginx/sites-enabled"
+        var availableDir = "/etc/nginx/sites-available"
         for line in text.split(separator: "\n").map({ $0.trimmingCharacters(in: .whitespaces) }) {
             if line == "---ENABLED---" { section = "en"; continue }
             if line == "---AVAILABLE---" { section = "av"; continue }
-            if line.hasPrefix("ENABLED_DIR=") || line.hasPrefix("AVAILABLE_DIR=") || line.isEmpty { continue }
+            if line.hasPrefix("ENABLED_DIR=") {
+                enabledDir = String(line.dropFirst("ENABLED_DIR=".count)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            if line.hasPrefix("AVAILABLE_DIR=") {
+                availableDir = String(line.dropFirst("AVAILABLE_DIR=".count)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            if line.isEmpty { continue }
             if section == "en" { enabled.insert(line) }
             if section == "av" { available.append(line) }
         }
         var names = available
         for e in enabled where !names.contains(e) { names.append(e) }
         return names.filter { $0 != "." && $0 != ".." }.map { name in
-            NginxSite(
+            let isEnabled = enabled.contains(name)
+            let dir = isEnabled ? enabledDir : availableDir
+            return NginxSite(
                 name: name,
-                enabled: enabled.contains(name),
-                path: enabled.contains(name) ? "/etc/nginx/sites-enabled/\(name)" : "/etc/nginx/sites-available/\(name)"
+                enabled: isEnabled,
+                path: "\(dir)/\(name)"
             )
         }
     }

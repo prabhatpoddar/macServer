@@ -127,7 +127,7 @@ struct NginxView: View {
                             ForEach(sites) { site in
                                 HStack {
                                     Button {
-                                        Task { await open(site.name) }
+                                        Task { await open(site.name, path: site.path) }
                                     } label: {
                                         HStack(spacing: 8) {
                                             StatusDot(status: site.enabled ? "running" : "stopped")
@@ -141,37 +141,39 @@ struct NginxView: View {
                                     }
                                     .buttonStyle(.plain)
 
-                                    // Toggle Enable/Disable
-                                    Toggle("", isOn: Binding(
-                                        get: { site.enabled },
-                                        set: { newValue in
-                                            Task { await toggleSite(site, enable: newValue) }
-                                        }
-                                    ))
-                                    .toggleStyle(SwitchToggleStyle(tint: STT.cyan))
-                                    .labelsHidden()
-                                    .scaleEffect(0.7)
+                                    if site.name != "nginx.conf" {
+                                        // Toggle Enable/Disable
+                                        Toggle("", isOn: Binding(
+                                            get: { site.enabled },
+                                            set: { newValue in
+                                                Task { await toggleSite(site, enable: newValue) }
+                                            }
+                                        ))
+                                        .toggleStyle(SwitchToggleStyle(tint: STT.cyan))
+                                        .labelsHidden()
+                                        .scaleEffect(0.7)
 
-                                    // Context menu for Delete/SSL
-                                    Menu {
-                                        Button("Request SSL (Certbot)") {
-                                            sslDomain = site.name
-                                            showSSLSheet = true
+                                        // Context menu for Delete/SSL
+                                        Menu {
+                                            Button("Request SSL (Certbot)") {
+                                                sslDomain = site.name
+                                                showSSLSheet = true
+                                            }
+                                            Button("Duplicate Site") {
+                                                duplicateSite(site)
+                                            }
+                                            Divider()
+                                            Button("Delete Site", role: .destructive) {
+                                                Task { await deleteSite(site) }
+                                            }
+                                        } label: {
+                                            Image(systemName: "ellipsis")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(STT.zinc400)
+                                                .frame(width: 20, height: 20)
                                         }
-                                        Button("Duplicate Site") {
-                                            duplicateSite(site)
-                                        }
-                                        Divider()
-                                        Button("Delete Site", role: .destructive) {
-                                            Task { await deleteSite(site) }
-                                        }
-                                    } label: {
-                                        Image(systemName: "ellipsis")
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(STT.zinc400)
-                                            .frame(width: 20, height: 20)
+                                        .menuStyle(.borderlessButton)
                                     }
-                                    .menuStyle(.borderlessButton)
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
@@ -189,7 +191,14 @@ struct NginxView: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(selected ?? "Select a site").font(.system(size: 14, weight: .semibold)).foregroundStyle(STT.zinc100)
+                                        HStack(spacing: 6) {
+                                            Text(selected ?? "Select a site").font(.system(size: 14, weight: .semibold)).foregroundStyle(STT.zinc100)
+                                            if dirty {
+                                                Text("• Modified")
+                                                    .font(STT.monoXs)
+                                                    .foregroundStyle(.orange)
+                                            }
+                                        }
                                         Text(filePath.isEmpty ? "/etc/nginx/sites-available" : filePath)
                                             .font(STT.monoXs).foregroundStyle(STT.zinc500)
                                     }
@@ -433,16 +442,18 @@ struct NginxView: View {
             sites = try await app.session.fetchNginxSites()
             error = nil
             if selected == nil, let first = sites.first {
-                await open(first.name)
+                await open(first.name, path: first.path)
+            } else if let selected, let current = sites.first(where: { $0.name == selected }) {
+                if filePath.isEmpty { filePath = current.path }
             }
         } catch {
             self.error = error.localizedDescription
         }
     }
 
-    private func open(_ name: String) async {
+    private func open(_ name: String, path: String? = nil) async {
         do {
-            let file = try await app.session.readNginxSite(name: name)
+            let file = try await app.session.readNginxSite(name: name, path: path)
             selected = name
             editor = file.content
             saved = file.content
@@ -538,11 +549,15 @@ struct NginxView: View {
 
         showNewSiteSheet = false
         do {
-            _ = try await app.session.saveNginxSite(name: domain, content: templateContent, reload: true)
+            let msg = try await app.session.saveNginxSite(name: domain, path: nil, content: templateContent, reload: true)
             _ = try? await app.session.toggleNginxSite(name: domain, enable: true)
-            app.showToast("Created & enabled \(domain)")
+            app.showToast(msg.isEmpty ? "Created & enabled \(domain)" : msg)
             await load()
-            await open(domain)
+            if let created = sites.first(where: { $0.name == domain }) {
+                await open(created.name, path: created.path)
+            } else {
+                await open(domain)
+            }
         } catch {
             app.showToast(error.localizedDescription, isError: true)
         }
@@ -605,7 +620,7 @@ struct NginxView: View {
         saving = true
         defer { saving = false }
         do {
-            let msg = try await app.session.saveNginxSite(name: selected, content: editor, reload: alsoReload)
+            let msg = try await app.session.saveNginxSite(name: selected, path: filePath, content: editor, reload: alsoReload)
             saved = editor
             app.log("Nginx save \(selected)")
             app.showToast(msg)
