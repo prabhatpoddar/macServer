@@ -3976,37 +3976,135 @@ extension SSHSession {
     func fetchActiveUserSessions() async throws -> [ActiveUserSession] {
         let script = #"""
         set +e
+        export PROCPS_USERLEN=64
+        export PROCPS_FROMLEN=64
+
+        # Track current SSH connection context
+        MY_SSHD_PID="${PPID:-}"
+        MY_SSHD_PARENT=""
+        if [ -n "$MY_SSHD_PID" ] && [ "$MY_SSHD_PID" -gt 1 ] 2>/dev/null; then
+            MY_SSHD_PARENT=$(ps -o ppid= -p "$MY_SSHD_PID" 2>/dev/null | tr -d ' ' || echo "")
+        fi
+        MY_SSH_TTY=$(tty 2>/dev/null | sed 's|/dev/||' || echo "")
+
+        used_pids=""
+
         if command -v w >/dev/null 2>&1; then
-            w -h 2>/dev/null | while IFS= read -r line; do
-                [ -z "$line" ] && continue
-                u=$(echo "$line" | awk '{print $1}')
-                t=$(echo "$line" | awk '{print $2}')
-                t="${t#/dev/}"
-                f=$(echo "$line" | awk '{print $3}')
-                [ -z "$f" ] || [ "$f" = "-" ] && f="local"
-                logintime=$(echo "$line" | awk '{print $4}')
-                idle=$(echo "$line" | awk '{print $5}')
-                cmd=$(echo "$line" | awk '{for(i=8;i<=NF;i++) printf "%s ", $i; print ""}' | sed 's/[ \t]*$//')
-                [ -z "$cmd" ] && cmd="shell"
-                p=$(ps -t "$t" -o pid= 2>/dev/null | head -n 1 | tr -d ' ' || echo "")
-                echo "$u|$t|$f|$logintime|$idle|$p|$cmd"
+            w -h 2>/dev/null | awk '
+            function is_tty(v) {
+                if (v ~ /\./ || v ~ /:/ || v ~ /^[0-9]{1,3}\.[0-9]{1,3}/) return 0;
+                if (v ~ /^(pts\/|tty|console|vc\/|pty\/)/) return 1;
+                return 0;
+            }
+            {
+                u = $1
+                if (is_tty($2)) {
+                    t = $2
+                    f = $3
+                    l = $4
+                    idl = $5
+                    cmd_start = 8
+                } else {
+                    t = "notty"
+                    f = $2
+                    l = $3
+                    idl = $4
+                    cmd_start = 7
+                }
+                if (f == "" || f == "-") f = "local"
+                cmd = ""
+                for (i = cmd_start; i <= NF; i++) {
+                    cmd = (cmd == "") ? $i : cmd " " $i
+                }
+                if (cmd == "") cmd = "shell"
+                sub(/^\/dev\//, "", t)
+
+                # Recover full username if w truncated it
+                if (cmd ~ /^sshd:[ ]*[^ ]+/) {
+                    split(cmd, cp, /[ :@]+/)
+                    if (cp[2] != "" && cp[2] != "[priv]" && cp[2] != "[net]" && length(cp[2]) > length(u)) {
+                        u = cp[2]
+                    }
+                }
+                print u "|" t "|" f "|" l "|" idl "|" cmd
+            }
+            ' | while IFS='|' read -r u t f l idl cmd; do
+                [ -z "$u" ] && continue
+
+                # Locate PID for this session
+                p=""
+                if [ "$t" != "notty" ] && [ -n "$t" ]; then
+                    p=$(ps -t "$t" -o pid= 2>/dev/null | head -n 1 | tr -d ' ')
+                    [ -z "$p" ] && p=$(pgrep -t "$t" 2>/dev/null | head -n 1 | tr -d ' ')
+                fi
+                if [ -z "$p" ]; then
+                    for cand in $(ps -eo pid,args 2>/dev/null | grep -E "sshd:.*$u" | grep -v grep | awk '{print $1}'); do
+                        case " $used_pids " in
+                            *" $cand "*) ;;
+                            *) p="$cand"; used_pids="$used_pids $cand"; break ;;
+                        esac
+                    done
+                fi
+
+                # Query loginctl session ID if systemd is present
+                sid=""
+                if command -v loginctl >/dev/null 2>&1; then
+                    if [ -n "$p" ]; then
+                        sid=$(loginctl session-status "$p" 2>/dev/null | head -n 1 | awk '{print $1}')
+                    fi
+                    if [ -z "$sid" ] && [ "$t" != "notty" ] && [ -n "$t" ]; then
+                        sid=$(loginctl list-sessions --no-legend 2>/dev/null | awk -v t="$t" '$NF == t {print $1; exit}')
+                    fi
+                fi
+
+                # Determine if this row corresponds to the current app SSH connection
+                is_curr="0"
+                if [ -n "$p" ]; then
+                    if [ "$p" = "$MY_SSHD_PID" ] || [ "$p" = "$MY_SSHD_PARENT" ]; then
+                        is_curr="1"
+                    fi
+                fi
+                if [ "$is_curr" = "0" ] && [ -n "$MY_SSH_TTY" ] && [ "$t" = "$MY_SSH_TTY" ] && [ "$t" != "notty" ]; then
+                    is_curr="1"
+                fi
+
+                echo "$u|$t|$f|$l|$idl|$p|$cmd|$is_curr|$sid"
             done
         else
             who -u 2>/dev/null || who 2>/dev/null | while IFS= read -r line; do
                 [ -z "$line" ] && continue
                 u=$(echo "$line" | awk '{print $1}')
-                t=$(echo "$line" | awk '{print $2}')
-                t="${t#/dev/}"
-                logintime=$(echo "$line" | awk '{print $3" "$4}')
-                f=$(echo "$line" | awk '{print $NF}' | tr -d '()')
+                t=$(echo "$line" | awk '{print $2}' | sed 's|/dev/||')
+
+                f=$(echo "$line" | grep -o '([^)]*)' | tr -d '()' | head -n 1)
                 [ -z "$f" ] && f="local"
-                p=$(echo "$line" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+$/) print $i}' | head -n 1)
-                echo "$u|$t|$f|$logintime|0s|$p|shell"
+
+                l=$(echo "$line" | awk '{for(i=3;i<=NF;i++) if($i ~ /^[0-9]{2}:[0-9]{2}/) {print $(i-1)" "$i; exit}}')
+                [ -z "$l" ] && l=$(echo "$line" | awk '{print $3" "$4}')
+
+                p=$(echo "$line" | awk '{for(i=3;i<=NF;i++) if($i ~ /^[0-9]+$/ && length($i)>=2) {print $i; exit}}')
+
+                idl=$(echo "$line" | awk '{for(i=3;i<=NF;i++) if($i == "." || $i ~ /^[0-9]+:[0-9]+/ || $i == "old") {print $i; exit}}')
+                [ -z "$idl" ] && idl="."
+
+                cmd="shell"
+                if [ -n "$t" ]; then
+                    cmd_proc=$(ps -t "$t" -o args= 2>/dev/null | tail -n 1)
+                    [ -n "$cmd_proc" ] && cmd="$cmd_proc"
+                fi
+
+                sid=""
+                is_curr="0"
+                if [ -n "$p" ] && [ "$p" = "$MY_SSHD_PID" -o "$p" = "$MY_SSHD_PARENT" ]; then
+                    is_curr="1"
+                fi
+
+                echo "$u|$t|$f|$l|$idl|$p|$cmd|$is_curr|$sid"
             done
         fi
         """#
 
-        let raw = try await exec(script, timeout: 8)
+        let raw = try await exec(script, timeout: 10)
         let lines = raw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         var list: [ActiveUserSession] = []
 
@@ -4020,6 +4118,8 @@ extension SSHSession {
             let idleTime = p[4].trimmingCharacters(in: .whitespaces)
             let pid = p[5].trimmingCharacters(in: .whitespaces)
             let what = p[6].trimmingCharacters(in: .whitespaces)
+            let isCurrent = p.count > 7 ? (p[7].trimmingCharacters(in: .whitespaces) == "1") : false
+            let sessionId = p.count > 8 ? p[8].trimmingCharacters(in: .whitespaces) : ""
 
             guard !user.isEmpty && !tty.isEmpty else { continue }
 
@@ -4031,7 +4131,8 @@ extension SSHSession {
                 idleTime: idleTime,
                 what: what,
                 pid: pid,
-                isCurrentAppSession: false
+                isCurrentAppSession: isCurrent,
+                sessionId: sessionId
             ))
         }
         return list
@@ -4130,20 +4231,62 @@ extension SSHSession {
         return results
     }
 
-    func terminateUserSession(tty: String, pid: String?) async throws -> String {
-        let safeTty = tty.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "/dev/", with: "")
+    func terminateUserSession(
+        tty: String,
+        pid: String? = nil,
+        user: String? = nil,
+        sessionId: String? = nil
+    ) async throws -> String {
+        let safeTty = tty.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "/dev/", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         let safePid = (pid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeUser = (user ?? "").replacingOccurrences(of: "'", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeSid = (sessionId ?? "").replacingOccurrences(of: "'", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        var commands: [String] = []
-        if !safePid.isEmpty, let p = Int(safePid), p > 1 {
-            commands.append("kill -9 \(p) 2>/dev/null || sudo -n kill -9 \(p) 2>/dev/null")
-        }
-        commands.append("pkill -9 -t '\(safeTty)' 2>/dev/null || sudo -n pkill -9 -t '\(safeTty)' 2>/dev/null")
-        commands.append("fuser -k -9 '/dev/\(safeTty)' 2>/dev/null || sudo -n fuser -k -9 '/dev/\(safeTty)' 2>/dev/null")
+        let script = #"""
+        set +e
+        out=""
 
-        let cmdStr = commands.joined(separator: " ; ")
-        let res = await execAllowFail(cmdStr, timeout: 10)
-        return res.stdout.isEmpty ? "Termination signal sent to \(safeTty)" : res.stdout
+        # 1. Terminate systemd session if available
+        if [ -n "\#(safeSid)" ] && command -v loginctl >/dev/null 2>&1; then
+            loginctl terminate-session "\#(safeSid)" 2>/dev/null || sudo -n loginctl terminate-session "\#(safeSid)" 2>/dev/null || true
+            loginctl kill-session "\#(safeSid)" 2>/dev/null || sudo -n loginctl kill-session "\#(safeSid)" 2>/dev/null || true
+            out="Terminated systemd session \#(safeSid)"
+        fi
+
+        # 2. Terminate by PID
+        if [ -n "\#(safePid)" ] && [ "\#(safePid)" -gt 1 ] 2>/dev/null; then
+            pkill -TERM -P "\#(safePid)" 2>/dev/null || sudo -n pkill -TERM -P "\#(safePid)" 2>/dev/null || true
+            pkill -9 -P "\#(safePid)" 2>/dev/null || sudo -n pkill -9 -P "\#(safePid)" 2>/dev/null || true
+            kill -TERM "\#(safePid)" 2>/dev/null || sudo -n kill -TERM "\#(safePid)" 2>/dev/null || true
+            kill -9 "\#(safePid)" 2>/dev/null || sudo -n kill -9 "\#(safePid)" 2>/dev/null || true
+            out="${out:+$out, }Killed PID \#(safePid)"
+        fi
+
+        # 3. Terminate by TTY if real terminal device
+        if [ -n "\#(safeTty)" ] && [ "\#(safeTty)" != "notty" ] && [ "\#(safeTty)" != "local" ] && [ "\#(safeTty)" != "-" ]; then
+            pkill -9 -t "\#(safeTty)" 2>/dev/null || sudo -n pkill -9 -t "\#(safeTty)" 2>/dev/null || true
+            fuser -k -9 "/dev/\#(safeTty)" 2>/dev/null || sudo -n fuser -k -9 "/dev/\#(safeTty)" 2>/dev/null || true
+            out="${out:+$out, }Killed TTY \#(safeTty)"
+        fi
+
+        # 4. If this was an sshd notty process for this user, also terminate parent monitor process if present
+        if [ -n "\#(safePid)" ] && [ "\#(safeTty)" = "notty" ]; then
+            ppid=$(ps -o ppid= -p "\#(safePid)" 2>/dev/null | tr -d ' ')
+            if [ -n "$ppid" ] && [ "$ppid" -gt 1 ] 2>/dev/null; then
+                pargs=$(ps -o args= -p "$ppid" 2>/dev/null)
+                if echo "$pargs" | grep -qE "sshd:.*(\#(safeUser)|priv)"; then
+                    kill -9 "$ppid" 2>/dev/null || sudo -n kill -9 "$ppid" 2>/dev/null || true
+                    out="${out:+$out, }Killed parent monitor $ppid"
+                fi
+            fi
+        fi
+
+        echo "${out:-Session termination signal sent}"
+        """#
+
+        let res = await execAllowFail(script, timeout: 12)
+        let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? (res.stderr.isEmpty ? "Termination signal dispatched" : res.stderr) : trimmed
     }
 
     func broadcastWallMessage(_ message: String) async throws -> String {

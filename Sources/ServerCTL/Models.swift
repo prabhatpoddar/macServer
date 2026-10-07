@@ -1049,15 +1049,25 @@ struct SSLCertInfo: Identifiable, Hashable {
 // MARK: - Active Sessions & Login Audit Models
 
 struct ActiveUserSession: Identifiable, Equatable, Hashable {
-    var id: String { "\(user)@\(tty):\(loginTime)" }
+    var id: String {
+        let pidPart = pid.isEmpty ? "\(tty)_\(loginTime)" : pid
+        let sessPart = sessionId.isEmpty ? "" : "_\(sessionId)"
+        return "\(user)@\(tty):\(loginTime):\(pidPart)\(sessPart)"
+    }
     var user: String
-    var tty: String               // e.g. "pts/0", "tty1"
+    var tty: String               // e.g. "pts/0", "tty1", "notty"
     var fromHost: String          // e.g. "192.168.1.10" or "local"
     var loginTime: String         // e.g. "17:35" or "2026-10-07 17:35"
     var idleTime: String          // e.g. "0.00s", "14m", "."
     var what: String              // e.g. "zsh", "htop", "bash"
     var pid: String               // process ID of the login shell
     var isCurrentAppSession: Bool = false
+    var sessionId: String = ""
+
+    var isNoTTY: Bool {
+        let t = tty.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "notty" || t == "-" || t.isEmpty || t == "none"
+    }
 
     var isRoot: Bool { user.lowercased() == "root" }
     var isIdle: Bool {

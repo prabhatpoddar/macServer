@@ -329,6 +329,20 @@ struct SessionsView: View {
                         .foregroundStyle(STT.zinc500)
                 }
                 Spacer()
+
+                let otherSessions = app.activeSessions.filter { !$0.isCurrentAppSession }
+                if otherSessions.count > 0 {
+                    STTButton(
+                        title: "Kick Other Sessions (\(otherSessions.count))",
+                        symbol: "xmark.circle.fill",
+                        kind: .destructive
+                    ) {
+                        Task {
+                            let count = await app.terminateAllOtherSessions()
+                            app.showToast("Kicked \(count) session(s)")
+                        }
+                    }
+                }
             }
 
             if filteredActiveSessions.isEmpty {
@@ -359,17 +373,18 @@ struct SessionsView: View {
     private func sessionRow(_ session: ActiveUserSession) -> some View {
         let isMe = session.user == app.username
         let isRoot = session.isRoot
+        let isCurrentApp = session.isCurrentAppSession
 
         return STTCard(padding: 12) {
             HStack(spacing: 12) {
                 // User avatar
                 ZStack {
                     Circle()
-                        .fill(isRoot ? STT.rootAccent.opacity(0.18) : (isMe ? STT.cyan.opacity(0.18) : STT.zinc800))
+                        .fill(isRoot ? STT.rootAccent.opacity(0.18) : (isCurrentApp ? STT.cyan.opacity(0.22) : (isMe ? STT.sky.opacity(0.15) : STT.zinc800)))
                         .frame(width: 36, height: 36)
-                    Image(systemName: isRoot ? "shield.fill" : (isMe ? "person.crop.circle.badge.checkmark" : "person.fill"))
+                    Image(systemName: isRoot ? "shield.fill" : (isCurrentApp ? "person.crop.circle.badge.checkmark" : (isMe ? "person.fill" : "person")))
                         .font(.system(size: 15))
-                        .foregroundStyle(isRoot ? STT.rootAccent : (isMe ? STT.cyan : STT.zinc300))
+                        .foregroundStyle(isRoot ? STT.rootAccent : (isCurrentApp ? STT.cyan : (isMe ? STT.sky : STT.zinc300)))
                 }
 
                 // User + TTY details
@@ -390,31 +405,40 @@ struct SessionsView: View {
                                 .clipShape(Capsule())
                         }
 
-                        if isMe {
+                        if isCurrentApp {
+                            Text("THIS APP")
+                                .font(STT.monoXs)
+                                .fontWeight(.bold)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(STT.cyan.opacity(0.22))
+                                .foregroundStyle(STT.cyan)
+                                .clipShape(Capsule())
+                        } else if isMe {
                             Text("CURRENT USER")
                                 .font(STT.monoXs)
                                 .fontWeight(.semibold)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
-                                .background(STT.cyan.opacity(0.18))
-                                .foregroundStyle(STT.cyan)
+                                .background(STT.zinc700.opacity(0.5))
+                                .foregroundStyle(STT.zinc300)
                                 .clipShape(Capsule())
                         }
 
                         // TTY badge
-                        HStack(spacing: 2) {
-                            Image(systemName: "terminal")
+                        HStack(spacing: 3) {
+                            Image(systemName: session.isNoTTY ? "network" : "terminal")
                                 .font(.system(size: 9))
-                            Text(session.tty)
+                            Text(session.isNoTTY ? "ssh (no tty)" : session.tty)
                                 .font(STT.monoXs)
                                 .fontWeight(.medium)
                         }
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(STT.zinc800)
-                        .foregroundStyle(STT.zinc300)
+                        .foregroundStyle(session.isNoTTY ? STT.amber : STT.zinc300)
                         .clipShape(RoundedRectangle(cornerRadius: 3))
-                        .overlay(RoundedRectangle(cornerRadius: 3).stroke(STT.zinc700, lineWidth: 0.5))
+                        .overlay(RoundedRectangle(cornerRadius: 3).stroke(session.isNoTTY ? STT.amber.opacity(0.3) : STT.zinc700, lineWidth: 0.5))
                     }
 
                     HStack(spacing: 8) {
@@ -474,20 +498,20 @@ struct SessionsView: View {
                     sessionToTerminate = session
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "xmark.circle.fill")
+                        Image(systemName: isCurrentApp ? "link.badge.plus" : "xmark.circle.fill")
                             .font(.system(size: 11))
-                        Text("Kick")
+                        Text(isCurrentApp ? "Disconnect" : "Kick")
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
-                    .background(STT.red.opacity(0.12))
-                    .foregroundStyle(STT.red)
+                    .background(isCurrentApp ? STT.amber.opacity(0.12) : STT.red.opacity(0.12))
+                    .foregroundStyle(isCurrentApp ? STT.amber : STT.red)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.red.opacity(0.3), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke((isCurrentApp ? STT.amber : STT.red).opacity(0.3), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .help("Terminate this login session (\(session.tty))")
+                .help(isCurrentApp ? "Disconnect current app connection" : "Terminate this login session (\(session.isNoTTY ? "PID \(session.pid)" : session.tty))")
             }
         }
     }
@@ -710,26 +734,28 @@ struct SessionsView: View {
     // MARK: - Terminate Confirmation Modal
 
     private func terminateConfirmationSheet(_ session: ActiveUserSession) -> some View {
+        let isCurrentApp = session.isCurrentAppSession
         let isMe = session.user == app.username
+        let sessionDisplay = session.isNoTTY ? (session.pid.isEmpty ? "SSH (no tty)" : "SSH PID \(session.pid)") : session.tty
 
         return STTModal(
-            title: "Terminate User Session",
-            subtitle: "Terminal: \(session.tty)",
-            width: 480,
-            height: 270,
+            title: isCurrentApp ? "Disconnect Current App Session" : "Terminate User Session",
+            subtitle: "Terminal / Session: \(sessionDisplay)",
+            width: 500,
+            height: 310,
             onClose: { sessionToTerminate = nil }
         ) {
             VStack(alignment: .leading, spacing: 14) {
-                if isMe {
+                if isCurrentApp {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 20))
                             .foregroundStyle(STT.amber)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Warning: Current App Connection")
+                            Text("Warning: Active App Connection")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(STT.amber)
-                            Text("This session matches your active user account '\(session.user)'. If you kick this terminal, your SSH shell may be disconnected.")
+                            Text("This is the active SSH connection used by macServerApp. Terminating this session will disconnect the app from the server.")
                                 .font(STT.monoXs)
                                 .foregroundStyle(STT.zinc300)
                         }
@@ -738,28 +764,57 @@ struct SessionsView: View {
                     .background(STT.amber.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.3), lineWidth: 1))
+                } else if isMe {
+                    HStack(spacing: 10) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundStyle(STT.cyan)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Extra User Session")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(STT.cyan)
+                            Text("This is a separate connection from your user account. Terminating this will NOT disconnect your current macServerApp session.")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc300)
+                        }
+                    }
+                    .padding(10)
+                    .background(STT.cyan.opacity(0.1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.cyan.opacity(0.25), lineWidth: 1))
                 } else {
-                    Text("Are you sure you want to forcibly terminate the session for user '\(session.user)' on terminal \(session.tty)? All running commands on this terminal will be terminated.")
+                    Text("Are you sure you want to forcibly terminate the session for user '\(session.user)' on terminal \(sessionDisplay)? All running commands on this session will be terminated.")
                         .font(.system(size: 13))
                         .foregroundStyle(STT.zinc200)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     HStack {
-                        Text("User:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 60, alignment: .leading)
+                        Text("User:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 70, alignment: .leading)
                         Text(session.user).font(STT.monoXs).fontWeight(.bold).foregroundStyle(STT.zinc200)
                     }
                     HStack {
-                        Text("TTY:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 60, alignment: .leading)
-                        Text(session.tty).font(STT.monoXs).foregroundStyle(STT.zinc200)
+                        Text("Terminal:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 70, alignment: .leading)
+                        Text(session.isNoTTY ? "SSH (no tty)" : session.tty).font(STT.monoXs).foregroundStyle(STT.zinc200)
                     }
                     HStack {
-                        Text("Host:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 60, alignment: .leading)
+                        Text("Host / IP:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 70, alignment: .leading)
                         Text(session.fromHost).font(STT.monoXs).foregroundStyle(STT.zinc200)
+                    }
+                    if !session.pid.isEmpty {
+                        HStack {
+                            Text("PID:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 70, alignment: .leading)
+                            Text(session.pid).font(STT.monoXs).foregroundStyle(STT.zinc200)
+                        }
+                    }
+                    HStack {
+                        Text("Logged in:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 70, alignment: .leading)
+                        Text(session.loginTime).font(STT.monoXs).foregroundStyle(STT.zinc200)
+                        Text("(\(session.isIdle ? "Idle " + session.idleTime : "Active now"))").font(STT.monoXs).foregroundStyle(session.isIdle ? STT.zinc500 : STT.emerald)
                     }
                     if !session.what.isEmpty {
                         HStack {
-                            Text("Running:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 60, alignment: .leading)
+                            Text("Running:").font(STT.monoXs).foregroundStyle(STT.zinc500).frame(width: 70, alignment: .leading)
                             Text(session.what).font(STT.monoXs).foregroundStyle(STT.zinc200)
                         }
                     }
@@ -776,7 +831,7 @@ struct SessionsView: View {
                     }
                     Spacer()
                     STTButton(
-                        title: "Confirm Terminate",
+                        title: isCurrentApp ? "Confirm Disconnect" : "Confirm Terminate",
                         symbol: "xmark.circle.fill",
                         kind: .destructive,
                         loading: app.terminatingSessionId == session.id

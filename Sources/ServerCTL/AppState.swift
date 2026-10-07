@@ -1422,9 +1422,16 @@ final class AppState: ObservableObject {
         terminatingSessionId = session.id
         defer { terminatingSessionId = nil }
         do {
-            let msg = try await self.session.terminateUserSession(tty: session.tty, pid: session.pid.isEmpty ? nil : session.pid)
-            log("Terminated session \(session.user) on \(session.tty): \(msg)", status: .success)
-            showToast("Terminated session on \(session.tty)")
+            let msg = try await self.session.terminateUserSession(
+                tty: session.tty,
+                pid: session.pid.isEmpty ? nil : session.pid,
+                user: session.user,
+                sessionId: session.sessionId.isEmpty ? nil : session.sessionId
+            )
+            let sessionLabel = session.isNoTTY ? (session.pid.isEmpty ? "notty" : "PID \(session.pid)") : session.tty
+            log("Terminated session \(session.user) on \(sessionLabel): \(msg)", status: .success)
+            showToast("Terminated session on \(sessionLabel)")
+            try? await Task.sleep(nanoseconds: 500_000_000)
             await refreshActiveSessions()
             return true
         } catch {
@@ -1432,6 +1439,19 @@ final class AppState: ObservableObject {
             showToast("Failed to terminate session: \(error.localizedDescription)", isError: true)
             return false
         }
+    }
+
+    func terminateAllOtherSessions() async -> Int {
+        guard isConnected else { return 0 }
+        let toKick = activeSessions.filter { !$0.isCurrentAppSession }
+        guard !toKick.isEmpty else { return 0 }
+        var kicked = 0
+        for s in toKick {
+            let ok = await terminateSession(session: s)
+            if ok { kicked += 1 }
+        }
+        await refreshActiveSessions()
+        return kicked
     }
 
     func broadcastMessage(_ text: String) async -> Bool {
