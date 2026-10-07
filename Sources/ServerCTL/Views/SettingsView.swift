@@ -341,6 +341,13 @@ struct SettingsView: View {
                         Spacer()
                         HStack(spacing: 8) {
                             STTButton(
+                                title: app.activeSessions.isEmpty ? "Active Sessions" : "Active Sessions (\(app.activeSessions.count))",
+                                symbol: "person.2.fill",
+                                kind: .outline
+                            ) {
+                                app.page = .sessions
+                            }
+                            STTButton(
                                 title: loadingUsers ? "Loading…" : "Refresh Users",
                                 symbol: "arrow.clockwise",
                                 kind: .outline,

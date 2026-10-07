@@ -36,7 +36,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case dashboard, files, projects, pm2, benchmark, docker, mongo, nginx, terminal, settings
+    case dashboard, files, projects, pm2, benchmark, docker, mongo, nginx, terminal, sessions, settings
     var id: String { rawValue }
 
     var title: String {
@@ -50,6 +50,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .mongo: return "MongoDB"
         case .nginx: return "Nginx"
         case .terminal: return "Terminal"
+        case .sessions: return "Sessions"
         case .settings: return "Settings"
         }
     }
@@ -65,6 +66,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .mongo: return "Browse data in Docker MongoDB"
         case .nginx: return "Web server & reverse proxy"
         case .terminal: return "Interactive SSH shell"
+        case .sessions: return "Live users, SSH logins & session control"
         case .settings: return "Connection & paths"
         }
     }
@@ -80,6 +82,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .mongo: return "cylinder.split.1x2"
         case .nginx: return "globe"
         case .terminal: return "chevron.left.forwardslash.chevron.right"
+        case .sessions: return "person.2.fill"
         case .settings: return "gearshape"
         }
     }
@@ -110,6 +113,15 @@ final class AppState: ObservableObject {
     @Published var cronLogs: String = ""
     @Published var loadingCronJobs: Bool = false
     @Published var loadingCronLogs: Bool = false
+
+    // MARK: - Active Sessions & Logins
+    @Published var activeSessions: [ActiveUserSession] = []
+    @Published var loginHistory: [LoginAuditEntry] = []
+    @Published var failedLogins: [FailedLoginEntry] = []
+    @Published var loadingSessions: Bool = false
+    @Published var terminatingSessionId: String? = nil
+    private var knownSessionKeys: Set<String> = []
+    private var hasTrackedInitialSessions: Bool = false
 
     @Published var host = UserDefaults.standard.string(forKey: "stt.host") ?? "010-p"
     @Published var port = UserDefaults.standard.string(forKey: "stt.port") ?? "49779"
@@ -371,6 +383,11 @@ final class AppState: ObservableObject {
         mongoAvailable = false
         mongoContainerID = nil
         benchmarkTarget = ""
+        activeSessions = []
+        loginHistory = []
+        failedLogins = []
+        knownSessionKeys.removeAll()
+        hasTrackedInitialSessions = false
         page = .dashboard
         if !quiet {
             log("SSH disconnected", status: .success)
@@ -1335,22 +1352,105 @@ final class AppState: ObservableObject {
             }
         }
 
-        if let whoRaw = try? await session.exec("who 2>/dev/null || w -h 2>/dev/null") {
-            let lines = whoRaw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            for line in lines {
-                let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-                if parts.count >= 2 {
-                    let username = String(parts[0])
-                    let tty = String(parts[1])
-                    NotificationManager.shared.sendNotification(
-                        title: "👤 New User Logged In",
-                        body: "User '\(username)' logged in on \(tty).",
-                        identifierKey: "user_login_\(username)_\(tty)",
-                        cooldownSeconds: 600
-                    )
-                }
+        // Live sessions audit and new login detection
+        if let sessions = try? await session.fetchActiveUserSessions() {
+            await MainActor.run {
+                self.processActiveSessionsPoll(sessions)
             }
         }
+    }
+
+    private func processActiveSessionsPoll(_ currentSessions: [ActiveUserSession]) {
+        let currentKeys = Set(currentSessions.map { $0.id })
+
+        if !hasTrackedInitialSessions {
+            // Seed baseline on first poll so pre-existing sessions do not cause notification spam
+            knownSessionKeys = currentKeys
+            hasTrackedInitialSessions = true
+            activeSessions = currentSessions
+            return
+        }
+
+        // Identify newly connected sessions
+        let newKeys = currentKeys.subtracting(knownSessionKeys)
+        for key in newKeys {
+            if let s = currentSessions.first(where: { $0.id == key }) {
+                let fromInfo = (s.fromHost.isEmpty || s.fromHost == "local") ? "" : " from \(s.fromHost)"
+                let cmdInfo = (s.what.isEmpty || s.what == "shell") ? "" : " (\(s.what))"
+                NotificationManager.shared.sendNotification(
+                    title: "👤 New User Logged In",
+                    body: "User '\(s.user)' logged in on \(s.tty)\(fromInfo)\(cmdInfo).",
+                    identifierKey: "user_login_\(s.id)",
+                    cooldownSeconds: 86400
+                )
+                log("New user session detected: \(s.user) on \(s.tty)\(fromInfo)")
+            }
+        }
+
+        // Log sessions that ended
+        let departedKeys = knownSessionKeys.subtracting(currentKeys)
+        for key in departedKeys {
+            if let old = activeSessions.first(where: { $0.id == key }) {
+                log("Session ended: \(old.user) on \(old.tty)")
+            }
+        }
+
+        knownSessionKeys = currentKeys
+        activeSessions = currentSessions
+    }
+
+    func refreshActiveSessions() async {
+        guard isConnected else { return }
+        loadingSessions = true
+        defer { loadingSessions = false }
+        do {
+            let sessions = try await session.fetchActiveUserSessions()
+            let history = (try? await session.fetchLoginAuditHistory(limit: 30)) ?? []
+            let failed = (try? await session.fetchFailedLogins(limit: 20)) ?? []
+            await MainActor.run {
+                self.processActiveSessionsPoll(sessions)
+                self.loginHistory = history
+                self.failedLogins = failed
+            }
+        } catch {
+            showToast("Failed to refresh sessions: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func terminateSession(session: ActiveUserSession) async -> Bool {
+        guard isConnected else { return false }
+        terminatingSessionId = session.id
+        defer { terminatingSessionId = nil }
+        do {
+            let msg = try await self.session.terminateUserSession(tty: session.tty, pid: session.pid.isEmpty ? nil : session.pid)
+            log("Terminated session \(session.user) on \(session.tty): \(msg)", status: .success)
+            showToast("Terminated session on \(session.tty)")
+            await refreshActiveSessions()
+            return true
+        } catch {
+            log("Failed to terminate session on \(session.tty): \(error.localizedDescription)", status: .failure)
+            showToast("Failed to terminate session: \(error.localizedDescription)", isError: true)
+            return false
+        }
+    }
+
+    func broadcastMessage(_ text: String) async -> Bool {
+        guard isConnected else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        do {
+            let msg = try await self.session.broadcastWallMessage(trimmed)
+            log("Broadcasted wall message: \(trimmed)", status: .success)
+            showToast(msg.isEmpty ? "Broadcast message sent to all users" : msg)
+            return true
+        } catch {
+            showToast("Failed to broadcast: \(error.localizedDescription)", isError: true)
+            return false
+        }
+    }
+
+    func openSessions() {
+        page = .sessions
     }
 
     // MARK: - System Resource Cleaning (Temp, RAM, Swap, CPU)

@@ -21,6 +21,7 @@ struct MainShell: View {
                         case .mongo: MongoView()
                         case .nginx: NginxView()
                         case .terminal: TerminalScreen()
+                        case .sessions: SessionsView()
                         case .settings: SettingsView()
                         }
                     }
@@ -310,6 +311,21 @@ struct SidebarView: View {
                         .fill(STT.amber)
                         .frame(width: 6, height: 6)
                         .shadow(color: STT.amber.opacity(0.85), radius: 3)
+                }
+                if page == .sessions && !app.activeSessions.isEmpty {
+                    HStack(spacing: 3) {
+                        Circle().fill(STT.emerald).frame(width: 5, height: 5)
+                        if !app.sidebarCollapsed {
+                            Text("\(app.activeSessions.count)")
+                                .font(STT.monoXs)
+                                .fontWeight(.bold)
+                                .foregroundStyle(STT.emerald)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(STT.emerald.opacity(0.14))
+                    .clipShape(Capsule())
                 }
                 Spacer(minLength: 0)
             }

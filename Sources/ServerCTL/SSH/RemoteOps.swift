@@ -3970,6 +3970,188 @@ extension SSHSession {
         result.isSuccess = true
         return result
     }
+
+    // MARK: - Active User Sessions & Login Auditing
+
+    func fetchActiveUserSessions() async throws -> [ActiveUserSession] {
+        let script = #"""
+        set +e
+        if command -v w >/dev/null 2>&1; then
+            w -h 2>/dev/null | while IFS= read -r line; do
+                [ -z "$line" ] && continue
+                u=$(echo "$line" | awk '{print $1}')
+                t=$(echo "$line" | awk '{print $2}')
+                t="${t#/dev/}"
+                f=$(echo "$line" | awk '{print $3}')
+                [ -z "$f" ] || [ "$f" = "-" ] && f="local"
+                logintime=$(echo "$line" | awk '{print $4}')
+                idle=$(echo "$line" | awk '{print $5}')
+                cmd=$(echo "$line" | awk '{for(i=8;i<=NF;i++) printf "%s ", $i; print ""}' | sed 's/[ \t]*$//')
+                [ -z "$cmd" ] && cmd="shell"
+                p=$(ps -t "$t" -o pid= 2>/dev/null | head -n 1 | tr -d ' ' || echo "")
+                echo "$u|$t|$f|$logintime|$idle|$p|$cmd"
+            done
+        else
+            who -u 2>/dev/null || who 2>/dev/null | while IFS= read -r line; do
+                [ -z "$line" ] && continue
+                u=$(echo "$line" | awk '{print $1}')
+                t=$(echo "$line" | awk '{print $2}')
+                t="${t#/dev/}"
+                logintime=$(echo "$line" | awk '{print $3" "$4}')
+                f=$(echo "$line" | awk '{print $NF}' | tr -d '()')
+                [ -z "$f" ] && f="local"
+                p=$(echo "$line" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+$/) print $i}' | head -n 1)
+                echo "$u|$t|$f|$logintime|0s|$p|shell"
+            done
+        fi
+        """#
+
+        let raw = try await exec(script, timeout: 8)
+        let lines = raw.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        var list: [ActiveUserSession] = []
+
+        for line in lines {
+            let p = line.components(separatedBy: "|")
+            guard p.count >= 7 else { continue }
+            let user = p[0].trimmingCharacters(in: .whitespaces)
+            let tty = p[1].trimmingCharacters(in: .whitespaces)
+            let fromHost = p[2].trimmingCharacters(in: .whitespaces)
+            let loginTime = p[3].trimmingCharacters(in: .whitespaces)
+            let idleTime = p[4].trimmingCharacters(in: .whitespaces)
+            let pid = p[5].trimmingCharacters(in: .whitespaces)
+            let what = p[6].trimmingCharacters(in: .whitespaces)
+
+            guard !user.isEmpty && !tty.isEmpty else { continue }
+
+            list.append(ActiveUserSession(
+                user: user,
+                tty: tty,
+                fromHost: fromHost,
+                loginTime: loginTime,
+                idleTime: idleTime,
+                what: what,
+                pid: pid,
+                isCurrentAppSession: false
+            ))
+        }
+        return list
+    }
+
+    func fetchLoginAuditHistory(limit: Int = 30) async throws -> [LoginAuditEntry] {
+        let script = "last -n \(limit) 2>/dev/null || true"
+        let raw = try await exec(script, timeout: 8)
+        let lines = raw.components(separatedBy: "\n").filter {
+            let t = $0.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && !t.contains("wtmp begins")
+        }
+
+        var results: [LoginAuditEntry] = []
+        for line in lines {
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard parts.count >= 4 else { continue }
+
+            let user = parts[0]
+            let tty = parts[1]
+            let fromHost: String
+            let loginTime: String
+            let logoutTime: String
+            let duration: String
+
+            if user.lowercased() == "reboot" {
+                fromHost = "kernel"
+                loginTime = parts.dropFirst(2).prefix(4).joined(separator: " ")
+                logoutTime = line.lowercased().contains("still running") ? "still running" : "reboot"
+                duration = ""
+            } else {
+                fromHost = parts[2].hasPrefix(":") || parts[2].contains(".") || parts[2].contains("tmux") ? parts[2] : "local"
+                let remaining = line.lowercased()
+                if remaining.contains("still logged in") {
+                    logoutTime = "still logged in"
+                    loginTime = parts.dropFirst(fromHost == "local" ? 2 : 3).prefix(4).joined(separator: " ")
+                    duration = "Active"
+                } else if let dashIdx = parts.firstIndex(of: "-") {
+                    let beforeDash = parts.prefix(upTo: dashIdx)
+                    loginTime = beforeDash.suffix(4).joined(separator: " ")
+                    logoutTime = parts.count > dashIdx + 1 ? parts[dashIdx + 1] : "logged out"
+                    duration = parts.last?.hasPrefix("(") == true ? parts.last ?? "" : ""
+                } else {
+                    loginTime = parts.dropFirst(2).prefix(4).joined(separator: " ")
+                    logoutTime = "closed"
+                    duration = ""
+                }
+            }
+
+            results.append(LoginAuditEntry(
+                user: user,
+                tty: tty,
+                fromHost: fromHost,
+                loginTime: loginTime,
+                logoutTime: logoutTime,
+                duration: duration
+            ))
+        }
+        return results
+    }
+
+    func fetchFailedLogins(limit: Int = 20) async throws -> [FailedLoginEntry] {
+        let script = #"""
+        set +e
+        if command -v lastb >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            sudo -n lastb -n \#(limit) 2>/dev/null | head -n \#(limit)
+        elif [ -r /var/log/auth.log ]; then
+            grep -E 'Failed password|authentication failure' /var/log/auth.log 2>/dev/null | tail -n \#(limit)
+        elif [ -r /var/log/secure ]; then
+            grep -E 'Failed password|authentication failure' /var/log/secure 2>/dev/null | tail -n \#(limit)
+        elif sudo -n true 2>/dev/null; then
+            sudo -n grep -E 'Failed password|authentication failure' /var/log/auth.log /var/log/secure 2>/dev/null | tail -n \#(limit)
+        fi
+        """#
+
+        let raw = (try? await exec(script, timeout: 8)) ?? ""
+        let lines = raw.components(separatedBy: "\n").filter {
+            let t = $0.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && !t.contains("btmp begins")
+        }
+
+        var results: [FailedLoginEntry] = []
+        for line in lines {
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard !parts.isEmpty else { continue }
+            let user = parts[0]
+            let source = parts.count > 2 ? parts[2] : "unknown"
+            let time = parts.count > 5 ? parts.suffix(parts.count - 3).prefix(4).joined(separator: " ") : ""
+            results.append(FailedLoginEntry(
+                user: user,
+                source: source,
+                timestamp: time.isEmpty ? "Recent" : time,
+                message: line
+            ))
+        }
+        return results
+    }
+
+    func terminateUserSession(tty: String, pid: String?) async throws -> String {
+        let safeTty = tty.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "/dev/", with: "")
+        let safePid = (pid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var commands: [String] = []
+        if !safePid.isEmpty, let p = Int(safePid), p > 1 {
+            commands.append("kill -9 \(p) 2>/dev/null || sudo -n kill -9 \(p) 2>/dev/null")
+        }
+        commands.append("pkill -9 -t '\(safeTty)' 2>/dev/null || sudo -n pkill -9 -t '\(safeTty)' 2>/dev/null")
+        commands.append("fuser -k -9 '/dev/\(safeTty)' 2>/dev/null || sudo -n fuser -k -9 '/dev/\(safeTty)' 2>/dev/null")
+
+        let cmdStr = commands.joined(separator: " ; ")
+        let res = await execAllowFail(cmdStr, timeout: 10)
+        return res.stdout.isEmpty ? "Termination signal sent to \(safeTty)" : res.stdout
+    }
+
+    func broadcastWallMessage(_ message: String) async throws -> String {
+        let clean = message.replacingOccurrences(of: "'", with: "'\\''")
+        let script = "printf '%s\\n' '\(clean)' | wall 2>&1 || sudo -n wall '\(clean)' 2>&1"
+        let res = await execAllowFail(script, timeout: 8)
+        return res.stdout.isEmpty ? "Broadcast sent" : res.stdout
+    }
 }
 
 

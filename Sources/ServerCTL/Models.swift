@@ -1046,6 +1046,50 @@ struct SSLCertInfo: Identifiable, Hashable {
     var isWarning: Bool { daysRemaining > 0 && daysRemaining <= 14 }
 }
 
+// MARK: - Active Sessions & Login Audit Models
+
+struct ActiveUserSession: Identifiable, Equatable, Hashable {
+    var id: String { "\(user)@\(tty):\(loginTime)" }
+    var user: String
+    var tty: String               // e.g. "pts/0", "tty1"
+    var fromHost: String          // e.g. "192.168.1.10" or "local"
+    var loginTime: String         // e.g. "17:35" or "2026-10-07 17:35"
+    var idleTime: String          // e.g. "0.00s", "14m", "."
+    var what: String              // e.g. "zsh", "htop", "bash"
+    var pid: String               // process ID of the login shell
+    var isCurrentAppSession: Bool = false
+
+    var isRoot: Bool { user.lowercased() == "root" }
+    var isIdle: Bool {
+        let trimmed = idleTime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed == "." || trimmed.contains("s") || trimmed == "0" || trimmed == "0.00s" {
+            return false
+        }
+        return true
+    }
+}
+
+struct LoginAuditEntry: Identifiable, Equatable, Hashable {
+    var id: String { "\(user)_\(tty)_\(loginTime)_\(logoutTime)" }
+    var user: String
+    var tty: String
+    var fromHost: String
+    var loginTime: String
+    var logoutTime: String        // "still logged in", "crash", "down", or logout time
+    var duration: String          // "(01:30)" or ""
+    var isStillLoggedIn: Bool { logoutTime.lowercased().contains("still logged in") }
+    var isSystemReboot: Bool { user.lowercased().contains("reboot") || user.lowercased().contains("shutdown") }
+}
+
+struct FailedLoginEntry: Identifiable, Equatable, Hashable {
+    var id: String { "\(user)_\(source)_\(timestamp)" }
+    var user: String
+    var source: String
+    var timestamp: String
+    var message: String
+}
+
+
 
 
 

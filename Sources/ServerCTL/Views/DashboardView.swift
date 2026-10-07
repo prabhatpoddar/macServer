@@ -490,6 +490,9 @@ struct DashboardView: View {
                                 _ = try await app.session.nginxReload()
                             }
                         }
+                        STTButton(title: app.activeSessions.isEmpty ? "Sessions" : "Sessions (\(app.activeSessions.count))", symbol: "person.2.fill", kind: .normal) {
+                            app.page = .sessions
+                        }
                         STTButton(title: "Terminal Shell", symbol: "terminal.fill", kind: .primary) {
                             app.page = .terminal
                         }
