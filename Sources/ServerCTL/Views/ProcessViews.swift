@@ -595,12 +595,14 @@ struct PM2View: View {
                             openBranchSwitcher(p)
                         } label: {
                             HStack(spacing: 4) {
+                                let displayBranch = (p.branch.isEmpty || p.branch == "HEAD" || p.branch == "origin" || p.branch.hasPrefix("(HEAD")) ? "branch" : p.branch
+                                let isPlaceholder = displayBranch == "branch"
                                 Image(systemName: "arrow.triangle.branch")
                                     .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(p.branch.isEmpty ? STT.zinc500 : STT.cyan)
-                                Text(p.branch.isEmpty ? "branch" : p.branch)
+                                    .foregroundStyle(isPlaceholder ? STT.zinc500 : STT.cyan)
+                                Text(displayBranch)
                                     .font(STT.monoXs)
-                                    .foregroundStyle(p.branch.isEmpty ? STT.zinc500 : STT.zinc200)
+                                    .foregroundStyle(isPlaceholder ? STT.zinc500 : STT.zinc200)
                                     .lineLimit(1)
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 7, weight: .bold))
@@ -613,7 +615,7 @@ struct PM2View: View {
                             .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.border, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
-                        .help("Git branch: \(p.branch.isEmpty ? "Click to fetch" : p.branch). Click to switch branch.")
+                        .help("Git branch: \((p.branch.isEmpty || p.branch == "HEAD" || p.branch == "origin") ? "Click to fetch" : p.branch). Click to switch branch.")
                     }
                     .frame(width: 105, alignment: .leading)
 
@@ -747,8 +749,9 @@ struct PM2View: View {
 
     private func openBranchSwitcher(_ p: PM2Process) {
         branchTarget = p
-        currentBranchName = p.branch
-        availableBranches = p.branch.isEmpty ? [] : [p.branch]
+        let clean = (p.branch == "HEAD" || p.branch == "origin" || p.branch.hasPrefix("(HEAD")) ? "" : p.branch
+        currentBranchName = clean
+        availableBranches = clean.isEmpty ? [] : [clean]
         branchError = nil
         branchFilterQuery = ""
         Task {

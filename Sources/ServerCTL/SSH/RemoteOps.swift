@@ -277,6 +277,14 @@ for p in procs:
     if cwd and os.path.isdir(os.path.join(cwd, ".git")):
         try:
             branch = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+            if branch in ("HEAD", "origin") or branch.startswith("(HEAD"):
+                try:
+                    branch = subprocess.check_output(["git", "-C", cwd, "describe", "--tags", "--exact-match"], stderr=subprocess.DEVNULL, text=True).strip()
+                except Exception:
+                    try:
+                        branch = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+                    except Exception:
+                        branch = ""
         except Exception:
             pass
 
@@ -2063,6 +2071,8 @@ def git(cmd):
     except Exception:
         return ""
 branch = git(["rev-parse","--abbrev-ref","HEAD"]) if is_git else ""
+if branch in ("HEAD", "origin") or branch.startswith("(HEAD"):
+    branch = git(["describe", "--tags", "--exact-match"]) or git(["rev-parse", "--short", "HEAD"])
 remote = git(["config","--get","remote.origin.url"]) if is_git else ""
 updated_at = git(["log","-1","--format=%cI"]) if is_git else ""
 pkgp = os.path.join(p, "package.json")
@@ -2134,6 +2144,55 @@ PY
         )
     }
 
+    static func cleanBranchName(_ raw: String) -> String? {
+        var b = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if b.isEmpty { return nil }
+        if b.hasPrefix("* ") {
+            b = String(b.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        // Reject symbolic pointers (e.g., "origin/HEAD -> origin/main" or "HEAD -> origin/main")
+        if b.contains("->") {
+            return nil
+        }
+        // Reject detached head or detached commit markers
+        if b == "HEAD" || b == "origin" || b.hasPrefix("(HEAD") || b.hasPrefix("(no branch") {
+            return nil
+        }
+
+        // Strip refs/heads/ for local branches
+        if b.hasPrefix("refs/heads/") {
+            b = String(b.dropFirst("refs/heads/".count))
+        } else if b.hasPrefix("refs/remotes/") {
+            // Strip refs/remotes/<remote_name>/
+            let remPath = String(b.dropFirst("refs/remotes/".count))
+            let parts = remPath.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true)
+            if parts.count == 2 {
+                b = String(parts[1])
+            } else {
+                return nil
+            }
+        } else if b.hasPrefix("remotes/") {
+            // Strip remotes/<remote_name>/
+            let remPath = String(b.dropFirst("remotes/".count))
+            let parts = remPath.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true)
+            if parts.count == 2 {
+                b = String(parts[1])
+            } else {
+                return nil
+            }
+        } else if b.hasPrefix("origin/") {
+            b = String(b.dropFirst("origin/".count))
+        }
+
+        b = b.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Filter out any leftover fake or symbolic refs
+        if b.isEmpty || b == "HEAD" || b == "origin" || b.hasSuffix("/HEAD") || b.hasPrefix("(HEAD") || b.contains(" ") {
+            return nil
+        }
+        return b
+    }
+
     func fetchGitBranches(path: String) async throws -> (current: String, branches: [String]) {
         let safe = path.replacingOccurrences(of: "'", with: "'\\''")
         let script = """
@@ -2143,7 +2202,7 @@ PY
         CURRENT=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
         echo "CURRENT=$CURRENT"
         echo "===BRANCHES==="
-        git branch -a --format='%(refname:short)' 2>/dev/null || git branch -a 2>/dev/null
+        git for-each-ref --format='%(refname)' refs/heads refs/remotes 2>/dev/null || git branch -a 2>/dev/null
         """
         let result = await execAllowFail(script, timeout: 20)
         let out = result.stdout
@@ -2159,16 +2218,16 @@ PY
             } else if line == "===BRANCHES===" {
                 inBranches = true
             } else if inBranches && !line.isEmpty {
-                var b = line
-                if b.hasPrefix("* ") { b = String(b.dropFirst(2)).trimmingCharacters(in: .whitespaces) }
-                if b.hasPrefix("remotes/") { b = String(b.dropFirst(8)) }
-                if b.hasPrefix("origin/") { b = String(b.dropFirst(7)) }
-                if b != "HEAD" && !b.hasPrefix("HEAD ->") && !b.isEmpty {
+                if let b = Self.cleanBranchName(line) {
                     if !branches.contains(b) {
                         branches.append(b)
                     }
                 }
             }
+        }
+
+        if current == "HEAD" || current == "origin" || current.hasPrefix("(HEAD") {
+            current = ""
         }
         if !current.isEmpty && !branches.contains(current) {
             branches.insert(current, at: 0)
@@ -2186,6 +2245,10 @@ PY
         ST=$?
         if [ $ST -ne 0 ]; then
           OUT=$(git switch '\(safeBranch)' 2>&1)
+          ST=$?
+        fi
+        if [ $ST -ne 0 ]; then
+          OUT=$(git checkout -B '\(safeBranch)' 'origin/\(safeBranch)' 2>&1)
           ST=$?
         fi
         echo "$OUT"
