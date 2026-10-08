@@ -143,6 +143,226 @@ extension SSHSession {
         let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
         let script = """
 set +e
+inspect_procs() {
+  python3 - "$1" << 'PY' 2>/dev/null || true
+import sys, json, os, subprocess, re
+
+try:
+    procs = json.loads(sys.argv[1])
+except Exception:
+    procs = []
+
+# 1. Parse all TCP listening ports from /proc/net/tcp and /proc/net/tcp6
+inode_to_port = {}
+system_listening_ports = set()
+for net_file in ('/proc/net/tcp', '/proc/net/tcp6'):
+    if os.path.isfile(net_file):
+        try:
+            with open(net_file, 'r') as f:
+                for line in f.readlines()[1:]:
+                    parts = line.split()
+                    if len(parts) >= 10 and parts[3] == '0A':
+                        local_addr = parts[1]
+                        colon = local_addr.find(':')
+                        if colon != -1:
+                            try:
+                                pt = int(local_addr[colon+1:], 16)
+                                ino = parts[9]
+                                if 0 < pt < 65536:
+                                    inode_to_port[ino] = pt
+                                    system_listening_ports.add(pt)
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+
+# 2. Build process tree, cwd map, and listening ports per PID from /proc
+ppid_map = {}
+pid_listening = {}
+pid_cwd = {}
+pid_cmd = {}
+
+try:
+    for p_str in os.listdir('/proc'):
+        if p_str.isdigit():
+            p_id = int(p_str)
+            # Sockets in /proc/[pid]/fd
+            fd_dir = f'/proc/{p_str}/fd'
+            if os.path.isdir(fd_dir):
+                try:
+                    for fd in os.listdir(fd_dir):
+                        try:
+                            tgt = os.readlink(os.path.join(fd_dir, fd))
+                            if tgt.startswith('socket:['):
+                                ino = tgt[8:-1]
+                                if ino in inode_to_port:
+                                    pid_listening.setdefault(p_id, set()).add(inode_to_port[ino])
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            # Cwd
+            try:
+                pid_cwd[p_id] = os.readlink(f'/proc/{p_str}/cwd')
+            except Exception:
+                pass
+            # Stat for ppid
+            try:
+                with open(f'/proc/{p_str}/stat', 'r') as f:
+                    c = f.read()
+                    rp = c.rfind(')')
+                    if rp != -1:
+                        ppid = int(c[rp+2:].split()[1])
+                        ppid_map.setdefault(ppid, []).append(p_id)
+            except Exception:
+                pass
+            # Cmdline
+            try:
+                with open(f'/proc/{p_str}/cmdline', 'rb') as f:
+                    pid_cmd[p_id] = f.read().replace(b'\\x00', b' ').decode('utf-8', errors='ignore')
+            except Exception:
+                pass
+except Exception:
+    pass
+
+# 3. Also parse output from ss / netstat / lsof for additional PID-port mappings
+try:
+    sock_out = subprocess.check_output("ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null", shell=True, text=True, stderr=subprocess.DEVNULL)
+    for line in sock_out.splitlines():
+        pids = [int(x) for x in re.findall(r'pid=(\\d+)', line)]
+        if not pids and 'LISTEN' in line:
+            toks = line.split()
+            if len(toks) >= 2 and toks[1].isdigit():
+                pids.append(int(toks[1]))
+            for t in toks:
+                if '/' in t:
+                    first = t.split('/')[0]
+                    if first.isdigit():
+                        pids.append(int(first))
+        for m in re.finditer(r':(\\d+)(?:\\s+|\\*|$)', line):
+            pt = int(m.group(1))
+            if 0 < pt < 65536:
+                system_listening_ports.add(pt)
+                for p_id in pids:
+                    pid_listening.setdefault(p_id, set()).add(pt)
+except Exception:
+    pass
+
+def extract_arg_ports(args_val):
+    res = set()
+    if not args_val: return res
+    if isinstance(args_val, str):
+        for val in re.findall(r'(?:-p|--port)[=\\s]+(\\d+)', args_val):
+            if 0 < int(val) < 65536: res.add(int(val))
+    elif isinstance(args_val, list):
+        for i, a in enumerate(args_val):
+            if a in ('-p', '--port') and i + 1 < len(args_val):
+                v = str(args_val[i + 1]).strip()
+                if v.isdigit() and 0 < int(v) < 65536: res.add(int(v))
+            elif isinstance(a, str) and a.startswith(('-p=', '--port=')):
+                v = a.split('=', 1)[1].strip()
+                if v.isdigit() and 0 < int(v) < 65536: res.add(int(v))
+    return res
+
+for p in procs:
+    name = p.get("name") or ""
+    pm_id = p.get("pm_id")
+    if pm_id is None:
+        pm_id = (p.get("pm2_env") or {}).get("pm_id", 0)
+    root_pid = p.get("pid") or 0
+    pm2_env = p.get("pm2_env") or {}
+    cwd = pm2_env.get("pm_cwd") or ""
+
+    branch = ""
+    if cwd and os.path.isdir(os.path.join(cwd, ".git")):
+        try:
+            branch = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+        except Exception:
+            pass
+
+    ports = set()
+
+    # Step A: Check root_pid and all its child / descendant processes
+    if root_pid > 0:
+        desc = [root_pid]
+        queue = [root_pid]
+        while queue:
+            curr = queue.pop(0)
+            for ch in ppid_map.get(curr, []):
+                if ch not in desc:
+                    desc.append(ch)
+                    queue.append(ch)
+        for d in desc:
+            for pt in pid_listening.get(d, []):
+                ports.add(pt)
+
+    # Step B: Check any running node / next / python process with matching cwd
+    if cwd and os.path.isdir(cwd):
+        real_cwd = os.path.realpath(cwd)
+        for p_id, p_cwd in pid_cwd.items():
+            if p_cwd == cwd or p_cwd == real_cwd or p_cwd.startswith(real_cwd + "/"):
+                cmd = pid_cmd.get(p_id, "").lower()
+                if any(x in cmd for x in ("node", "next", "npm", "yarn", "pnpm", "bun", "python", "server")):
+                    for pt in pid_listening.get(p_id, []):
+                        ports.add(pt)
+
+    # Step C: Check PM2 args and node_args
+    ports.update(extract_arg_ports(pm2_env.get("args")))
+    ports.update(extract_arg_ports(pm2_env.get("node_args")))
+
+    # Step D: Check PORT in env
+    env_dict = pm2_env.get("env") or {}
+    for env_src in (env_dict, pm2_env):
+        for k in ("PORT", "port", "NEXT_PUBLIC_PORT"):
+            val = env_src.get(k)
+            if val is not None and str(val).strip().isdigit():
+                v = int(str(val).strip())
+                if 0 < v < 65536: ports.add(v)
+
+    # Step E: Check .env files in cwd
+    if not ports and cwd and os.path.isdir(cwd):
+        for ef in (".env.production", ".env.local", ".env", ".env.development"):
+            ep = os.path.join(cwd, ef)
+            if os.path.isfile(ep):
+                try:
+                    with open(ep, "r", errors="ignore") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line.startswith(("PORT=", "NEXT_PUBLIC_PORT=")):
+                                val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                                if val.isdigit() and 0 < int(val) < 65536:
+                                    ports.add(int(val))
+                                    break
+                except Exception:
+                    pass
+                if ports: break
+
+    # Step F: Check package.json scripts (e.g. next start -p 3000)
+    if not ports and cwd and os.path.isdir(cwd):
+        pkg_p = os.path.join(cwd, "package.json")
+        if os.path.isfile(pkg_p):
+            try:
+                pkg_data = json.load(open(pkg_p, "r", errors="ignore"))
+                scripts = pkg_data.get("scripts") or {}
+                for sc in ("start", "dev"):
+                    cmd_str = scripts.get(sc) or ""
+                    for val in re.findall(r'(?:-p|--port)[=\\s]+(\\d+)', cmd_str):
+                        if 0 < int(val) < 65536: ports.add(int(val))
+                    for val in re.findall(r'PORT=(\\d+)', cmd_str):
+                        if 0 < int(val) < 65536: ports.add(int(val))
+                deps = {}
+                deps.update(pkg_data.get("dependencies") or {})
+                deps.update(pkg_data.get("devDependencies") or {})
+                if not ports and "next" in deps:
+                    if 3000 in system_listening_ports:
+                        ports.add(3000)
+            except Exception:
+                pass
+
+    port_str = ", ".join(str(x) for x in sorted(ports))
+    print(f"{pm_id}:::{name}:::{branch}:::{port_str}")
+PY
+}
 list_pm2() {
   export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
   [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
@@ -155,24 +375,8 @@ if echo "$OUT" | grep -q '^\\['; then
   echo "$OUT"
   echo "___PORTS___"
   (ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null) || true
-  echo "___BRANCHES___"
-  python3 - "$OUT" << 'PY' 2>/dev/null || true
-import sys, json, os, subprocess
-try:
-    procs = json.loads(sys.argv[1])
-    for p in procs:
-        cwd = (p.get("pm2_env") or {}).get("pm_cwd") or ""
-        name = p.get("name") or ""
-        if cwd and os.path.isdir(os.path.join(cwd, ".git")):
-            try:
-                b = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-                if b:
-                    print(f"{name}:::{b}")
-            except Exception:
-                pass
-except Exception:
-    pass
-PY
+  echo "___META___"
+  inspect_procs "$OUT"
   exit 0
 fi
 if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
@@ -181,24 +385,8 @@ if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
     echo "$OUT"
     echo "___PORTS___"
     (ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null) || true
-    echo "___BRANCHES___"
-    python3 - "$OUT" << 'PY' 2>/dev/null || true
-import sys, json, os, subprocess
-try:
-    procs = json.loads(sys.argv[1])
-    for p in procs:
-        cwd = (p.get("pm2_env") or {}).get("pm_cwd") or ""
-        name = p.get("name") or ""
-        if cwd and os.path.isdir(os.path.join(cwd, ".git")):
-            try:
-                b = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
-                if b:
-                    print(f"{name}:::{b}")
-            except Exception:
-                pass
-except Exception:
-    pass
-PY
+    echo "___META___"
+    inspect_procs "$OUT"
     exit 0
   fi
 fi
@@ -214,6 +402,27 @@ exit 1
         var jsonPart = combined
         var pidToPorts: [Int: [Int]] = [:]
         var nameToBranch: [String: String] = [:]
+        var pmIdToPort: [Int: String] = [:]
+        var nameToPort: [String: String] = [:]
+
+        if combined.contains("___META___") {
+            let mParts = combined.components(separatedBy: "___META___")
+            if mParts.count > 1 {
+                for line in mParts[1].components(separatedBy: CharacterSet.newlines) {
+                    let segs = line.components(separatedBy: ":::")
+                    if segs.count >= 4 {
+                        let pmId = Int(segs[0].trimmingCharacters(in: .whitespacesAndNewlines))
+                        let procName = segs[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let br = segs[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let pt = segs[3].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let pmId, !pt.isEmpty { pmIdToPort[pmId] = pt }
+                        if !procName.isEmpty && !pt.isEmpty { nameToPort[procName] = pt }
+                        if !procName.isEmpty && !br.isEmpty { nameToBranch[procName] = br }
+                    }
+                }
+            }
+            jsonPart = mParts[0]
+        }
 
         if combined.contains("___BRANCHES___") {
             let bParts = combined.components(separatedBy: "___BRANCHES___")
@@ -223,13 +432,15 @@ exit 1
                     if segs.count >= 2 {
                         let procName = segs[0].trimmingCharacters(in: .whitespacesAndNewlines)
                         let br = segs[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !procName.isEmpty && !br.isEmpty {
+                        if !procName.isEmpty && !br.isEmpty && nameToBranch[procName] == nil {
                             nameToBranch[procName] = br
                         }
                     }
                 }
             }
-            jsonPart = bParts[0]
+            if !combined.contains("___META___") {
+                jsonPart = bParts[0]
+            }
         }
 
         if jsonPart.contains("___PORTS___") {
@@ -240,7 +451,13 @@ exit 1
             }
         }
 
-        let parsed = Self.parsePM2(jsonPart, pidToPorts: pidToPorts, nameToBranch: nameToBranch)
+        let parsed = Self.parsePM2(
+            jsonPart,
+            pidToPorts: pidToPorts,
+            nameToBranch: nameToBranch,
+            pmIdToPort: pmIdToPort,
+            nameToPort: nameToPort
+        )
         if parsed.isEmpty, result.status != 0 {
             throw RemoteError.failed("PM2 is not installed or not in PATH")
         }
@@ -2872,7 +3089,13 @@ PY
         return pidToPorts
     }
 
-    private static func parsePM2(_ text: String, pidToPorts: [Int: [Int]] = [:], nameToBranch: [String: String] = [:]) -> [PM2Process] {
+    private static func parsePM2(
+        _ text: String,
+        pidToPorts: [Int: [Int]] = [:],
+        nameToBranch: [String: String] = [:],
+        pmIdToPort: [Int: String] = [:],
+        nameToPort: [String: String] = [:]
+    ) -> [PM2Process] {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let start = raw.firstIndex(of: "["),
               let data = String(raw[start...]).data(using: .utf8),
@@ -2892,13 +3115,19 @@ PY
             let maxMem = String(describing: env["max_memory_restart"] ?? "")
             let pid = (proc["pid"] as? Int) ?? 0
             let name = String(describing: proc["name"] ?? env["name"] ?? "unknown")
+            let pmId = (proc["pm_id"] as? Int) ?? (env["pm_id"] as? Int) ?? 0
 
             var detectedPort = ""
-            if pid > 0, let ports = pidToPorts[pid], !ports.isEmpty {
+            if let p = pmIdToPort[pmId], !p.isEmpty {
+                detectedPort = p
+            } else if let p = nameToPort[name], !p.isEmpty {
+                detectedPort = p
+            } else if pid > 0, let ports = pidToPorts[pid], !ports.isEmpty {
                 detectedPort = ports.sorted().map(String.init).joined(separator: ", ")
             }
+
             if detectedPort.isEmpty {
-                if let p = env["PORT"] ?? (env["env"] as? [String: Any])?["PORT"] ?? env["port"] {
+                if let p = env["PORT"] ?? (env["env"] as? [String: Any])?["PORT"] ?? env["port"] ?? (env["env"] as? [String: Any])?["NEXT_PUBLIC_PORT"] {
                     let s = String(describing: p).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !s.isEmpty && s != "<null>" && s != "0" {
                         detectedPort = s
@@ -2906,10 +3135,30 @@ PY
                 }
             }
 
+            if detectedPort.isEmpty {
+                if let args = env["args"] as? [String] {
+                    for (i, a) in args.enumerated() {
+                        if (a == "-p" || a == "--port") && i + 1 < args.count {
+                            detectedPort = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                            break
+                        } else if a.hasPrefix("-p=") || a.hasPrefix("--port=") {
+                            detectedPort = String(a.split(separator: "=").last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            break
+                        }
+                    }
+                } else if let argsStr = env["args"] as? String {
+                    if let match = argsStr.range(of: #"(?:-p|--port)[=\s]+(\d+)"#, options: .regularExpression) {
+                        let sub = argsStr[match]
+                        let digits = sub.split(whereSeparator: { !$0.isNumber }).last.map(String.init) ?? ""
+                        if !digits.isEmpty { detectedPort = digits }
+                    }
+                }
+            }
+
             let branch = nameToBranch[name] ?? ""
 
             return PM2Process(
-                id: (proc["pm_id"] as? Int) ?? (env["pm_id"] as? Int) ?? 0,
+                id: pmId,
                 name: name,
                 status: mapped,
                 cpu: (monit["cpu"] as? Double) ?? Double(monit["cpu"] as? Int ?? 0),

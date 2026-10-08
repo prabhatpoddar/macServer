@@ -640,8 +640,8 @@ struct PM2View: View {
                     }
                     .frame(width: 70, alignment: .leading)
 
-                    cell(p.port.isEmpty ? "—" : p.port, p.port.isEmpty ? STT.zinc600 : STT.cyan, 65)
-                        .help(p.pid > 0 ? "Port: \(p.port.isEmpty ? "None" : p.port) (PID: \(p.pid))" : "Process offline")
+                    cell(p.port.isEmpty ? "—" : p.port, p.port.isEmpty ? STT.zinc600 : STT.cyan, 70)
+                        .help(p.port.isEmpty ? (p.pid > 0 ? "No active port detected" : "Process offline") : "Listening on port \(p.port)")
 
                     HStack(spacing: 4) {
                         Spacer(minLength: 0)
@@ -707,7 +707,7 @@ struct PM2View: View {
             Text("Memory").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
             Text("Uptime").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 90, alignment: .leading)
             Text("Restarts").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 70, alignment: .leading)
-            Text("Port").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
+            Text("Port").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 70, alignment: .leading)
             Text("Actions").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 176, alignment: .trailing)
         }
         .padding(.horizontal, 14)
