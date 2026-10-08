@@ -676,8 +676,110 @@ exit 1
         if statsOut.status == 0 {
             stats = Self.parseDockerStats(statsOut.stdout)
         }
-        return Self.parseDocker(list.stdout, stats: stats)
+        var containers = Self.parseDocker(list.stdout, stats: stats)
+        containers = await enrichDockerContainers(containers)
+        return containers
     }
+
+    private func enrichDockerContainers(_ containers: [DockerContainer]) async -> [DockerContainer] {
+        var enriched = containers
+        let projectIndices = enriched.indices.filter { !enriched[$0].isUtility }
+        guard !projectIndices.isEmpty else { return enriched }
+
+        var payloadList: [[String: String]] = []
+        for idx in projectIndices {
+            let c = enriched[idx]
+            var item: [String: String] = [
+                "id": c.id,
+                "name": c.name
+            ]
+            if let p = c.projectPath, !p.isEmpty { item["path"] = p }
+            if let cp = c.composeProject, !cp.isEmpty { item["composeProject"] = cp }
+            payloadList.append(item)
+        }
+
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payloadList, options: []),
+              let jsonStr = String(data: jsonData, encoding: .utf8) else {
+            return enriched
+        }
+
+        let script = """
+set +e
+python3 - "$1" << 'PY' 2>/dev/null || true
+import sys, json, os, subprocess
+
+try:
+    items = json.loads(sys.argv[1])
+except Exception:
+    items = []
+
+results = {}
+for item in items:
+    cid = item.get('id', '')
+    cname = item.get('name', '')
+    cproj = item.get('composeProject', '')
+    explicit_path = item.get('path', '')
+    
+    candidates = []
+    if explicit_path:
+        candidates.append(explicit_path)
+    if cname:
+        candidates.append(f"/var/www/{cname}")
+        candidates.append(f"/home/ubuntu/{cname}")
+        candidates.append(f"/root/{cname}")
+    if cproj and cproj != cname:
+        candidates.append(f"/var/www/{cproj}")
+        candidates.append(f"/home/ubuntu/{cproj}")
+        candidates.append(f"/root/{cproj}")
+        
+    resolved_path = None
+    branch = ""
+    
+    for cand in candidates:
+        if os.path.isdir(cand):
+            resolved_path = cand
+            try:
+                b = subprocess.check_output(["git", "-C", cand, "branch", "--show-current"], stderr=subprocess.DEVNULL, text=True).strip()
+                if not b:
+                    b = subprocess.check_output(["git", "-C", cand, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+                if b in ("HEAD", "origin") or b.startswith("(HEAD"):
+                    try:
+                        b = subprocess.check_output(["git", "-C", cand, "describe", "--tags", "--exact-match"], stderr=subprocess.DEVNULL, text=True).strip()
+                    except Exception:
+                        try:
+                            b = subprocess.check_output(["git", "-C", cand, "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+                        except Exception:
+                            b = ""
+                branch = b
+            except Exception:
+                branch = ""
+            break
+            
+    results[cid] = {'path': resolved_path, 'branch': branch}
+
+print(json.dumps(results))
+PY
+"""
+        let cmd = "bash -c '\(script.replacingOccurrences(of: "'", with: "'\\''"))' -- '\(jsonStr.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let out = await execAllowFail(cmd, timeout: 15)
+        if out.status == 0, let data = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+           let map = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
+            for idx in projectIndices {
+                let cid = enriched[idx].id
+                if let info = map[cid] {
+                    if let p = info["path"] as? String, !p.isEmpty {
+                        enriched[idx].projectPath = p
+                    }
+                    if let b = info["branch"] as? String, !b.isEmpty {
+                        enriched[idx].branch = b
+                    }
+                }
+            }
+        }
+
+        return enriched
+    }
+
 
     func dockerAction(id: String, action: String) async throws -> String {
         let allowed = Set(["start", "stop", "restart", "pause", "unpause", "kill", "rm", "rm-force"])
@@ -3258,6 +3360,34 @@ PY
             else if stateRaw == "exited" || stateRaw == "dead" { status = "exited" }
             else { status = "stopped" }
             let st = stats[id] ?? stats[name] ?? (0, 0)
+
+            // Parse labels and compose metadata
+            var labelsMap: [String: String] = [:]
+            let rawLabels = String(describing: row["Labels"] ?? "")
+            for item in rawLabels.split(separator: ",") {
+                let parts = item.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 {
+                    let k = parts[0].trimmingCharacters(in: .whitespaces)
+                    let v = parts[1].trimmingCharacters(in: .whitespaces)
+                    if !k.isEmpty { labelsMap[k] = v }
+                }
+            }
+            let composeProj = labelsMap["com.docker.compose.project"]
+            let composeServ = labelsMap["com.docker.compose.service"]
+            var workingDir = labelsMap["com.docker.compose.project.working_dir"]
+
+            // Check mounts if working dir is not in compose labels
+            if workingDir == nil || workingDir?.isEmpty == true {
+                let mountsStr = String(describing: row["Mounts"] ?? "")
+                for mount in mountsStr.split(separator: ",") {
+                    let hostPart = mount.split(separator: ":").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+                    if hostPart.hasPrefix("/var/www/") || hostPart.hasPrefix("/home/") || hostPart.hasPrefix("/opt/") {
+                        workingDir = hostPart
+                        break
+                    }
+                }
+            }
+
             rows.append(DockerContainer(
                 id: id,
                 name: name,
@@ -3266,7 +3396,12 @@ PY
                 ports: parsePorts(String(describing: row["Ports"] ?? "")),
                 cpu: status == "running" ? st.0 : 0,
                 memory: status == "running" ? st.1 : 0,
-                created: String(describing: row["CreatedAt"] ?? row["RunningFor"] ?? "").prefix(19).description
+                created: String(describing: row["CreatedAt"] ?? row["RunningFor"] ?? "").prefix(19).description,
+                projectPath: workingDir,
+                branch: nil,
+                composeProject: composeProj,
+                composeService: composeServ,
+                labels: labelsMap
             ))
         }
         return rows

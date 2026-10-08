@@ -140,6 +140,11 @@ struct DockerContainer: Identifiable, Hashable {
     var cpu: Double
     var memory: Int
     var created: String
+    var projectPath: String? = nil
+    var branch: String? = nil
+    var composeProject: String? = nil
+    var composeService: String? = nil
+    var labels: [String: String] = [:]
 
     var isMongo: Bool {
         let hay = "\(name) \(image)".lowercased()
@@ -151,6 +156,89 @@ struct DockerContainer: Identifiable, Hashable {
     var isRestartingLoop: Bool {
         let st = status.lowercased()
         return st.contains("restarting") || (st.contains("exited") && !st.contains("exited (0)"))
+    }
+
+    var isUtility: Bool {
+        if isMongo { return true }
+        let lowerName = name.lowercased()
+        let lowerImage = image.lowercased()
+
+        let utilityTokens = [
+            "mongo", "redis", "valkey", "postgres", "postgresql", "psql", "mysql", "mariadb",
+            "rabbitmq", "memcache", "elastic", "kibana", "minio",
+            "nginx", "traefik", "caddy", "portainer", "prometheus", "grafana",
+            "cadvisor", "cockroach", "clickhouse", "vault", "consul", "etcd",
+            "neo4j", "influxdb", "couchdb", "cassandra", "kafka", "zookeeper",
+            "mailhog", "mailpit", "localstack", "adminer", "phpmyadmin", "pgadmin",
+            "watchtower", "certbot", "jaeger", "loki", "promtail",
+            "opensearch", "meilisearch", "typesense", "keydb", "scylladb",
+            "haproxy", "envoy", "timescale"
+        ]
+
+        for token in utilityTokens {
+            if lowerImage.contains(token) {
+                return true
+            }
+        }
+
+        let standaloneNames = [
+            "mongo", "mongodb", "redis", "postgres", "postgresql", "mysql", "mariadb",
+            "nginx", "traefik", "caddy", "portainer", "minio", "rabbitmq", "db", "database"
+        ]
+        for token in standaloneNames {
+            if lowerName == token || lowerName.hasPrefix("\(token)-") || lowerName.hasPrefix("\(token)_") || lowerName.hasSuffix("-\(token)") || lowerName.hasSuffix("_\(token)") {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    var isProject: Bool {
+        !isUtility
+    }
+
+    var utilityType: String {
+        let hay = "\(name) \(image)".lowercased()
+        if hay.contains("mongo") { return "MongoDB" }
+        if hay.contains("redis") || hay.contains("valkey") { return "Redis" }
+        if hay.contains("postgres") { return "PostgreSQL" }
+        if hay.contains("mysql") || hay.contains("mariadb") { return "MySQL" }
+        if hay.contains("nginx") { return "Nginx" }
+        if hay.contains("traefik") { return "Traefik" }
+        if hay.contains("caddy") { return "Caddy" }
+        if hay.contains("rabbit") { return "RabbitMQ" }
+        if hay.contains("kafka") { return "Kafka" }
+        if hay.contains("elastic") || hay.contains("opensearch") { return "Elasticsearch" }
+        if hay.contains("minio") { return "MinIO" }
+        if hay.contains("portainer") { return "Portainer" }
+        if hay.contains("prom") || hay.contains("grafana") { return "Monitoring" }
+        return "Utility / Infra"
+    }
+
+    var utilityIcon: String {
+        let hay = "\(name) \(image)".lowercased()
+        if hay.contains("mongo") { return "cylinder.split.1x2" }
+        if hay.contains("redis") || hay.contains("valkey") { return "bolt.horizontal.fill" }
+        if hay.contains("postgres") || hay.contains("mysql") || hay.contains("mariadb") { return "cylinder.fill" }
+        if hay.contains("nginx") || hay.contains("traefik") || hay.contains("caddy") { return "network" }
+        if hay.contains("rabbit") || hay.contains("kafka") { return "tray.2.fill" }
+        if hay.contains("minio") { return "externaldrive.fill" }
+        if hay.contains("portainer") { return "shippingbox.fill" }
+        return "wrench.and.screwdriver"
+    }
+
+    var primaryPort: String {
+        guard let first = ports.first else { return "" }
+        if let colon = first.firstIndex(of: ":") {
+            return String(first[..<colon])
+        }
+        return first
+    }
+
+    var portsDisplay: String {
+        if ports.isEmpty { return "—" }
+        return ports.joined(separator: ", ")
     }
 }
 

@@ -989,6 +989,7 @@ struct PM2View: View {
 struct DockerView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var dockerTasks: DockerTaskCenter
+    @EnvironmentObject var terminalJobs: TerminalJobCenter
     @StateObject private var logs = LogStreamController()
     @State private var containers: [DockerContainer] = []
     @State private var images: [DockerImageInfo] = []
@@ -1010,6 +1011,28 @@ struct DockerView: View {
     @State private var loadingInspect = false
     @State private var copyInspectFeedback = false
 
+    // Category Filter: All, Projects, Utilities
+    @State private var categoryFilter: DockerCategoryFilter = .all
+
+    // Container delete alert
+    @State private var pendingDeleteContainer: DockerContainer? = nil
+
+    // Git branch switcher for Project containers
+    @State private var branchTarget: DockerContainer?
+    @State private var availableBranches: [String] = []
+    @State private var currentBranchName: String = ""
+    @State private var loadingBranches: Bool = false
+    @State private var branchError: String? = nil
+    @State private var branchFilterQuery: String = ""
+    @State private var switchingBranch: String? = nil
+
+    enum DockerCategoryFilter: String, CaseIterable, Identifiable {
+        case all = "All Containers"
+        case projects = "App Projects"
+        case utilities = "Utilities & Databases"
+        var id: String { rawValue }
+    }
+
     private var runningCount: Int {
         containers.filter { $0.status == "running" }.count
     }
@@ -1028,6 +1051,14 @@ struct DockerView: View {
         return containers.filter {
             $0.name.lowercased().contains(q) || $0.id.lowercased().contains(q) || $0.image.lowercased().contains(q)
         }
+    }
+
+    private var projectContainers: [DockerContainer] {
+        filteredContainers.filter { $0.isProject }
+    }
+
+    private var utilityContainers: [DockerContainer] {
+        filteredContainers.filter { $0.isUtility }
     }
 
     private var logSources: [LogSource] {
@@ -1104,8 +1135,17 @@ struct DockerView: View {
                         statsOverviewGrid
 
                         dockerJunkCard
-                        sectionLabel("Containers", count: filteredContainers.count)
-                        containerTable
+
+                        containerFilterToolbar
+
+                        if categoryFilter == .all || categoryFilter == .projects {
+                            appProjectsSection
+                        }
+
+                        if categoryFilter == .all || categoryFilter == .utilities {
+                            utilitiesSection
+                        }
+
                         sectionLabel("Images", count: images.count)
                         imageTable
                     }
@@ -1249,10 +1289,150 @@ struct DockerView: View {
                 }
                 .zIndex(30)
             }
+
+            if let target = branchTarget {
+                STTModal(
+                    title: "Switch Git Branch",
+                    subtitle: "\(target.name) (\(target.projectPath ?? "\(app.projectsRoot)/\(target.name)"))",
+                    width: 520,
+                    height: 480,
+                    onClose: { branchTarget = nil }
+                ) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .foregroundStyle(STT.cyan)
+                                Text("Current:")
+                                    .foregroundStyle(STT.zinc400)
+                                Text(currentBranchName.isEmpty ? "unknown" : currentBranchName)
+                                    .foregroundStyle(STT.emerald)
+                                    .fontWeight(.semibold)
+                            }
+                            .font(STT.monoXs)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(STT.zinc800)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                            Spacer()
+
+                            STTButton(title: "Fetch & Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loadingBranches) {
+                                Task { await loadBranchesFor(target) }
+                            }
+                        }
+
+                        STTSearchField(text: $branchFilterQuery, placeholder: "Filter branches…", width: 220)
+
+                        if let branchError {
+                            ErrorBanner(text: branchError) {
+                                Task { await loadBranchesFor(target) }
+                            }
+                        }
+
+                        if loadingBranches && availableBranches.isEmpty {
+                            VStack(spacing: 8) {
+                                ProgressView().controlSize(.regular)
+                                Text("Fetching latest branches from remote (git fetch --prune)…")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc400)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if availableBranches.isEmpty && !loadingBranches {
+                            VStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(STT.amber)
+                                Text("No git branches found in this directory")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc400)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            let filtered = availableBranches.filter {
+                                branchFilterQuery.isEmpty || $0.lowercased().contains(branchFilterQuery.lowercased())
+                            }
+                            ScrollView {
+                                VStack(spacing: 4) {
+                                    ForEach(filtered, id: \.self) { branch in
+                                        let isCurrent = branch == currentBranchName
+                                        let isSwitching = switchingBranch == branch
+
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "arrow.triangle.branch")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(isCurrent ? STT.emerald : STT.cyan)
+
+                                            Text(branch)
+                                                .font(STT.mono)
+                                                .foregroundStyle(isCurrent ? STT.emerald : STT.zinc100)
+                                                .lineLimit(1)
+
+                                            Spacer()
+
+                                            if isCurrent {
+                                                Badge(text: "active", kind: .success)
+                                            } else {
+                                                Button {
+                                                    Task { await performSwitchBranch(to: branch, for: target) }
+                                                } label: {
+                                                    if isSwitching {
+                                                        ProgressView().controlSize(.mini)
+                                                            .frame(width: 54, height: 22)
+                                                    } else {
+                                                        Text("Switch")
+                                                            .font(.system(size: 11, weight: .medium))
+                                                            .foregroundStyle(STT.zinc200)
+                                                            .padding(.horizontal, 10)
+                                                            .padding(.vertical, 3)
+                                                            .background(STT.zinc800)
+                                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.border, lineWidth: 1))
+                                                    }
+                                                }
+                                                .buttonStyle(.plain)
+                                                .disabled(switchingBranch != nil)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(isCurrent ? STT.emerald.opacity(0.08) : STT.zinc900.opacity(0.4))
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: .infinity)
+                        }
+                    }
+                    .padding(16)
+                }
+                .zIndex(20)
+            }
         }
         .task { await load() }
+        .alert("Delete container?", isPresented: Binding(
+            get: { pendingDeleteContainer != nil },
+            set: { if !$0 { pendingDeleteContainer = nil } }
+        )) {
+            Button("Delete", role: .destructive) {
+                if let c = pendingDeleteContainer {
+                    Task { await act(c.id, "rm-force") }
+                }
+                pendingDeleteContainer = nil
+            }
+            Button("Cancel", role: .cancel) { pendingDeleteContainer = nil }
+        } message: {
+            if let c = pendingDeleteContainer {
+                Text("Removes container '\(c.name)' (\(c.id)). Named Docker volumes and database data will be kept.")
+            }
+        }
         .onChange(of: dockerTasks.runningCount) { old, new in
             if new < old { Task { await load() } }
+        }
+        .onChange(of: terminalJobs.runningCount) { old, new in
+            if new < old {
+                busy = nil
+                Task { await load() }
+            }
         }
     }
 
@@ -1327,9 +1507,9 @@ struct DockerView: View {
         }
     }
 
-    private var containerTable: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
+    private var containerFilterToolbar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11))
                     .foregroundStyle(STT.zinc600)
@@ -1346,90 +1526,385 @@ struct DockerView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+            .padding(.horizontal, 10)
+            .frame(width: 280, height: 32)
+            .background(STT.card)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
 
-            HStack(spacing: 0) {
-                ForEach(["Name", "Image", "Status", "Ports", "CPU", "Memory", "Actions"], id: \.self) { h in
-                    Text(h).font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            .background(STT.zinc900.opacity(0.6))
-
-            if !loading && filteredContainers.isEmpty && error == nil {
-                Text(containerQuery.isEmpty ? "No containers found" : "No containers match “\(containerQuery)”")
-                    .font(STT.mono).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity).padding(28)
-            } else {
-                ForEach(filteredContainers, id: \.id) { (c: DockerContainer) in
-                    HStack(alignment: .center, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(c.name).font(STT.mono).foregroundStyle(STT.zinc200).lineLimit(1)
-                            Text(c.id).font(STT.monoXs).foregroundStyle(STT.zinc600)
+            HStack(spacing: 2) {
+                ForEach(DockerCategoryFilter.allCases) { item in
+                    Button {
+                        categoryFilter = item
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(item.rawValue)
+                                .font(.system(size: 11, weight: .medium))
+                            let count = (item == .all) ? filteredContainers.count : ((item == .projects) ? projectContainers.count : utilityContainers.count)
+                            Text("\(count)")
+                                .font(STT.monoXs)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(categoryFilter == item ? STT.cyan.opacity(0.18) : STT.zinc800)
+                                .clipShape(Capsule())
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(c.image).font(STT.monoSm).foregroundStyle(STT.zinc400).lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        HStack(spacing: 6) {
-                            StatusDot(status: c.status)
-                            Badge(text: c.status, kind: c.status == "running" ? .success : c.status == "paused" ? .warning : .outline)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(c.ports.isEmpty ? "—" : c.ports.joined(separator: ", "))
-                            .font(STT.monoSm).foregroundStyle(STT.zinc500).lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(String(format: "%.1f%%", c.cpu)).font(STT.mono).foregroundStyle(STT.zinc300)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text("\(c.memory)MB").font(STT.mono).foregroundStyle(STT.zinc300)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        HStack(spacing: 4) {
-                            if c.status == "running" {
-                                icon("terminal", help: "Open interactive container shell") {
-                                    app.openTerminal(initialCommand: "docker exec -it '\(c.id)' sh -c 'bash || sh'")
-                                }
-                            }
-                            icon("info.circle", help: "Inspect container details") {
-                                inspectTarget = c
-                                Task { await inspectContainer(c.id) }
-                            }
-                            if c.isMongo && c.status == "running" {
-                                icon("cylinder.split.1x2", help: "Browse MongoDB data") {
-                                    app.openMongo(containerID: c.id)
-                                }
-                            }
-                            icon("doc.text", help: "Open logs") {
-                                openLogs(c.id)
-                            }
-                            if c.status != "running" {
-                                icon("play.fill", help: "Start container") { Task { await act(c.id, "start") } }
-                            } else {
-                                icon("stop.fill", help: "Stop container") { Task { await act(c.id, "stop") } }
-                            }
-                            icon("arrow.clockwise", help: "Restart container") { Task { await act(c.id, "restart") } }
-                            if c.status == "paused" {
-                                icon("play.circle", help: "Unpause container") { Task { await act(c.id, "unpause") } }
-                            } else if c.status == "running" {
-                                icon("pause.fill", help: "Pause container") { Task { await act(c.id, "pause") } }
-                            }
-                            if c.status == "running" {
-                                icon("bolt.fill", help: "Force kill container") { Task { await act(c.id, "kill") } }
-                            }
-                            icon("trash", help: "Force remove container") { Task { await act(c.id, "rm-force") } }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(categoryFilter == item ? STT.cyan : STT.zinc500)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(categoryFilter == item ? STT.zinc800 : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+                    .buttonStyle(.plain)
                 }
             }
+            .padding(2)
+            .background(STT.zinc900)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            Spacer()
         }
-        .background(STT.card)
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var appProjectsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "shippingbox.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.cyan)
+                Text("App Projects & Services")
+                    .font(STT.monoXs)
+                    .tracking(0.8)
+                    .foregroundStyle(STT.zinc300)
+                Text("\(projectContainers.count)")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc500)
+                Badge(text: "PM2 Lifecycle Features", kind: .info)
+                Spacer()
+            }
+
+            VStack(spacing: 0) {
+                // Header row identical to PM2
+                HStack(spacing: 0) {
+                    Text("ID").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 50, alignment: .leading)
+                    Text("Name & Path").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+                    Text("Branch").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 105, alignment: .leading)
+                    Text("Status").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
+                    Text("CPU").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
+                    Text("Memory").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
+                    Text("Created").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 90, alignment: .leading)
+                    Text("Port").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 70, alignment: .leading)
+                    Text("Actions").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 176, alignment: .trailing)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 32)
+                .background(STT.zinc900.opacity(0.6))
+                .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+
+                if projectContainers.isEmpty {
+                    Text(containerQuery.isEmpty ? "No app project containers found" : "No project containers match “\(containerQuery)”")
+                        .font(STT.mono).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity).padding(24)
+                } else {
+                    ForEach(projectContainers, id: \.id) { (c: DockerContainer) in
+                        HStack(spacing: 0) {
+                            cell("#\(c.id.prefix(8))", STT.zinc500, 50)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(c.name)
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(STT.zinc100)
+                                        .lineLimit(1)
+                                    if let serv = c.composeService, !serv.isEmpty {
+                                        Badge(text: serv, kind: .info)
+                                    }
+                                    Badge(text: c.image, kind: .outline)
+                                }
+                                let path = c.projectPath ?? "\(app.projectsRoot)/\(c.name)"
+                                Button {
+                                    openProjectForContainer(c)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "folder")
+                                            .font(.system(size: 9))
+                                        Text(path)
+                                            .font(STT.monoXs)
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundStyle(STT.zinc500)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Open project at \(path) in Projects tab")
+                            }
+                            .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+
+                            // Branch column with interactive switcher
+                            HStack(spacing: 4) {
+                                Button {
+                                    openBranchSwitcher(c)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        let displayBranch = (c.branch == nil || c.branch?.isEmpty == true || c.branch == "HEAD" || c.branch == "origin" || c.branch?.hasPrefix("(HEAD") == true) ? "branch" : c.branch!
+                                        let isPlaceholder = displayBranch == "branch"
+                                        Image(systemName: "arrow.triangle.branch")
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(isPlaceholder ? STT.zinc500 : STT.cyan)
+                                        Text(displayBranch)
+                                            .font(STT.monoXs)
+                                            .foregroundStyle(isPlaceholder ? STT.zinc500 : STT.zinc200)
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 7, weight: .bold))
+                                            .foregroundStyle(STT.zinc500)
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(STT.zinc800.opacity(0.6))
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.border, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Git branch: \(c.branch ?? "Click to fetch"). Click to switch branch.")
+                            }
+                            .frame(width: 105, alignment: .leading)
+
+                            PM2StatusDotCell(status: c.status).frame(width: 65, alignment: .leading)
+
+                            MiniMetricBar(label: "", value: String(format: "%.1f%%", c.cpu), percentage: c.cpu, tint: STT.cyan)
+                                .frame(width: 100, alignment: .leading)
+                                .padding(.trailing, 16)
+
+                            MiniMetricBar(label: "", value: "\(c.memory)MB", percentage: min(Double(c.memory) / 10.0, 100.0), tint: STT.emerald)
+                                .frame(width: 100, alignment: .leading)
+                                .padding(.trailing, 16)
+
+                            cell(c.created, STT.zinc400, 90)
+
+                            cell(c.primaryPort.isEmpty ? "—" : c.primaryPort, c.primaryPort.isEmpty ? STT.zinc600 : STT.cyan, 70)
+                                .help(c.primaryPort.isEmpty ? "No active port exposed" : "Exposed port \(c.primaryPort)")
+
+                            HStack(spacing: 4) {
+                                Spacer(minLength: 0)
+
+                                // 1. Open project in Projects tab
+                                iconBtn("folder", busy == "\(c.name)-open", help: "Open project in Projects tab") {
+                                    openProjectForContainer(c)
+                                }
+
+                                // 2. Deploy project
+                                iconBtn(
+                                    "bolt.fill",
+                                    busy == "\(c.name)-deploy" || terminalJobs.isBusy(project: c.name),
+                                    help: "Deploy / Rebuild container"
+                                ) {
+                                    deployDockerContainer(c)
+                                }
+
+                                // 3. Logs
+                                iconBtn("doc.text", false, help: "Open live logs") {
+                                    openLogs(c.id)
+                                }
+
+                                // 4. Restart
+                                iconBtn("arrow.clockwise", busy == "\(c.id)-restart", help: "Restart container") {
+                                    Task { await act(c.id, "restart") }
+                                }
+
+                                // 5. Stop or Start
+                                if c.status != "running" {
+                                    iconBtn("play.fill", busy == "\(c.id)-start", help: "Start container") {
+                                        Task { await act(c.id, "start") }
+                                    }
+                                } else {
+                                    iconBtn("stop.fill", busy == "\(c.id)-stop", help: "Stop container") {
+                                        Task { await act(c.id, "stop") }
+                                    }
+                                }
+
+                                // 6. More features menu
+                                dockerProjectRowMenu(c)
+                            }
+                            .frame(width: 176, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(height: 44)
+                        .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .background(STT.card)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    private var utilitiesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "wrench.and.screwdriver.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.emerald)
+                Text("Utilities & Databases")
+                    .font(STT.monoXs)
+                    .tracking(0.8)
+                    .foregroundStyle(STT.zinc300)
+                Text("\(utilityContainers.count)")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc500)
+                Badge(text: "Infrastructure Management", kind: .success)
+                Spacer()
+            }
+
+            VStack(spacing: 0) {
+                if utilityContainers.isEmpty {
+                    Text(containerQuery.isEmpty ? "No utility or database containers found" : "No utility containers match “\(containerQuery)”")
+                        .font(STT.mono).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity).padding(24)
+                } else {
+                    ForEach(utilityContainers, id: \.id) { (c: DockerContainer) in
+                        HStack(alignment: .center, spacing: 14) {
+                            // Engine Icon Box
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(utilityAccentColor(c).opacity(0.12))
+                                    .frame(width: 38, height: 38)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(utilityAccentColor(c).opacity(0.25), lineWidth: 1))
+                                Image(systemName: c.utilityIcon)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(utilityAccentColor(c))
+                            }
+
+                            // Title & Image info
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(c.name)
+                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(STT.zinc100)
+                                        .lineLimit(1)
+                                    Badge(text: c.utilityType, kind: .info)
+                                    if c.isMongo {
+                                        Badge(text: "MongoDB", kind: .success)
+                                    }
+                                }
+                                HStack(spacing: 8) {
+                                    Text(c.image)
+                                        .font(STT.monoXs)
+                                        .foregroundStyle(STT.zinc400)
+                                        .lineLimit(1)
+                                    Text("•")
+                                        .font(STT.monoXs)
+                                        .foregroundStyle(STT.zinc600)
+                                    Text("#\(c.id.prefix(8))")
+                                        .font(STT.monoXs)
+                                        .foregroundStyle(STT.zinc600)
+                                }
+                            }
+                            .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
+
+                            // Status & Ports
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    PM2StatusDotCell(status: c.status)
+                                    Badge(text: c.status, kind: c.status == "running" ? .success : c.status == "paused" ? .warning : .outline)
+                                }
+                                HStack(spacing: 4) {
+                                    Image(systemName: "network")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(c.primaryPort.isEmpty ? STT.zinc600 : STT.cyan)
+                                    Text(c.portsDisplay)
+                                        .font(STT.monoXs)
+                                        .foregroundStyle(c.primaryPort.isEmpty ? STT.zinc600 : STT.cyan)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: 140, alignment: .leading)
+
+                            // Metrics
+                            HStack(spacing: 12) {
+                                MiniMetricBar(label: "CPU", value: String(format: "%.1f%%", c.cpu), percentage: c.cpu, tint: STT.cyan)
+                                    .frame(width: 80)
+                                MiniMetricBar(label: "RAM", value: "\(c.memory)MB", percentage: min(Double(c.memory) / 10.0, 100.0), tint: STT.emerald)
+                                    .frame(width: 80)
+                            }
+
+                            // Utility Actions
+                            HStack(spacing: 5) {
+                                // If MongoDB: Browse Data button
+                                if c.isMongo && c.status == "running" {
+                                    Button {
+                                        app.openMongo(containerID: c.id)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "cylinder.split.1x2")
+                                                .font(.system(size: 10, weight: .semibold))
+                                            Text("Browse Data")
+                                                .font(.system(size: 11, weight: .medium))
+                                        }
+                                        .foregroundStyle(STT.emerald)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(STT.emerald.opacity(0.12))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Browse MongoDB collections and documents")
+                                }
+
+                                // Interactive Database Shell
+                                iconBtn("terminal", false, help: "Interactive database shell") {
+                                    app.openTerminal(initialCommand: utilityCliCommand(c))
+                                }
+
+                                // Update Image Action
+                                iconBtn("arrow.triangle.2.circlepath", busy == "\(c.id)-update", help: "Update \(c.utilityType) image and recreate") {
+                                    updateUtilityContainer(c)
+                                }
+
+                                // Logs
+                                iconBtn("doc.text", false, help: "Live logs") {
+                                    openLogs(c.id)
+                                }
+
+                                // Inspect
+                                iconBtn("info.circle", false, help: "Inspect container JSON") {
+                                    inspectTarget = c
+                                    Task { await inspectContainer(c.id) }
+                                }
+
+                                // Restart
+                                iconBtn("arrow.clockwise", busy == "\(c.id)-restart", help: "Restart container") {
+                                    Task { await act(c.id, "restart") }
+                                }
+
+                                // Stop / Start
+                                if c.status != "running" {
+                                    iconBtn("play.fill", busy == "\(c.id)-start", help: "Start container") {
+                                        Task { await act(c.id, "start") }
+                                    }
+                                } else {
+                                    iconBtn("stop.fill", busy == "\(c.id)-stop", help: "Stop container") {
+                                        Task { await act(c.id, "stop") }
+                                    }
+                                }
+
+                                // Delete container
+                                iconBtn("trash", false, help: "Delete container") {
+                                    pendingDeleteContainer = c
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 52)
+                        .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .background(STT.card)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
     }
 
     private var imageTable: some View {
@@ -1515,14 +1990,259 @@ struct DockerView: View {
         return logSource.isEmpty ? "Pick a container" : logSource
     }
 
-    private func icon(_ symbol: String, help: String? = nil, action: @escaping () -> Void) -> some View {
+    private func cell(_ text: String, _ color: Color, _ width: CGFloat, align: Alignment = .leading) -> some View {
+        Text(text).font(STT.monoSm).foregroundStyle(color).frame(width: width, alignment: align).lineLimit(1)
+    }
+
+    private func iconBtn(_ symbol: String, _ loading: Bool, help: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 10, weight: .semibold))
-                .frame(width: 22, height: 22).foregroundStyle(symbol == "trash" ? STT.red.opacity(0.85) : STT.zinc300)
+            Group {
+                if loading { ProgressView().controlSize(.mini) }
+                else { Image(systemName: symbol).font(.system(size: 10, weight: .semibold)) }
+            }
+            .frame(width: 24, height: 22)
+            .background(STT.zinc800.opacity(0.5))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .foregroundStyle(symbol == "trash" ? STT.red.opacity(0.85) : STT.zinc300)
         }
         .buttonStyle(.plain)
-        .disabled(busy != nil && symbol != "doc.text" && symbol != "cylinder.split.1x2" && symbol != "play.fill")
+        .disabled(busy != nil && symbol != "doc.text")
         .help(help ?? "")
+    }
+
+    private func icon(_ symbol: String, help: String? = nil, action: @escaping () -> Void) -> some View {
+        iconBtn(symbol, false, help: help, action: action)
+    }
+
+    private func dockerProjectRowMenu(_ c: DockerContainer) -> some View {
+        Menu {
+            Button {
+                rebuildDockerContainer(c)
+            } label: {
+                Label("Rebuild & Up (No Cache)", systemImage: "hammer")
+            }
+
+            if c.status == "running" {
+                Button {
+                    app.openTerminal(initialCommand: "docker exec -it '\(c.id)' sh -c 'bash || sh'")
+                } label: {
+                    Label("Container Shell", systemImage: "terminal")
+                }
+            }
+
+            Button {
+                inspectTarget = c
+                Task { await inspectContainer(c.id) }
+            } label: {
+                Label("Inspect JSON", systemImage: "info.circle")
+            }
+
+            Button {
+                app.openBenchmark(target: c.name)
+            } label: {
+                Label("Benchmark HTTP", systemImage: "speedometer")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                pendingDeleteContainer = c
+            } label: {
+                Label("Delete Container", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 24, height: 22)
+                .background(STT.zinc800.opacity(0.5))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .foregroundStyle(STT.zinc400)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 24, height: 22)
+        .help("More container options")
+    }
+
+    private func openProjectForContainer(_ c: DockerContainer) {
+        let path = c.projectPath ?? "\(app.projectsRoot)/\(c.name)"
+        busy = "\(c.name)-open"
+        Task {
+            defer { busy = nil }
+            let entry = (try? await app.session.inspectProject(path: path)) ?? ProjectEntry(
+                id: c.name,
+                name: c.name,
+                kind: "project",
+                type: "docker",
+                path: path,
+                relativePath: c.name,
+                branch: c.branch,
+                remote: nil,
+                status: c.status,
+                childCount: 0,
+                stack: "docker",
+                dockerName: c.name
+            )
+            await MainActor.run {
+                app.openProject(id: entry.id, entry: entry)
+            }
+        }
+    }
+
+    private func deployDockerContainer(_ c: DockerContainer) {
+        let path = c.projectPath ?? "\(app.projectsRoot)/\(c.name)"
+        let cmd = """
+cd '\(path.replacingOccurrences(of: "'", with: "'\\''"))'
+echo "==> Deploying Docker project '\(c.name)'..."
+if [ -d ".git" ]; then
+    echo "==> Checking git remote updates..."
+    git pull --ff-only 2>/dev/null || true
+fi
+if [ -f "docker-compose.yml" ] || [ -f "docker-compose.yaml" ] || [ -f "compose.yaml" ]; then
+    echo "==> Building and restarting docker compose services..."
+    docker compose up -d --build 2>/dev/null || docker-compose up -d --build
+elif [ -f "Dockerfile" ]; then
+    echo "==> Building Dockerfile image '\(c.image)'..."
+    docker build -t '\(c.image)' . && docker restart '\(c.id)'
+else
+    echo "==> Restarting container '\(c.id)'..."
+    docker restart '\(c.id)'
+fi
+echo "==> Deploy completed successfully!"
+"""
+        _ = terminalJobs.start(
+            session: app.session,
+            title: "Deploy \(c.name)",
+            project: c.name,
+            projectPath: path,
+            kind: "deploy",
+            command: cmd
+        )
+        busy = "\(c.name)-deploy"
+    }
+
+    private func rebuildDockerContainer(_ c: DockerContainer) {
+        let path = c.projectPath ?? "\(app.projectsRoot)/\(c.name)"
+        let cmd = """
+cd '\(path.replacingOccurrences(of: "'", with: "'\\''"))'
+echo "==> Rebuilding '\(c.name)' without cache..."
+if [ -f "docker-compose.yml" ] || [ -f "docker-compose.yaml" ] || [ -f "compose.yaml" ]; then
+    docker compose build --no-cache && docker compose up -d 2>/dev/null || docker-compose build --no-cache && docker-compose up -d
+elif [ -f "Dockerfile" ]; then
+    docker build --no-cache -t '\(c.image)' . && docker restart '\(c.id)'
+else
+    docker restart '\(c.id)'
+fi
+echo "==> Rebuild completed!"
+"""
+        _ = terminalJobs.start(
+            session: app.session,
+            title: "Rebuild \(c.name)",
+            project: c.name,
+            projectPath: path,
+            kind: "rebuild",
+            command: cmd
+        )
+    }
+
+    private func updateUtilityContainer(_ c: DockerContainer) {
+        busy = "\(c.id)-update"
+        Task {
+            defer { busy = nil }
+            app.showToast("Updating \(c.utilityType) image (\(c.image))…")
+            let cmd = """
+echo "==> Pulling latest image for \(c.image)..."
+docker pull '\(c.image.replacingOccurrences(of: "'", with: "'\\''"))'
+echo "==> Restarting container '\(c.name)'..."
+docker restart '\(c.id)'
+echo "==> \(c.name) updated and restarted!"
+"""
+            _ = terminalJobs.start(
+                session: app.session,
+                title: "Update \(c.utilityType)",
+                project: c.name,
+                kind: "update",
+                command: cmd
+            )
+        }
+    }
+
+    private func openBranchSwitcher(_ c: DockerContainer) {
+        branchTarget = c
+        let clean = (c.branch == nil || c.branch == "HEAD" || c.branch == "origin" || c.branch?.hasPrefix("(HEAD") == true) ? "" : (c.branch ?? "")
+        currentBranchName = clean
+        availableBranches = clean.isEmpty ? [] : [clean]
+        branchError = nil
+        branchFilterQuery = ""
+        Task {
+            await loadBranchesFor(c)
+        }
+    }
+
+    private func loadBranchesFor(_ c: DockerContainer) async {
+        let path = c.projectPath ?? "\(app.projectsRoot)/\(c.name)"
+        loadingBranches = true
+        branchError = nil
+        defer { loadingBranches = false }
+        do {
+            let res = try await app.session.fetchGitBranches(path: path)
+            currentBranchName = res.current
+            availableBranches = res.branches
+            if let idx = containers.firstIndex(where: { $0.id == c.id }) {
+                containers[idx].branch = res.current
+            }
+        } catch {
+            branchError = error.localizedDescription
+        }
+    }
+
+    private func performSwitchBranch(to branch: String, for c: DockerContainer) async {
+        let path = c.projectPath ?? "\(app.projectsRoot)/\(c.name)"
+        switchingBranch = branch
+        defer { switchingBranch = nil }
+        do {
+            _ = try await app.session.switchGitBranch(path: path, branch: branch)
+            currentBranchName = branch
+            if let idx = containers.firstIndex(where: { $0.id == c.id }) {
+                containers[idx].branch = branch
+            }
+            app.log("Git switched branch to \(branch) for \(c.name)")
+            app.showToast("Switched to branch \(branch)")
+            branchTarget = nil
+            await load()
+        } catch {
+            app.log("Git switch branch failed: \(error.localizedDescription)", status: .failure)
+            app.showToast("Failed to switch branch: \(error.localizedDescription)", isError: true)
+            branchError = error.localizedDescription
+        }
+    }
+
+    private func utilityAccentColor(_ c: DockerContainer) -> Color {
+        let hay = "\(c.name) \(c.image)".lowercased()
+        if hay.contains("mongo") { return STT.emerald }
+        if hay.contains("redis") || hay.contains("valkey") { return STT.red }
+        if hay.contains("postgres") || hay.contains("mysql") || hay.contains("mariadb") { return STT.cyan }
+        if hay.contains("nginx") || hay.contains("traefik") || hay.contains("caddy") { return STT.cyan }
+        if hay.contains("rabbit") || hay.contains("kafka") { return STT.amber }
+        if hay.contains("minio") { return STT.amber }
+        return STT.zinc400
+    }
+
+    private func utilityCliCommand(_ c: DockerContainer) -> String {
+        let hay = "\(c.name) \(c.image)".lowercased()
+        if hay.contains("mongo") {
+            return "docker exec -it '\(c.id)' sh -c 'mongosh || mongo || sh'"
+        }
+        if hay.contains("redis") || hay.contains("valkey") {
+            return "docker exec -it '\(c.id)' sh -c 'redis-cli || sh'"
+        }
+        if hay.contains("postgres") {
+            return "docker exec -it '\(c.id)' sh -c 'psql -U postgres || sh'"
+        }
+        if hay.contains("mysql") || hay.contains("mariadb") {
+            return "docker exec -it '\(c.id)' sh -c 'mysql -u root || sh'"
+        }
+        return "docker exec -it '\(c.id)' sh -c 'bash || sh'"
     }
 
     private func openLogs(_ source: String) {
