@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PM2View: View {
     @EnvironmentObject var app: AppState
+    @EnvironmentObject var terminalJobs: TerminalJobCenter
     @StateObject private var logs = LogStreamController()
     @State private var processes: [PM2Process] = []
     @State private var error: String?
@@ -23,6 +24,13 @@ struct PM2View: View {
     @State private var scaleInstancesStr = "1"
     @State private var maxMemTarget: PM2Process?
     @State private var maxMemLimitStr = "500M"
+    @State private var branchTarget: PM2Process?
+    @State private var availableBranches: [String] = []
+    @State private var currentBranchName: String = ""
+    @State private var loadingBranches: Bool = false
+    @State private var branchError: String? = nil
+    @State private var branchFilterQuery: String = ""
+    @State private var switchingBranch: String? = nil
 
     enum PM2Filter: String, CaseIterable, Identifiable {
         case all = "All"
@@ -264,6 +272,124 @@ struct PM2View: View {
                 }
                 .zIndex(20)
             }
+
+            if let p = branchTarget {
+                STTModal(
+                    title: "Switch Git Branch",
+                    subtitle: "\(p.name) • \(p.cwd.isEmpty ? app.projectsRoot : p.cwd)",
+                    width: 480,
+                    height: 440,
+                    onClose: { branchTarget = nil }
+                ) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .foregroundStyle(STT.cyan)
+                                Text("Current:")
+                                    .foregroundStyle(STT.zinc400)
+                                Text(currentBranchName.isEmpty ? "unknown" : currentBranchName)
+                                    .foregroundStyle(STT.emerald)
+                                    .fontWeight(.semibold)
+                            }
+                            .font(STT.monoXs)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(STT.zinc800)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                            Spacer()
+
+                            STTButton(title: "Fetch & Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loadingBranches) {
+                                Task { await loadBranchesFor(p) }
+                            }
+                        }
+
+                        STTSearchField(text: $branchFilterQuery, placeholder: "Filter branches…", width: 220)
+
+                        if let branchError {
+                            ErrorBanner(text: branchError) {
+                                Task { await loadBranchesFor(p) }
+                            }
+                        }
+
+                        if loadingBranches && availableBranches.isEmpty {
+                            VStack(spacing: 8) {
+                                ProgressView().controlSize(.regular)
+                                Text("Fetching latest branches from remote (git fetch --prune)…")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc400)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if availableBranches.isEmpty && !loadingBranches {
+                            VStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(STT.amber)
+                                Text("No git branches found in this directory")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc400)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            let filtered = availableBranches.filter {
+                                branchFilterQuery.isEmpty || $0.lowercased().contains(branchFilterQuery.lowercased())
+                            }
+                            ScrollView {
+                                VStack(spacing: 4) {
+                                    ForEach(filtered, id: \.self) { branch in
+                                        let isCurrent = branch == currentBranchName
+                                        let isSwitching = switchingBranch == branch
+
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "arrow.triangle.branch")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(isCurrent ? STT.emerald : STT.cyan)
+
+                                            Text(branch)
+                                                .font(STT.mono)
+                                                .foregroundStyle(isCurrent ? STT.emerald : STT.zinc100)
+                                                .lineLimit(1)
+
+                                            Spacer()
+
+                                            if isCurrent {
+                                                Badge(text: "active", kind: .success)
+                                            } else {
+                                                Button {
+                                                    Task { await performSwitchBranch(to: branch, for: p) }
+                                                } label: {
+                                                    if isSwitching {
+                                                        ProgressView().controlSize(.mini)
+                                                            .frame(width: 54, height: 22)
+                                                    } else {
+                                                        Text("Switch")
+                                                            .font(.system(size: 11, weight: .medium))
+                                                            .foregroundStyle(STT.zinc200)
+                                                            .padding(.horizontal, 10)
+                                                            .padding(.vertical, 3)
+                                                            .background(STT.zinc800)
+                                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.border, lineWidth: 1))
+                                                    }
+                                                }
+                                                .buttonStyle(.plain)
+                                                .disabled(switchingBranch != nil)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(isCurrent ? STT.emerald.opacity(0.08) : STT.zinc900.opacity(0.4))
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: .infinity)
+                        }
+                    }
+                    .padding(16)
+                }
+                .zIndex(20)
+            }
         }
         .sheet(item: Binding(get: { debugTarget.map { IdentifiableString(value: $0) } }, set: { debugTarget = $0?.value })) { target in
             ContainerDebuggerSheet(containerId: target.value, type: "pm2") {
@@ -294,6 +420,12 @@ struct PM2View: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This will stop all running PM2 processes on the server.")
+        }
+        .onChange(of: terminalJobs.runningCount) { oldCount, newCount in
+            if newCount < oldCount {
+                busy = nil
+                Task { await load() }
+            }
         }
     }
 
@@ -439,15 +571,53 @@ struct PM2View: View {
                             }
                         }
                         if !p.cwd.isEmpty {
-                            Text(p.cwd)
-                                .font(STT.monoXs)
-                                .foregroundStyle(STT.zinc600)
-                                .lineLimit(1)
+                            Button {
+                                openProjectFor(p)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 9))
+                                    Text(p.cwd)
+                                        .font(STT.monoXs)
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(STT.zinc500)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open project at \(p.cwd)")
                         }
                     }
                     .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
 
-                    statusCell(p.status).frame(width: 110, alignment: .leading)
+                    // Branch
+                    HStack(spacing: 4) {
+                        Button {
+                            openBranchSwitcher(p)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(p.branch.isEmpty ? STT.zinc500 : STT.cyan)
+                                Text(p.branch.isEmpty ? "branch" : p.branch)
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(p.branch.isEmpty ? STT.zinc500 : STT.zinc200)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 7, weight: .bold))
+                                    .foregroundStyle(STT.zinc500)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(STT.zinc800.opacity(0.6))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Git branch: \(p.branch.isEmpty ? "Click to fetch" : p.branch). Click to switch branch.")
+                    }
+                    .frame(width: 105, alignment: .leading)
+
+                    PM2StatusDotCell(status: p.status).frame(width: 65, alignment: .leading)
 
                     MiniMetricBar(label: "", value: String(format: "%.1f%%", p.cpu), percentage: p.cpu, tint: STT.cyan)
                         .frame(width: 100, alignment: .leading)
@@ -470,45 +640,51 @@ struct PM2View: View {
                     }
                     .frame(width: 70, alignment: .leading)
 
-                    cell(p.pid == 0 ? "—" : "\(p.pid)", STT.zinc600, 60)
+                    cell(p.port.isEmpty ? "—" : p.port, p.port.isEmpty ? STT.zinc600 : STT.cyan, 65)
+                        .help(p.pid > 0 ? "Port: \(p.port.isEmpty ? "None" : p.port) (PID: \(p.pid))" : "Process offline")
 
                     HStack(spacing: 4) {
                         Spacer(minLength: 0)
-                        iconBtn("speedometer", false, help: "Benchmark HTTP logs") {
-                            app.openBenchmark(target: p.name)
+
+                        // 1. Open project in Projects tab
+                        iconBtn("folder", busy == "\(p.name)-open", help: "Open project in Projects tab") {
+                            openProjectFor(p)
                         }
+
+                        // 2. Deploy project
+                        iconBtn(
+                            "bolt.fill",
+                            busy == "\(p.name)-deploy" || terminalJobs.isBusy(project: p.name),
+                            help: "Deploy project"
+                        ) {
+                            deployPM2Process(p)
+                        }
+
+                        // 3. Logs
                         iconBtn("doc.text", false, help: "Open logs") {
                             openLogs(p.name)
                         }
-                        if p.isRestartingLoop || p.status != "online" {
-                            iconBtn("ladybug", false, help: "Debug container crashes") {
-                                debugTarget = p.name
-                            }
-                        }
-                        if p.status != "online" {
-                            iconBtn("play.fill", busy == "\(p.name)-start", help: "Start process") { Task { await act(p.name, "start") } }
-                        } else {
-                            iconBtn("stop.fill", busy == "\(p.name)-stop", help: "Stop process") { Task { await act(p.name, "stop") } }
-                        }
-                        iconBtn("arrow.triangle.2.circlepath", busy == "\(p.name)-reload", help: "Zero-downtime reload process") {
-                            Task { await act(p.name, "reload") }
-                        }
+
+                        // 4. Restart
                         iconBtn("arrow.clockwise", busy == "\(p.name)-restart", help: "Restart process") {
                             Task { await act(p.name, "restart") }
                         }
-                        iconBtn("plus.forwardslash.minus", busy == "\(p.name)-scale", help: "Scale instances") {
-                            scaleTarget = p
-                            scaleInstancesStr = "\(p.instances)"
+
+                        // 5. Stop or Start
+                        if p.status != "online" {
+                            iconBtn("play.fill", busy == "\(p.name)-start", help: "Start process") {
+                                Task { await act(p.name, "start") }
+                            }
+                        } else {
+                            iconBtn("stop.fill", busy == "\(p.name)-stop", help: "Stop process") {
+                                Task { await act(p.name, "stop") }
+                            }
                         }
-                        iconBtn("memorychip", busy == "\(p.name)-maxmem", help: "Set max memory auto-restart limit") {
-                            maxMemTarget = p
-                            maxMemLimitStr = p.maxMemoryRestart.isEmpty ? "500M" : p.maxMemoryRestart
-                        }
-                        iconBtn("trash", busy == "\(p.name)-delete", help: "Delete process") {
-                            pendingDelete = p
-                        }
+
+                        // 6. More features menu replacing delete
+                        pm2RowMenu(p)
                     }
-                    .frame(width: 220, alignment: .trailing)
+                    .frame(width: 176, alignment: .trailing)
                 }
                 .padding(.horizontal, 14)
                 .frame(height: 44)
@@ -525,13 +701,14 @@ struct PM2View: View {
         HStack(spacing: 0) {
             Text("ID").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 50, alignment: .leading)
             Text("Name & Path").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
-            Text("Status").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 110, alignment: .leading)
+            Text("Branch").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 105, alignment: .leading)
+            Text("Status").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
             Text("CPU").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
             Text("Memory").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
             Text("Uptime").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 90, alignment: .leading)
             Text("Restarts").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 70, alignment: .leading)
-            Text("PID").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 60, alignment: .leading)
-            Text("Actions").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 220, alignment: .trailing)
+            Text("Port").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
+            Text("Actions").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 176, alignment: .trailing)
         }
         .padding(.horizontal, 14)
         .frame(height: 32)
@@ -543,11 +720,155 @@ struct PM2View: View {
         Text(text).font(STT.mono).foregroundStyle(color).frame(width: width, alignment: align).lineLimit(1)
     }
 
-    private func statusCell(_ status: String) -> some View {
-        HStack(spacing: 6) {
-            StatusDot(status: status)
-            Badge(text: status, kind: status == "online" ? .success : status == "errored" ? .error : .outline)
+    private func openProjectFor(_ p: PM2Process) {
+        let path = p.cwd.isEmpty ? "\(app.projectsRoot)/\(p.name)" : p.cwd
+        busy = "\(p.name)-open"
+        Task {
+            defer { busy = nil }
+            let entry = (try? await app.session.inspectProject(path: path)) ?? ProjectEntry(
+                id: p.name,
+                name: p.name,
+                kind: "project",
+                type: "pm2",
+                path: path,
+                relativePath: p.name,
+                branch: p.branch.isEmpty ? nil : p.branch,
+                remote: nil,
+                status: p.status,
+                childCount: 0,
+                stack: "node",
+                pm2Target: p.name
+            )
+            await MainActor.run {
+                app.openProject(id: entry.id, entry: entry)
+            }
         }
+    }
+
+    private func openBranchSwitcher(_ p: PM2Process) {
+        branchTarget = p
+        currentBranchName = p.branch
+        availableBranches = p.branch.isEmpty ? [] : [p.branch]
+        branchError = nil
+        branchFilterQuery = ""
+        Task {
+            await loadBranchesFor(p)
+        }
+    }
+
+    private func loadBranchesFor(_ p: PM2Process) async {
+        let path = p.cwd.isEmpty ? "\(app.projectsRoot)/\(p.name)" : p.cwd
+        loadingBranches = true
+        branchError = nil
+        defer { loadingBranches = false }
+        do {
+            let res = try await app.session.fetchGitBranches(path: path)
+            currentBranchName = res.current
+            availableBranches = res.branches
+            if let idx = processes.firstIndex(where: { $0.id == p.id }) {
+                processes[idx].branch = res.current
+            }
+        } catch {
+            branchError = error.localizedDescription
+        }
+    }
+
+    private func performSwitchBranch(to branch: String, for p: PM2Process) async {
+        let path = p.cwd.isEmpty ? "\(app.projectsRoot)/\(p.name)" : p.cwd
+        switchingBranch = branch
+        defer { switchingBranch = nil }
+        do {
+            _ = try await app.session.switchGitBranch(path: path, branch: branch)
+            currentBranchName = branch
+            if let idx = processes.firstIndex(where: { $0.id == p.id }) {
+                processes[idx].branch = branch
+            }
+            app.log("Git switched branch to \(branch) for \(p.name)")
+            app.showToast("Switched to branch \(branch)")
+            branchTarget = nil
+            await load()
+        } catch {
+            app.log("Git switch branch failed: \(error.localizedDescription)", status: .failure)
+            app.showToast("Failed to switch branch: \(error.localizedDescription)", isError: true)
+            branchError = error.localizedDescription
+        }
+    }
+
+    private func deployPM2Process(_ p: PM2Process) {
+        let path = p.cwd.isEmpty ? "\(app.projectsRoot)/\(p.name)" : p.cwd
+        let cmd = app.session.deployCommand(
+            path: path,
+            stack: "node",
+            pm2Target: p.name,
+            githubToken: app.githubToken
+        )
+        _ = terminalJobs.start(
+            session: app.session,
+            title: "Deploy \(p.name)",
+            project: p.name,
+            projectPath: path,
+            pm2Target: p.name,
+            kind: "deploy",
+            command: cmd
+        )
+        busy = "\(p.name)-deploy"
+    }
+
+    private func pm2RowMenu(_ p: PM2Process) -> some View {
+        Menu {
+            Button {
+                Task { await act(p.name, "reload") }
+            } label: {
+                Label("Reload (Zero-downtime)", systemImage: "arrow.triangle.2.circlepath")
+            }
+
+            Button {
+                scaleTarget = p
+                scaleInstancesStr = "\(p.instances)"
+            } label: {
+                Label("Scale Instances (\(p.instances)x)", systemImage: "plus.forwardslash.minus")
+            }
+
+            Button {
+                maxMemTarget = p
+                maxMemLimitStr = p.maxMemoryRestart.isEmpty ? "500M" : p.maxMemoryRestart
+            } label: {
+                Label("Set Memory Limit", systemImage: "memorychip")
+            }
+
+            Button {
+                app.openBenchmark(target: p.name)
+            } label: {
+                Label("Benchmark HTTP", systemImage: "speedometer")
+            }
+
+            if p.isRestartingLoop || p.status != "online" {
+                Button {
+                    debugTarget = p.name
+                } label: {
+                    Label("Debug Crashes", systemImage: "ladybug")
+                }
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                pendingDelete = p
+            } label: {
+                Label("Delete Process", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 24, height: 22)
+                .background(STT.zinc800.opacity(0.5))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .foregroundStyle(STT.zinc300)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 24, height: 22)
+        .help("More actions")
     }
 
     private func iconBtn(_ symbol: String, _ loading: Bool, help: String? = nil, action: @escaping () -> Void) -> some View {
@@ -1766,5 +2087,50 @@ private struct DockerImageField: View {
     private func acceptSuggestion() {
         guard suggestions.indices.contains(suggestionIndex) else { return }
         text = suggestions[suggestionIndex].name
+    }
+}
+
+struct PM2StatusDotCell: View {
+    let status: String
+    @State private var isHovered = false
+
+    private var label: String {
+        switch status.lowercased() {
+        case "online", "running": return "Online"
+        case "errored", "error": return "Errored"
+        default: return "Offline"
+        }
+    }
+
+    private var dotColor: Color {
+        switch status.lowercased() {
+        case "online", "running": return STT.emerald
+        case "errored", "error": return STT.red
+        case "paused", "deploying": return STT.amber
+        default: return STT.zinc500
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+                .shadow(color: dotColor.opacity(status == "online" ? 0.8 : 0), radius: 3)
+
+            if isHovered {
+                Text(label)
+                    .font(STT.monoXs)
+                    .foregroundStyle(dotColor)
+                    .lineLimit(1)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { h in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovered = h
+            }
+        }
+        .help(label)
     }
 }

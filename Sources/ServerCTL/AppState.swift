@@ -175,6 +175,7 @@ final class AppState: ObservableObject {
 
     // MARK: - Dashboard & Deep-Linking State
     @Published var selectedProjectId: String? = nil
+    @Published var selectedProjectEntry: ProjectEntry? = nil
     @Published var dashboardCpuHistory: [Double] = []
     @Published var dashboardRamHistory: [Double] = []
     @Published var lastCleanResult: SystemCleanResult?
@@ -440,8 +441,9 @@ final class AppState: ObservableObject {
         page = .settings
     }
 
-    func openProject(id: String) {
+    func openProject(id: String, entry: ProjectEntry? = nil) {
         selectedProjectId = id
+        selectedProjectEntry = entry
         page = .projects
     }
 

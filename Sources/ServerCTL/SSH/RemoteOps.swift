@@ -142,36 +142,105 @@ extension SSHSession {
     func fetchPM2() async throws -> [PM2Process] {
         let orig = sshUser.replacingOccurrences(of: "'", with: "'\\''")
         let script = """
-        set +e
-        list_pm2() {
-          export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
-          [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
-          [ -s "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1
-          command -v pm2 >/dev/null 2>&1 || return 1
-          pm2 jlist
-        }
-        OUT=$(list_pm2)
-        if echo "$OUT" | grep -q '^\\['; then
-          echo "$OUT"
-          exit 0
-        fi
-        if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
-          OUT=$(su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; command -v pm2 >/dev/null && pm2 jlist')
-          if echo "$OUT" | grep -q '^\\['; then
-            echo "$OUT"
-            exit 0
-          fi
-        fi
-        echo "ERR=${OUT:-pm2 not found in PATH}"
-        exit 1
-        """
+set +e
+list_pm2() {
+  export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"
+  [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1
+  [ -s "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1
+  command -v pm2 >/dev/null 2>&1 || return 1
+  pm2 jlist
+}
+OUT=$(list_pm2)
+if echo "$OUT" | grep -q '^\\['; then
+  echo "$OUT"
+  echo "___PORTS___"
+  (ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null) || true
+  echo "___BRANCHES___"
+  python3 - "$OUT" << 'PY' 2>/dev/null || true
+import sys, json, os, subprocess
+try:
+    procs = json.loads(sys.argv[1])
+    for p in procs:
+        cwd = (p.get("pm2_env") or {}).get("pm_cwd") or ""
+        name = p.get("name") or ""
+        if cwd and os.path.isdir(os.path.join(cwd, ".git")):
+            try:
+                b = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+                if b:
+                    print(f"{name}:::{b}")
+            except Exception:
+                pass
+except Exception:
+    pass
+PY
+  exit 0
+fi
+if [ "$(id -u)" = 0 ] && [ -n '\(orig)' ] && [ '\(orig)' != root ]; then
+  OUT=$(su - '\(orig)' -c 'export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:$PATH"; [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; command -v pm2 >/dev/null && pm2 jlist')
+  if echo "$OUT" | grep -q '^\\['; then
+    echo "$OUT"
+    echo "___PORTS___"
+    (ss -tlpn 2>/dev/null || netstat -tlpn 2>/dev/null || lsof -iTCP -sTCP:LISTEN -P -n 2>/dev/null) || true
+    echo "___BRANCHES___"
+    python3 - "$OUT" << 'PY' 2>/dev/null || true
+import sys, json, os, subprocess
+try:
+    procs = json.loads(sys.argv[1])
+    for p in procs:
+        cwd = (p.get("pm2_env") or {}).get("pm_cwd") or ""
+        name = p.get("name") or ""
+        if cwd and os.path.isdir(os.path.join(cwd, ".git")):
+            try:
+                b = subprocess.check_output(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+                if b:
+                    print(f"{name}:::{b}")
+            except Exception:
+                pass
+except Exception:
+    pass
+PY
+    exit 0
+  fi
+fi
+echo "ERR=${OUT:-pm2 not found in PATH}"
+exit 1
+"""
         let result = await execAllowFail(script, timeout: 20)
         let combined = result.stdout + "\n" + result.stderr
         if combined.contains("ERR=") && !combined.contains("[") {
             let msg = combined.split(separator: "\n").first(where: { $0.hasPrefix("ERR=") }).map { String($0.dropFirst(4)) }
             throw RemoteError.failed(msg ?? "PM2 is not installed or not in PATH")
         }
-        let parsed = Self.parsePM2(combined)
+        var jsonPart = combined
+        var pidToPorts: [Int: [Int]] = [:]
+        var nameToBranch: [String: String] = [:]
+
+        if combined.contains("___BRANCHES___") {
+            let bParts = combined.components(separatedBy: "___BRANCHES___")
+            if bParts.count > 1 {
+                for line in bParts[1].components(separatedBy: CharacterSet.newlines) {
+                    let segs = line.components(separatedBy: ":::")
+                    if segs.count >= 2 {
+                        let procName = segs[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let br = segs[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !procName.isEmpty && !br.isEmpty {
+                            nameToBranch[procName] = br
+                        }
+                    }
+                }
+            }
+            jsonPart = bParts[0]
+        }
+
+        if jsonPart.contains("___PORTS___") {
+            let pParts = jsonPart.components(separatedBy: "___PORTS___")
+            jsonPart = pParts[0]
+            if pParts.count > 1 {
+                pidToPorts = Self.parseListeningPortsByPid(pParts[1])
+            }
+        }
+
+        let parsed = Self.parsePM2(jsonPart, pidToPorts: pidToPorts, nameToBranch: nameToBranch)
         if parsed.isEmpty, result.status != 0 {
             throw RemoteError.failed("PM2 is not installed or not in PATH")
         }
@@ -1759,6 +1828,160 @@ extension SSHSession {
         return (parent, entries)
     }
 
+    func inspectProject(path: String) async throws -> ProjectEntry {
+        let pathSafe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        P='\(pathSafe)'
+        P=${P%/}
+        if [ ! -d "$P" ]; then echo 'ERR=not a directory'; exit 1; fi
+        python3 - "$P" << 'PY'
+import os, sys, json, subprocess
+p = sys.argv[1]
+name = os.path.basename(p)
+gitdir = os.path.join(p, '.git')
+is_git = os.path.isdir(gitdir) or os.path.isfile(gitdir)
+def git(cmd):
+    try:
+        return subprocess.check_output(["git","-C",p]+cmd, stderr=subprocess.DEVNULL, timeout=4, text=True).strip()
+    except Exception:
+        return ""
+branch = git(["rev-parse","--abbrev-ref","HEAD"]) if is_git else ""
+remote = git(["config","--get","remote.origin.url"]) if is_git else ""
+updated_at = git(["log","-1","--format=%cI"]) if is_git else ""
+pkgp = os.path.join(p, "package.json")
+compose = any(os.path.isfile(os.path.join(p, f)) for f in ("docker-compose.yml","docker-compose.yaml","compose.yml","compose.yaml"))
+stack = "node"
+typ = "pm2"
+if os.path.isfile(pkgp):
+    try:
+        pkg = json.load(open(pkgp))
+        deps = {}
+        deps.update(pkg.get("dependencies") or {})
+        deps.update(pkg.get("devDependencies") or {})
+        if "next" in deps: stack = "next"
+        elif "@nestjs/core" in deps: stack = "nestjs"
+        elif any(k in deps for k in ("vite","react","vue","svelte")): stack = "react"; typ = "static"
+    except Exception:
+        pass
+elif compose:
+    stack = "docker"
+    typ = "docker"
+SETTINGS = {}
+try:
+    sp = "/var/www/serverLogs/projects.json"
+    if os.path.isfile(sp):
+        SETTINGS = json.load(open(sp)) or {}
+except Exception:
+    pass
+settings = dict(SETTINGS.get(name) or {})
+pm2_target = settings.get("pm2Target") or ""
+entry = {
+    "id": name,
+    "name": name,
+    "kind": "project",
+    "type": typ,
+    "stack": stack,
+    "path": p,
+    "relativePath": name,
+    "branch": branch,
+    "remote": remote,
+    "status": "running",
+    "childCount": 0,
+    "pm2Target": pm2_target,
+    "updatedAt": updated_at
+}
+print(json.dumps(entry))
+PY
+"""
+        let result = await execAllowFail(script, timeout: 10)
+        guard result.status == 0,
+              let jsonLine = result.stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }),
+              let data = String(jsonLine).data(using: .utf8),
+              let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw RemoteError.failed("Could not inspect project at \(path)")
+        }
+        return ProjectEntry(
+            id: String(describing: row["id"] ?? ""),
+            name: String(describing: row["name"] ?? ""),
+            kind: String(describing: row["kind"] ?? "project"),
+            type: String(describing: row["type"] ?? "pm2"),
+            path: String(describing: row["path"] ?? ""),
+            relativePath: String(describing: row["relativePath"] ?? ""),
+            branch: (row["branch"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            remote: (row["remote"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            status: String(describing: row["status"] ?? "running"),
+            childCount: (row["childCount"] as? Int) ?? Int(String(describing: row["childCount"] ?? "0")) ?? 0,
+            stack: String(describing: row["stack"] ?? "node"),
+            pm2Target: (row["pm2Target"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            updatedAt: (row["updatedAt"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        )
+    }
+
+    func fetchGitBranches(path: String) async throws -> (current: String, branches: [String]) {
+        let safe = path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        cd '\(safe)' || exit 1
+        git fetch --prune >/dev/null 2>&1 || true
+        CURRENT=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+        echo "CURRENT=$CURRENT"
+        echo "===BRANCHES==="
+        git branch -a --format='%(refname:short)' 2>/dev/null || git branch -a 2>/dev/null
+        """
+        let result = await execAllowFail(script, timeout: 20)
+        let out = result.stdout
+        var current = ""
+        var branches: [String] = []
+
+        let lines = out.components(separatedBy: CharacterSet.newlines)
+        var inBranches = false
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("CURRENT=") {
+                current = String(line.dropFirst(8)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if line == "===BRANCHES===" {
+                inBranches = true
+            } else if inBranches && !line.isEmpty {
+                var b = line
+                if b.hasPrefix("* ") { b = String(b.dropFirst(2)).trimmingCharacters(in: .whitespaces) }
+                if b.hasPrefix("remotes/") { b = String(b.dropFirst(8)) }
+                if b.hasPrefix("origin/") { b = String(b.dropFirst(7)) }
+                if b != "HEAD" && !b.hasPrefix("HEAD ->") && !b.isEmpty {
+                    if !branches.contains(b) {
+                        branches.append(b)
+                    }
+                }
+            }
+        }
+        if !current.isEmpty && !branches.contains(current) {
+            branches.insert(current, at: 0)
+        }
+        return (current, branches)
+    }
+
+    func switchGitBranch(path: String, branch: String) async throws -> String {
+        let safePath = path.replacingOccurrences(of: "'", with: "'\\''")
+        let safeBranch = branch.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        set +e
+        cd '\(safePath)' || exit 1
+        OUT=$(git checkout '\(safeBranch)' 2>&1)
+        ST=$?
+        if [ $ST -ne 0 ]; then
+          OUT=$(git switch '\(safeBranch)' 2>&1)
+          ST=$?
+        fi
+        echo "$OUT"
+        exit $ST
+        """
+        let result = await execAllowFail(script, timeout: 20)
+        let out = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 {
+            throw RemoteError.failed(out.isEmpty ? "Failed to switch branch to \(branch)" : out)
+        }
+        return out
+    }
+
     func saveProjectMeta(id: String, path: String? = nil, pm2Target: String?, runtime: String?) async throws {
         let idSafe = id.replacingOccurrences(of: "'", with: "'\\''")
         let pathSafe = (path ?? "").replacingOccurrences(of: "'", with: "'\\''")
@@ -2590,7 +2813,66 @@ extension SSHSession {
         )
     }
 
-    private static func parsePM2(_ text: String) -> [PM2Process] {
+    static func parseListeningPortsByPid(_ text: String) -> [Int: [Int]] {
+        var pidToPorts: [Int: [Int]] = [:]
+        let lines = text.split(separator: "\n")
+        for line in lines {
+            let str = String(line)
+            if str.contains("pid=") {
+                let pidParts = str.components(separatedBy: "pid=")
+                for part in pidParts.dropFirst() {
+                    let digits = part.prefix(while: { $0.isNumber })
+                    if let pid = Int(digits), pid > 0 {
+                        let cols = str.split(whereSeparator: { $0.isWhitespace })
+                        for col in cols {
+                            if let colonIdx = col.lastIndex(of: ":") {
+                                let portStr = col[col.index(after: colonIdx)...]
+                                if let port = Int(portStr), port > 0 && port < 65536 {
+                                    if !pidToPorts[pid, default: []].contains(port) {
+                                        pidToPorts[pid, default: []].append(port)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if str.contains("LISTEN") || str.contains("tcp") || str.contains("udp") {
+                let cols = str.split(whereSeparator: { $0.isWhitespace })
+                for col in cols {
+                    if col.contains("/") {
+                        let parts = col.split(separator: "/")
+                        if let first = parts.first, let pid = Int(first), pid > 0 {
+                            for addr in cols {
+                                if let colonIdx = addr.lastIndex(of: ":") {
+                                    let portStr = addr[addr.index(after: colonIdx)...]
+                                    if let port = Int(portStr), port > 0 && port < 65536 {
+                                        if !pidToPorts[pid, default: []].contains(port) {
+                                            pidToPorts[pid, default: []].append(port)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if cols.count >= 2, let pid = Int(cols[1]), pid > 0 {
+                    for addr in cols {
+                        if let colonIdx = addr.lastIndex(of: ":") {
+                            let portStr = addr[addr.index(after: colonIdx)...]
+                            if let port = Int(portStr), port > 0 && port < 65536 {
+                                if !pidToPorts[pid, default: []].contains(port) {
+                                    pidToPorts[pid, default: []].append(port)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return pidToPorts
+    }
+
+    private static func parsePM2(_ text: String, pidToPorts: [Int: [Int]] = [:], nameToBranch: [String: String] = [:]) -> [PM2Process] {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let start = raw.firstIndex(of: "["),
               let data = String(raw[start...]).data(using: .utf8),
@@ -2608,20 +2890,40 @@ extension SSHSession {
             let execModeRaw = String(describing: env["exec_mode"] ?? "fork_mode").replacingOccurrences(of: "_mode", with: "")
             let instancesVal = (env["instances"] as? Int) ?? Int(String(describing: env["instances"] ?? "1")) ?? 1
             let maxMem = String(describing: env["max_memory_restart"] ?? "")
+            let pid = (proc["pid"] as? Int) ?? 0
+            let name = String(describing: proc["name"] ?? env["name"] ?? "unknown")
+
+            var detectedPort = ""
+            if pid > 0, let ports = pidToPorts[pid], !ports.isEmpty {
+                detectedPort = ports.sorted().map(String.init).joined(separator: ", ")
+            }
+            if detectedPort.isEmpty {
+                if let p = env["PORT"] ?? (env["env"] as? [String: Any])?["PORT"] ?? env["port"] {
+                    let s = String(describing: p).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty && s != "<null>" && s != "0" {
+                        detectedPort = s
+                    }
+                }
+            }
+
+            let branch = nameToBranch[name] ?? ""
+
             return PM2Process(
                 id: (proc["pm_id"] as? Int) ?? (env["pm_id"] as? Int) ?? 0,
-                name: String(describing: proc["name"] ?? env["name"] ?? "unknown"),
+                name: name,
                 status: mapped,
                 cpu: (monit["cpu"] as? Double) ?? Double(monit["cpu"] as? Int ?? 0),
                 memory: Int((mem / (1024 * 1024)).rounded()),
                 uptime: started > 0 ? max(0, now - started) : 0,
                 restarts: (env["restart_time"] as? Int) ?? 0,
-                pid: (proc["pid"] as? Int) ?? 0,
+                pid: pid,
                 cwd: String(describing: env["pm_cwd"] ?? ""),
                 execMode: execModeRaw,
                 instances: instancesVal,
                 maxMemoryRestart: maxMem,
-                startedAtMs: started
+                startedAtMs: started,
+                port: detectedPort,
+                branch: branch
             )
         }
     }

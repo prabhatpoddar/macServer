@@ -203,11 +203,34 @@ struct ProjectsView: View {
                 .zIndex(28)
             }
         }
-        .task { await load() }
-        .onChange(of: app.selectedProjectId) { _, pid in
-            if let pid, let target = entries.first(where: { $0.id == pid || $0.name == pid }) {
-                self.selected = target
+        .task {
+            if let entry = app.selectedProjectEntry {
+                self.selected = entry
+                app.selectedProjectEntry = nil
                 app.selectedProjectId = nil
+            }
+            await load()
+            if self.selected == nil, let pid = app.selectedProjectId {
+                await selectProjectByIdOrPath(pid)
+            }
+        }
+        .onAppear {
+            if let entry = app.selectedProjectEntry {
+                self.selected = entry
+                app.selectedProjectEntry = nil
+                app.selectedProjectId = nil
+            }
+        }
+        .onChange(of: app.selectedProjectEntry) { _, entry in
+            if let entry {
+                self.selected = entry
+                app.selectedProjectEntry = nil
+                app.selectedProjectId = nil
+            }
+        }
+        .onChange(of: app.selectedProjectId) { _, pid in
+            if let pid {
+                Task { await selectProjectByIdOrPath(pid) }
             }
         }
         .alert("Delete project?", isPresented: Binding(
@@ -550,12 +573,59 @@ struct ProjectsView: View {
             if let selected, let updated = list.first(where: { $0.id == selected.id }) {
                 self.selected = updated
             }
-            if let pid = app.selectedProjectId, let target = list.first(where: { $0.id == pid || $0.name == pid }) {
+            if let pid = app.selectedProjectId, let target = list.first(where: { $0.id == pid || $0.name == pid || $0.path == pid || $0.relativePath == pid }) {
                 self.selected = target
                 app.selectedProjectId = nil
             }
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    private func selectProjectByIdOrPath(_ pid: String) async {
+        if let target = entries.first(where: { $0.id == pid || $0.name == pid || $0.path == pid || $0.relativePath == pid }) {
+            self.selected = target
+            app.selectedProjectId = nil
+            return
+        }
+        if pid.hasPrefix("/") {
+            let cleanPid = pid.hasSuffix("/") ? String(pid.dropLast()) : pid
+            let root = app.projectsRoot.hasSuffix("/") ? String(app.projectsRoot.dropLast()) : app.projectsRoot
+            if cleanPid.hasPrefix(root) {
+                let rel = String(cleanPid.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let parts = rel.split(separator: "/").map(String.init)
+                if parts.count > 1 {
+                    let parentRel = parts.dropLast().joined(separator: "/")
+                    self.path = parentRel
+                    await load()
+                    if let target = entries.first(where: { $0.path == cleanPid || $0.name == parts.last || $0.id == rel.replacingOccurrences(of: "/", with: "--") }) {
+                        self.selected = target
+                        app.selectedProjectId = nil
+                        return
+                    }
+                } else if parts.count == 1 {
+                    self.path = ""
+                    await load()
+                    if let target = entries.first(where: { $0.path == cleanPid || $0.name == parts[0] }) {
+                        self.selected = target
+                        app.selectedProjectId = nil
+                        return
+                    }
+                }
+            }
+        }
+        if pid.contains("--") {
+            let parts = pid.components(separatedBy: "--")
+            if parts.count > 1 {
+                let parentRel = parts.dropLast().joined(separator: "/")
+                self.path = parentRel
+                await load()
+                if let target = entries.first(where: { $0.id == pid || $0.name == parts.last }) {
+                    self.selected = target
+                    app.selectedProjectId = nil
+                    return
+                }
+            }
         }
     }
 

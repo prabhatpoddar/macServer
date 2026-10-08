@@ -76,6 +76,8 @@ struct PM2Process: Identifiable, Hashable {
     var instances: Int = 1
     var maxMemoryRestart: String = ""
     var startedAtMs: Double = 0
+    var port: String = ""
+    var branch: String = ""
 
     var isRestartingLoop: Bool {
         let st = status.lowercased()
