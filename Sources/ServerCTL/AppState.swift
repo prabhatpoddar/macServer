@@ -475,8 +475,13 @@ final class AppState: ObservableObject {
 
     func showToast(_ message: String, isError: Bool = false) {
         toastTask?.cancel()
-        toast = Toast(message: message, isError: isError)
-        let nanos: UInt64 = isError ? 8_000_000_000 : 2_500_000_000
+        let detectedError = isError
+            || message.localizedCaseInsensitiveContains("error")
+            || message.localizedCaseInsensitiveContains("failed")
+            || message.localizedCaseInsensitiveContains("failure")
+            || message.localizedCaseInsensitiveContains("fatal")
+        toast = Toast(message: message, isError: detectedError)
+        let nanos: UInt64 = detectedError ? 12_000_000_000 : 3_000_000_000
         toastTask = Task {
             try? await Task.sleep(nanoseconds: nanos)
             if !Task.isCancelled { toast = nil }

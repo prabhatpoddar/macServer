@@ -1394,12 +1394,16 @@ struct SettingsView: View {
                         }
 
                         if let status = geminiKeyStatus {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 6) {
                                 Image(systemName: status.valid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                     .foregroundStyle(status.valid ? STT.emerald : STT.red)
                                 Text(status.message)
                                     .font(STT.monoSm)
                                     .foregroundStyle(status.valid ? STT.emerald : STT.red)
+                                    .textSelection(.enabled)
+                                if !status.valid {
+                                    STTCopyButton(text: status.message)
+                                }
                             }
                         }
                     }
@@ -2277,9 +2281,15 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("STDOUT & STDERR OUTPUT:")
-                        .font(STT.monoXs)
-                        .foregroundStyle(STT.zinc400)
+                    HStack {
+                        Text("STDOUT & STDERR OUTPUT:")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        Spacer()
+                        if !res.output.isEmpty {
+                            STTCopyButton(text: res.output, label: res.exitCode == 0 ? "Copy Output" : "Copy Error Output", copiedLabel: "Copied!")
+                        }
+                    }
 
                     ScrollView {
                         Text(res.output.isEmpty ? "(No output returned)" : res.output)

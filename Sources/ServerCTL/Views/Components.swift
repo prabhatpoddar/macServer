@@ -412,20 +412,105 @@ struct PageHeader: View {
     }
 }
 
+struct STTCopyButton: View {
+    let text: String
+    var label: String = "Copy"
+    var copiedLabel: String = "Copied"
+    var onCopied: (() -> Void)? = nil
+
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            copyToClipboard()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(copied ? copiedLabel : label)
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(copied ? STT.emerald : Color.white.opacity(0.92))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+        .help("Copy exact error to clipboard")
+    }
+
+    private func copyToClipboard() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copied = true
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    copied = false
+                }
+            }
+        }
+        onCopied?()
+    }
+}
+
 struct ErrorBanner: View {
     var text: String
     var retry: (() -> Void)? = nil
 
+    @State private var showDetails = false
+
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.circle").font(.system(size: 12))
-            Text(text).font(.system(size: 12)).lineLimit(4)
-            Spacer()
-            if let retry {
-                Button("Retry", action: retry).font(.system(size: 11, weight: .medium)).buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(STT.red)
+                    .padding(.top, 1)
+
+                Text(text)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(STT.red)
+                    .lineLimit(showDetails ? nil : 4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    if text.contains("\n") || text.count > 100 {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                showDetails.toggle()
+                            }
+                        } label: {
+                            Image(systemName: showDetails ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color.white.opacity(0.8))
+                                .padding(4)
+                                .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .help(showDetails ? "Collapse error" : "Expand error details")
+                    }
+
+                    STTCopyButton(text: text)
+
+                    if let retry {
+                        Button(action: retry) {
+                            Text("Retry")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.95))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
-        .foregroundStyle(STT.red)
         .padding(10)
         .background(Color(red: 69 / 255, green: 10 / 255, blue: 10 / 255))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(red: 153 / 255, green: 27 / 255, blue: 27 / 255), lineWidth: 1))

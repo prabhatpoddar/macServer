@@ -317,6 +317,78 @@ struct MongoPerformanceStats: Hashable {
     var indexes: [MongoIndexInfo] = []
 }
 
+struct MongoQuerySuggestion: Identifiable, Hashable {
+    var id = UUID()
+    enum Kind: String, Hashable {
+        case warning, recommendation, info
+    }
+    var kind: Kind
+    var title: String
+    var message: String
+    var suggestedIndexKeys: String? // e.g. "{\"status\": 1, \"createdAt\": -1}"
+}
+
+struct MongoExplainResult: Hashable {
+    var executionTimeMillis: Int = 0
+    var totalDocsExamined: Int = 0
+    var nReturned: Int = 0
+    var totalKeysExamined: Int = 0
+    var stage: String = "" // "COLLSCAN", "IXSCAN", "FETCH", "SORT", etc.
+    var indexName: String? = nil
+    var indexBounds: String? = nil
+    var sortStage: String? = nil
+    var suggestions: [MongoQuerySuggestion] = []
+    var rawPlanJSON: String = ""
+    var isCollectionScan: Bool { stage.contains("COLLSCAN") }
+}
+
+struct MongoIndexDetail: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var keyPattern: String
+    var isUnique: Bool
+    var isSparse: Bool
+    var isTTL: Bool
+    var ttlSeconds: Int?
+    var sizeBytes: Int64
+    var accesses: Int
+}
+
+struct MongoSchemaFieldType: Hashable {
+    var type: String
+    var percentage: Double
+    var count: Int
+}
+
+struct MongoSchemaField: Identifiable, Hashable {
+    var id: String { name }
+    var name: String
+    var types: [MongoSchemaFieldType]
+    var presencePercentage: Double
+    var totalCount: Int
+    var sampleValues: [String]
+}
+
+struct MongoCollectionStats: Hashable {
+    var count: Int = 0
+    var sizeBytes: Int64 = 0
+    var storageSizeBytes: Int64 = 0
+    var avgObjSizeBytes: Int = 0
+    var totalIndexSizeBytes: Int64 = 0
+    var indexCount: Int = 0
+    var wastedBytes: Int64 = 0
+    var fragmentationRatio: Double = 0.0
+}
+
+struct MongoLogItem: Identifiable, Hashable {
+    var id = UUID()
+    var timestamp: String
+    var severity: String
+    var component: String
+    var message: String
+    var raw: String
+}
+
 
 enum MongoCommandKind: String, Codable, CaseIterable, Identifiable {
     case find, aggregate, shell

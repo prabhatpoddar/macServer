@@ -112,10 +112,18 @@ struct RootView: View {
         .navigationTitle(currentWindowTitle)
         .overlay(alignment: .top) {
             if let toast = app.toast {
-                ToastBanner(text: toast.message, isError: toast.isError)
-                    .padding(.top, 12)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(10)
+                ToastBanner(
+                    text: toast.message,
+                    isError: toast.isError,
+                    onDismiss: {
+                        withAnimation {
+                            app.toast = nil
+                        }
+                    }
+                )
+                .padding(.top, 12)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(10)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: app.toast?.message)
@@ -382,6 +390,7 @@ struct ToastBanner: View {
     let text: String
     let isError: Bool
     var onCopy: (() -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
 
     @State private var copied = false
     @State private var showDetails = false
@@ -424,6 +433,17 @@ struct ToastBanner: View {
                     }
                     .buttonStyle(.plain)
                     .help("Copy full error message to clipboard")
+                }
+
+                if let onDismiss {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .opacity(0.8)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss notification")
                 }
             }
         }

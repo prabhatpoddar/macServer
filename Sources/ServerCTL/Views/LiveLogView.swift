@@ -1090,19 +1090,18 @@ struct JobTerminalPane: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.cyan.opacity(0.25), lineWidth: 1))
             } else {
-                HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     if let error = aiError {
-                        Text(error)
-                            .font(STT.monoSm)
-                            .foregroundStyle(STT.red)
-                    } else {
-                        Text("Ready to analyze deployment failure log with Gemini AI.")
+                        ErrorBanner(text: error)
+                    }
+                    HStack(spacing: 10) {
+                        Text(aiError == nil ? "Ready to analyze deployment failure log with Gemini AI." : "Retry AI analysis:")
                             .font(.system(size: 11))
                             .foregroundStyle(STT.zinc400)
-                    }
-                    Spacer()
-                    STTButton(title: "Analyze Error with AI", symbol: "sparkles", kind: .primary) {
-                        executeAIAnalysis()
+                        Spacer()
+                        STTButton(title: "Analyze Error with AI", symbol: "sparkles", kind: .primary) {
+                            executeAIAnalysis()
+                        }
                     }
                 }
                 .padding(8)

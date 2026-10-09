@@ -970,7 +970,10 @@ struct DashboardView: View {
                         }
                     }
                 } else if let healthError {
-                    Text(healthError).font(STT.mono).foregroundStyle(STT.red).frame(maxWidth: .infinity).padding(.vertical, 20)
+                    ErrorBanner(text: healthError) {
+                        Task { await refreshHealth() }
+                    }
+                    .padding(.vertical, 8)
                 } else {
                     ProgressView().frame(maxWidth: .infinity).padding(.vertical, 24)
                 }

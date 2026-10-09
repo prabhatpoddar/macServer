@@ -1341,11 +1341,12 @@ PY
         password: String,
         authDB: String
     ) async throws -> (total: Int, docs: [MongoDocument]) {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty {
+        let rawQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = Self.normalizeMongoQuery(rawQ)
+        if !q.isEmpty && q != "{}" {
             guard let data = q.data(using: .utf8),
                   (try? JSONSerialization.jsonObject(with: data)) != nil else {
-                throw RemoteError.failed("Query must be valid JSON, e.g. {\"status\":\"active\"}")
+                throw RemoteError.failed("Query must be valid JSON, e.g. {\"status\":\"active\"} or {_id: ObjectId(\"...\")}")
             }
         }
         let dbName = Self.jsString(database)
@@ -1681,6 +1682,31 @@ PY
             return text
         }
         return String(describing: value)
+    }
+
+    static func normalizeMongoQuery(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty || s == "{}" { return "{}" }
+
+        // 1. Replace ObjectId('...') or ObjectId("...") with {"$oid": "..."}
+        if let oidRegex = try? NSRegularExpression(pattern: #"ObjectId\(["']([0-9a-fA-F]{24})["']\)"#, options: []) {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = oidRegex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: #"{"$oid": "$1"}"#)
+        }
+
+        // 2. Replace ISODate('...') or ISODate("...") with {"$date": "..."}
+        if let dateRegex = try? NSRegularExpression(pattern: #"ISODate\(["']([^"']+)["']\)"#, options: []) {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = dateRegex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: #"{"$date": "$1"}"#)
+        }
+
+        // 3. Replace unquoted keys like { _id: or , action: with { "_id": or , "action":
+        if let keyRegex = try? NSRegularExpression(pattern: #"([{,]\s*)([a-zA-Z_$][a-zA-Z0-9_$-]*)\s*:"#, options: []) {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = keyRegex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: #"$1"$2":"#)
+        }
+
+        return s
     }
 
     private static func mongoDocID(_ value: Any) -> String? {
@@ -4092,6 +4118,631 @@ PY
                     ))
                 }
             }
+        }
+        return items
+    }
+
+    // MARK: - Advanced MongoDB Compass-Grade Operations
+
+    func mongoExplain(
+        container: String,
+        database: String,
+        collection: String,
+        query: String,
+        sort: String = "{}",
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> MongoExplainResult {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = sort.trimmingCharacters(in: .whitespacesAndNewlines)
+        let qJSON = Self.jsString(q.isEmpty ? "{}" : q)
+        let sJSON = Self.jsString(s.isEmpty ? "{}" : s)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        let q = {};
+        let s = {};
+        try { q = (typeof EJSON !== 'undefined' ? EJSON.parse : JSON.parse)("\(qJSON)"); } catch(e){}
+        try { s = (typeof EJSON !== 'undefined' ? EJSON.parse : JSON.parse)("\(sJSON)"); } catch(e){}
+        let cur = c.find(q);
+        if (s && Object.keys(s).length > 0) cur = cur.sort(s);
+        const exp = cur.explain("executionStats");
+        dump(exp);
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB, timeout: 30)
+        guard let map = obj as? [String: Any] else {
+            throw RemoteError.parse("Could not parse explain output")
+        }
+
+        var result = MongoExplainResult()
+        result.rawPlanJSON = Self.prettyJSON(map)
+
+        let stats = map["executionStats"] as? [String: Any] ?? [:]
+        result.executionTimeMillis = stats["executionTimeMillis"] as? Int ?? 0
+        result.totalDocsExamined = stats["totalDocsExamined"] as? Int ?? 0
+        result.nReturned = stats["nReturned"] as? Int ?? 0
+        result.totalKeysExamined = stats["totalKeysExamined"] as? Int ?? 0
+
+        // Traverse execution stages
+        var stageNames: [String] = []
+        var detectedIndex: String? = nil
+        var detectedBounds: String? = nil
+
+        func walkStage(_ stageDict: [String: Any]) {
+            if let st = stageDict["stage"] as? String {
+                stageNames.append(st)
+                if st == "IXSCAN", let idx = stageDict["indexName"] as? String {
+                    detectedIndex = idx
+                    if let bounds = stageDict["indexBounds"] as? [String: Any] {
+                        detectedBounds = Self.prettyJSON(bounds)
+                    }
+                }
+            }
+            if let input = stageDict["inputStage"] as? [String: Any] {
+                walkStage(input)
+            }
+            if let inputs = stageDict["inputStages"] as? [[String: Any]] {
+                for inp in inputs { walkStage(inp) }
+            }
+        }
+
+        if let rootStage = stats["executionStages"] as? [String: Any] {
+            walkStage(rootStage)
+        }
+
+        result.stage = stageNames.joined(separator: " → ")
+        if result.stage.isEmpty {
+            if let qp = map["queryPlanner"] as? [String: Any],
+               let wp = qp["winningPlan"] as? [String: Any] {
+                walkStage(wp)
+                result.stage = stageNames.joined(separator: " → ")
+            }
+        }
+        result.indexName = detectedIndex
+        result.indexBounds = detectedBounds
+        if stageNames.contains("SORT") {
+            result.sortStage = "SORT (In-Memory)"
+        }
+
+        // Suggestions / Advisor Engine
+        var suggestions: [MongoQuerySuggestion] = []
+
+        var filterKeys: [String] = []
+        if let qData = q.data(using: .utf8),
+           let qDict = try? JSONSerialization.jsonObject(with: qData) as? [String: Any] {
+            filterKeys = Array(qDict.keys).filter { !$0.hasPrefix("$") && $0 != "_id" }
+        }
+        var sortKeys: [String] = []
+        if let sData = s.data(using: .utf8),
+           let sDict = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] {
+            sortKeys = Array(sDict.keys).filter { !$0.hasPrefix("$") }
+        }
+
+        // 1. COLLSCAN Detection
+        if stageNames.contains("COLLSCAN") {
+            var suggestedDict: [String: Int] = [:]
+            for k in filterKeys { suggestedDict[k] = 1 }
+            for k in sortKeys { if suggestedDict[k] == nil { suggestedDict[k] = 1 } }
+
+            let indexCmd: String?
+            if !suggestedDict.isEmpty,
+               let enc = try? JSONSerialization.data(withJSONObject: suggestedDict, options: [.sortedKeys]),
+               let encStr = String(data: enc, encoding: .utf8) {
+                indexCmd = encStr
+            } else {
+                indexCmd = nil
+            }
+
+            suggestions.append(MongoQuerySuggestion(
+                kind: .warning,
+                title: "Full Collection Scan (COLLSCAN)",
+                message: "MongoDB scanned all \(result.totalDocsExamined) documents sequentially because no suitable index was found. This causes high CPU and slow disk I/O.",
+                suggestedIndexKeys: indexCmd
+            ))
+        }
+
+        // 2. In-Memory Sort Warning
+        if stageNames.contains("SORT") {
+            var suggestedSortDict: [String: Int] = [:]
+            for k in filterKeys { suggestedSortDict[k] = 1 }
+            for k in sortKeys { suggestedSortDict[k] = 1 }
+            let sortIndexCmd: String?
+            if !suggestedSortDict.isEmpty,
+               let enc = try? JSONSerialization.data(withJSONObject: suggestedSortDict, options: [.sortedKeys]),
+               let encStr = String(data: enc, encoding: .utf8) {
+                sortIndexCmd = encStr
+            } else {
+                sortIndexCmd = nil
+            }
+
+            suggestions.append(MongoQuerySuggestion(
+                kind: .warning,
+                title: "Unindexed In-Memory Sort",
+                message: "Sorting without an index consumes RAM. If sorted results exceed 100MB, the query will abort with a memory limit error.",
+                suggestedIndexKeys: sortIndexCmd
+            ))
+        }
+
+        // 3. High Scan Ratio
+        if result.totalDocsExamined > 0 && result.nReturned > 0 && result.totalDocsExamined > (result.nReturned * 2) {
+            let ratio = Double(result.totalDocsExamined) / Double(max(1, result.nReturned))
+            suggestions.append(MongoQuerySuggestion(
+                kind: .recommendation,
+                title: "High Scan-to-Return Ratio (\(String(format: "%.1f", ratio))x)",
+                message: "MongoDB examined \(result.totalDocsExamined) documents but only \(result.nReturned) matched. A tighter index on the query criteria will reduce disk reads.",
+                suggestedIndexKeys: nil
+            ))
+        }
+
+        // 4. Optimal Scan
+        if stageNames.contains("IXSCAN") && !stageNames.contains("COLLSCAN") {
+            suggestions.append(MongoQuerySuggestion(
+                kind: .info,
+                title: "Optimal Index Scan (IXSCAN)",
+                message: "Query used index '\(detectedIndex ?? "active index")'. Examined \(result.totalKeysExamined) keys to return \(result.nReturned) documents.",
+                suggestedIndexKeys: nil
+            ))
+        }
+
+        result.suggestions = suggestions
+        return result
+    }
+
+    func mongoListCollectionIndexes(
+        container: String,
+        database: String,
+        collection: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> [MongoIndexDetail] {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        let idxs = [];
+        try { idxs = c.getIndexes(); } catch(e){}
+        let stats = [];
+        try { stats = c.aggregate([ { $indexStats: {} } ]).toArray(); } catch(e){}
+        let collStats = {};
+        try { collStats = d.command({ collStats: "\(colName)" }); } catch(e){}
+        const sizes = (collStats && collStats.indexSizes) ? collStats.indexSizes : {};
+
+        const res = idxs.map(i => {
+            const stat = stats.find(s => s.name === i.name) || {};
+            return {
+                name: i.name,
+                keyPattern: JSON.stringify(i.key || {}),
+                isUnique: !!i.unique,
+                isSparse: !!i.sparse,
+                isTTL: !!(i.expireAfterSeconds !== undefined),
+                ttlSeconds: i.expireAfterSeconds || 0,
+                sizeBytes: sizes[i.name] || 0,
+                accesses: (stat.accesses && stat.accesses.ops) ? stat.accesses.ops : 0
+            };
+        });
+        dump(res);
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        guard let arr = obj as? [[String: Any]] else { return [] }
+        return arr.map { dict in
+            MongoIndexDetail(
+                name: dict["name"] as? String ?? "",
+                keyPattern: dict["keyPattern"] as? String ?? "{}",
+                isUnique: dict["isUnique"] as? Bool ?? false,
+                isSparse: dict["isSparse"] as? Bool ?? false,
+                isTTL: dict["isTTL"] as? Bool ?? false,
+                ttlSeconds: dict["ttlSeconds"] as? Int,
+                sizeBytes: Int64(dict["sizeBytes"] as? Int ?? 0),
+                accesses: dict["accesses"] as? Int ?? 0
+            )
+        }
+    }
+
+    func mongoCreateIndex(
+        container: String,
+        database: String,
+        collection: String,
+        keysJSON: String,
+        unique: Bool = false,
+        sparse: Bool = false,
+        ttlSeconds: Int? = nil,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> String {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let k = keysJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kJSON = Self.jsString(k.isEmpty ? "{}" : k)
+
+        var opt: [String: Any] = [:]
+        if unique { opt["unique"] = true }
+        if sparse { opt["sparse"] = true }
+        if let ttl = ttlSeconds, ttl > 0 { opt["expireAfterSeconds"] = ttl }
+        let optData = (try? JSONSerialization.data(withJSONObject: opt)) ?? Data("{}".utf8)
+        let optJSON = Self.jsString(String(data: optData, encoding: .utf8) ?? "{}")
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        const keys = JSON.parse("\(kJSON)");
+        const options = JSON.parse("\(optJSON)");
+        const name = c.createIndex(keys, options);
+        dump({ success: true, indexName: name });
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        if let map = obj as? [String: Any], let name = map["indexName"] as? String {
+            return name
+        }
+        return "Index created"
+    }
+
+    func mongoDropIndex(
+        container: String,
+        database: String,
+        collection: String,
+        indexName: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> String {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let idx = Self.jsString(indexName)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        const res = c.dropIndex("\(idx)");
+        dump(res);
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        return Self.prettyJSON(obj)
+    }
+
+    func mongoAnalyzeSchema(
+        container: String,
+        database: String,
+        collection: String,
+        sampleSize: Int = 100,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> (totalSampled: Int, fields: [MongoSchemaField]) {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let size = max(10, min(sampleSize, 300))
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        let docs = [];
+        try { docs = c.aggregate([{ $sample: { size: \(size) } }]).toArray(); } catch(e) {
+            docs = c.find().limit(\(size)).toArray();
+        }
+        const total = docs.length;
+        const fieldMap = {};
+
+        function getType(val) {
+            if (val === null) return "Null";
+            if (val === undefined) return "Undefined";
+            if (Array.isArray(val)) return "Array";
+            if (val instanceof Date) return "Date";
+            if (val && (val._bsontype === "ObjectID" || val.$oid)) return "ObjectId";
+            if (typeof val === 'number') return Number.isInteger(val) ? "Int32" : "Double";
+            if (typeof val === 'boolean') return "Boolean";
+            if (typeof val === 'string') return "String";
+            if (typeof val === 'object') return "Object";
+            return typeof val;
+        }
+
+        function analyzeDoc(doc, prefix) {
+            if (!doc || typeof doc !== 'object') return;
+            for (const k of Object.keys(doc)) {
+                const fullKey = prefix ? prefix + "." + k : k;
+                const val = doc[k];
+                const t = getType(val);
+                if (!fieldMap[fullKey]) {
+                    fieldMap[fullKey] = { name: fullKey, count: 0, types: {}, samples: [] };
+                }
+                fieldMap[fullKey].count++;
+                fieldMap[fullKey].types[t] = (fieldMap[fullKey].types[t] || 0) + 1;
+                if (fieldMap[fullKey].samples.length < 3 && val !== null && val !== undefined) {
+                    const sampleStr = typeof val === 'object' ? JSON.stringify(val).slice(0, 50) : String(val).slice(0, 50);
+                    if (!fieldMap[fullKey].samples.includes(sampleStr)) {
+                        fieldMap[fullKey].samples.push(sampleStr);
+                    }
+                }
+                if (t === "Object" && prefix.split(".").length < 3) {
+                    analyzeDoc(val, fullKey);
+                }
+            }
+        }
+
+        for (const doc of docs) {
+            analyzeDoc(doc, "");
+        }
+
+        const fields = Object.values(fieldMap).map(f => {
+            const typeList = Object.keys(f.types).map(t => ({
+                type: t,
+                count: f.types[t],
+                percentage: (f.types[t] / f.count) * 100
+            }));
+            return {
+                name: f.name,
+                totalCount: f.count,
+                presencePercentage: (f.count / Math.max(1, total)) * 100,
+                types: typeList,
+                sampleValues: f.samples
+            };
+        });
+        fields.sort((a,b) => b.totalCount - a.totalCount);
+        dump({ totalSampled: total, fields: fields });
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB, timeout: 45)
+        guard let map = obj as? [String: Any] else { return (0, []) }
+        let total = map["totalSampled"] as? Int ?? 0
+        let rawFields = map["fields"] as? [[String: Any]] ?? []
+
+        let fields: [MongoSchemaField] = rawFields.map { f in
+            let rawTypes = f["types"] as? [[String: Any]] ?? []
+            let types: [MongoSchemaFieldType] = rawTypes.map { t in
+                MongoSchemaFieldType(
+                    type: t["type"] as? String ?? "Unknown",
+                    percentage: t["percentage"] as? Double ?? 0.0,
+                    count: t["count"] as? Int ?? 0
+                )
+            }
+            return MongoSchemaField(
+                name: f["name"] as? String ?? "",
+                types: types,
+                presencePercentage: f["presencePercentage"] as? Double ?? 0.0,
+                totalCount: f["totalCount"] as? Int ?? 0,
+                sampleValues: f["sampleValues"] as? [String] ?? []
+            )
+        }
+        return (total, fields)
+    }
+
+    func mongoInsertDocument(
+        container: String,
+        database: String,
+        collection: String,
+        docJSON: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> String {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let raw = docJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = raw.data(using: .utf8),
+              (try? JSONSerialization.jsonObject(with: data)) != nil else {
+            throw RemoteError.failed("Document must be valid JSON")
+        }
+        let docStr = Self.jsString(raw)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        const doc = (typeof EJSON !== 'undefined' ? EJSON.parse : JSON.parse)("\(docStr)");
+        let res;
+        if (Array.isArray(doc)) {
+            res = c.insertMany(doc);
+        } else {
+            res = c.insertOne(doc);
+        }
+        dump(res);
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        return Self.prettyJSON(obj)
+    }
+
+    func mongoUpdateDocument(
+        container: String,
+        database: String,
+        collection: String,
+        idString: String,
+        docJSON: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> String {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let idVal = Self.jsString(idString)
+        let raw = docJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        let docStr = Self.jsString(raw)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        let idFilter = { _id: "\(idVal)" };
+        try { idFilter = { _id: ObjectId("\(idVal)") }; } catch(e){}
+        const replacement = (typeof EJSON !== 'undefined' ? EJSON.parse : JSON.parse)("\(docStr)");
+        delete replacement._id;
+        const res = c.replaceOne(idFilter, replacement);
+        dump(res);
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        return Self.prettyJSON(obj)
+    }
+
+    func mongoDeleteDocument(
+        container: String,
+        database: String,
+        collection: String,
+        idString: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> String {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let idVal = Self.jsString(idString)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        const c = d.getCollection("\(colName)");
+        let idFilter = { _id: "\(idVal)" };
+        try { idFilter = { _id: ObjectId("\(idVal)") }; } catch(e){}
+        const res = c.deleteOne(idFilter);
+        dump(res);
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        return Self.prettyJSON(obj)
+    }
+
+    func mongoCollectionStats(
+        container: String,
+        database: String,
+        collection: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> MongoCollectionStats {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const d = db.getSiblingDB("\(dbName)");
+        let st = {};
+        try { st = d.command({ collStats: "\(colName)" }); } catch(e){}
+        dump(st);
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        guard let map = obj as? [String: Any] else { return MongoCollectionStats() }
+
+        var stats = MongoCollectionStats()
+        stats.count = map["count"] as? Int ?? 0
+        stats.sizeBytes = Int64(map["size"] as? Int ?? 0)
+        stats.storageSizeBytes = Int64(map["storageSize"] as? Int ?? 0)
+        stats.avgObjSizeBytes = map["avgObjSize"] as? Int ?? 0
+        stats.totalIndexSizeBytes = Int64(map["totalIndexSize"] as? Int ?? 0)
+        stats.indexCount = map["nindexes"] as? Int ?? 0
+
+        if stats.storageSizeBytes > stats.sizeBytes {
+            stats.wastedBytes = stats.storageSizeBytes - stats.sizeBytes
+            stats.fragmentationRatio = Double(stats.wastedBytes) / Double(max(1, stats.storageSizeBytes))
+        }
+        return stats
+    }
+
+    func mongoCollectionMaintenance(
+        container: String,
+        database: String,
+        collection: String,
+        action: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> String {
+        let dbName = Self.jsString(database)
+        let colName = Self.jsString(collection)
+        let act = action.lowercased()
+
+        let js: String
+        switch act {
+        case "compact":
+            js = """
+            \(Self.mongoDumpJS)
+            const d = db.getSiblingDB("\(dbName)");
+            const res = d.runCommand({ compact: "\(colName)" });
+            dump(res);
+            """
+        case "reindex":
+            js = """
+            \(Self.mongoDumpJS)
+            const d = db.getSiblingDB("\(dbName)");
+            const c = d.getCollection("\(colName)");
+            const res = c.reIndex();
+            dump(res);
+            """
+        case "validate":
+            js = """
+            \(Self.mongoDumpJS)
+            const d = db.getSiblingDB("\(dbName)");
+            const c = d.getCollection("\(colName)");
+            const res = c.validate({ full: true });
+            dump(res);
+            """
+        default:
+            throw RemoteError.failed("Unknown maintenance action: \(action)")
+        }
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB, timeout: 120)
+        return Self.prettyJSON(obj)
+    }
+
+    func mongoFetchLogs(containerID: String, lines: Int = 100, filter: String = "") async throws -> [MongoLogItem] {
+        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
+        let lim = max(10, min(lines, 500))
+        let script = "docker logs --tail \(lim) '\(cid)' 2>&1"
+        let out = try await exec(script, timeout: 15)
+
+        var items: [MongoLogItem] = []
+        for line in out.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+
+            if trimmed.hasPrefix("{") && trimmed.hasSuffix("}"),
+               let data = trimmed.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let ts = (dict["t"] as? [String: Any])?["$date"] as? String ?? ""
+                let sev = dict["s"] as? String ?? "I"
+                let comp = dict["c"] as? String ?? "CONTROL"
+                let msg = dict["msg"] as? String ?? ""
+                items.append(MongoLogItem(
+                    timestamp: ts,
+                    severity: sev,
+                    component: comp,
+                    message: msg,
+                    raw: trimmed
+                ))
+            } else {
+                let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                let ts = parts.first ?? ""
+                let sev = parts.count > 1 ? parts[1] : "I"
+                let comp = parts.count > 2 ? parts[2] : ""
+                let msg = parts.dropFirst(3).joined(separator: " ")
+                items.append(MongoLogItem(
+                    timestamp: ts,
+                    severity: sev,
+                    component: comp,
+                    message: msg.isEmpty ? trimmed : msg,
+                    raw: trimmed
+                ))
+            }
+        }
+        if !filter.isEmpty {
+            let needle = filter.lowercased()
+            return items.filter { $0.raw.lowercased().contains(needle) || $0.severity.lowercased() == needle }
         }
         return items
     }

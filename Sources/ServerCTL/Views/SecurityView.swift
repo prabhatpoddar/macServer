@@ -344,13 +344,7 @@ struct AISecurityAuditSection: View {
             }
 
             if let err = auditError {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(STT.rose)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(STT.rose.opacity(0.1))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                ErrorBanner(text: err)
             }
 
             if let res = auditResult {

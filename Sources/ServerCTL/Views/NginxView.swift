@@ -709,13 +709,7 @@ struct NginxView: View {
                 }
 
                 if let err = aiError {
-                    Text(err)
-                        .font(.system(size: 11))
-                        .foregroundStyle(STT.rose)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(STT.rose.opacity(0.1))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    ErrorBanner(text: err)
                 }
 
                 if let resp = aiResponse {

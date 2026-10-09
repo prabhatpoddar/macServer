@@ -1347,11 +1347,18 @@ struct ContainerDebuggerSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.3), lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
 
-                    Text("STDERR / CRASH LOG TAIL").font(STT.monoXs).foregroundStyle(STT.zinc400)
+                    HStack {
+                        Text("STDERR / CRASH LOG TAIL").font(STT.monoXs).foregroundStyle(STT.zinc400)
+                        Spacer()
+                        if !diag.lastLogTail.isEmpty {
+                            STTCopyButton(text: diag.lastLogTail, label: "Copy Log", copiedLabel: "Copied!")
+                        }
+                    }
                     ScrollView {
                         Text(diag.lastLogTail)
                             .font(STT.mono)
                             .foregroundStyle(STT.red.opacity(0.9))
+                            .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(10)
                     }

@@ -1337,18 +1337,8 @@ struct AIAssistantPanel: View {
             .padding(.top, 16)
 
             if let err = state.errorMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(STT.rose)
-                    Text(err)
-                        .font(.system(size: 11))
-                        .foregroundStyle(STT.rose)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(STT.rose.opacity(0.1))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .padding(.horizontal, 16)
+                ErrorBanner(text: err)
+                    .padding(.horizontal, 16)
             }
 
             if let result = state.aiResult {
