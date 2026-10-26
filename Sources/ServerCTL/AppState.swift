@@ -5,6 +5,7 @@ import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General & Connection"
+    case setup = "Server Setup"
     case security = "Security & Network"
     case health = "Health & Uptime"
     case taskManager = "Task Manager"
@@ -21,6 +22,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .general: return "slider.horizontal.3"
+        case .setup: return "wrench.and.screwdriver"
         case .security: return "shield.checkerboard"
         case .health: return "heart.text.square"
         case .taskManager: return "cpu"
@@ -122,6 +124,11 @@ final class AppState: ObservableObject {
     @Published var terminatingSessionId: String? = nil
     private var knownSessionKeys: Set<String> = []
     private var hasTrackedInitialSessions: Bool = false
+
+    // MARK: - Server Setup & Package State
+    @Published var serverSetupItems: [ServerSetupItem] = []
+    @Published var loadingServerSetup: Bool = false
+    @Published var lastSetupScanDate: Date? = nil
 
     @Published var host = UserDefaults.standard.string(forKey: "stt.host") ?? "010-p"
     @Published var port = UserDefaults.standard.string(forKey: "stt.port") ?? "49779"
@@ -822,6 +829,340 @@ final class AppState: ObservableObject {
             showToast("apt upgrade failed: \(error.localizedDescription)", isError: true)
             log("apt upgrade failed", status: .failure)
             return (false, error.localizedDescription)
+        }
+    }
+
+    // MARK: - Server Setup & Package Center
+    func defaultServerSetupItems() -> [ServerSetupItem] {
+        return [
+            ServerSetupItem(
+                id: "apt_upgrade",
+                name: "System Update & Upgrade",
+                category: .maintenance,
+                summary: "Refresh APT package index and upgrade all outdated packages with latest security patches",
+                icon: "arrow.triangle.2.circlepath.circle.fill",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get upgrade -y",
+                updateCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update"
+            ),
+            ServerSetupItem(
+                id: "git",
+                name: "Git Version Control",
+                category: .devtools,
+                summary: "Fast, distributed source code management system essential for deployment and repo sync",
+                icon: "arrow.triangle.branch",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y git",
+                updateCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y git"
+            ),
+            ServerSetupItem(
+                id: "nginx",
+                name: "Nginx Web Server",
+                category: .web,
+                summary: "High-performance HTTP reverse proxy, static file server, and SSL termination engine",
+                icon: "globe.europe.africa.fill",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y nginx && $SUDO systemctl enable nginx && $SUDO systemctl start nginx && ($SUDO ufw allow 'Nginx Full' 2>/dev/null || true)"
+            ),
+            ServerSetupItem(
+                id: "node_nvm",
+                name: "Node.js (via NVM)",
+                category: .runtimes,
+                summary: "Node Version Manager (NVM) with latest stable LTS Node.js runtime and npm package manager",
+                icon: "hexagon.fill",
+                installCommand: "curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash && export NVM_DIR=\"$HOME/.nvm\" && [ -s \"$NVM_DIR/nvm.sh\" ] && \\. \"$NVM_DIR/nvm.sh\" && nvm install --lts && nvm alias default 'lts/*' && nvm use default && node -v && npm -v"
+            ),
+            ServerSetupItem(
+                id: "docker",
+                name: "Docker Engine & Compose",
+                category: .runtimes,
+                summary: "Docker daemon container runtime with Docker Compose v2 plugin for multi-container deployments",
+                icon: "shippingbox.fill",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && $SUDO sh /tmp/get-docker.sh && $SUDO systemctl enable docker && $SUDO systemctl start docker && $SUDO usermod -aG docker $USER && $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-plugin && docker --version"
+            ),
+            ServerSetupItem(
+                id: "build_tools",
+                name: "Build Tools & Curl / Wget",
+                category: .devtools,
+                summary: "Essential C/C++ build toolchain (build-essential, make, gcc) plus curl, wget, zip, unzip, ca-certificates",
+                icon: "hammer.fill",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget unzip zip build-essential make gcc software-properties-common ca-certificates"
+            ),
+            ServerSetupItem(
+                id: "pm2",
+                name: "PM2 Process Manager",
+                category: .runtimes,
+                summary: "Production runtime process supervisor with clustering, zero-downtime reloads, and log streaming",
+                icon: "play.circle.fill",
+                installCommand: "export NVM_DIR=\"$HOME/.nvm\"; [ -s \"$NVM_DIR/nvm.sh\" ] && \\. \"$NVM_DIR/nvm.sh\"; (command -v npm >/dev/null && npm install -g pm2 && pm2 startup 2>/dev/null) || (SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y npm && $SUDO npm install -g pm2)"
+            ),
+            ServerSetupItem(
+                id: "python",
+                name: "Python 3 & Pip",
+                category: .runtimes,
+                summary: "Python 3 runtime environment with pip package manager, python3-venv, and C header development files",
+                icon: "terminal.fill",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-pip python3-venv python3-dev"
+            ),
+            ServerSetupItem(
+                id: "ufw",
+                name: "UFW Firewall",
+                category: .web,
+                summary: "Uncomplicated Host Firewall with automatic OpenSSH rule enforcement to protect exposed ports",
+                icon: "shield.checkerboard",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y ufw && $SUDO ufw allow OpenSSH && $SUDO ufw --force enable"
+            ),
+            ServerSetupItem(
+                id: "certbot",
+                name: "Certbot (Let's Encrypt SSL)",
+                category: .web,
+                summary: "Automatic SSL/TLS cryptographic certificate issuer with automated Nginx reverse proxy hooks",
+                icon: "lock.shield.fill",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y certbot python3-certbot-nginx"
+            ),
+            ServerSetupItem(
+                id: "redis",
+                name: "Redis Server",
+                category: .databases,
+                summary: "In-memory caching store and key-value database engine configured with systemd auto-restart",
+                icon: "cylinder.split.1x2.fill",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server && $SUDO systemctl enable redis-server && $SUDO systemctl start redis-server"
+            ),
+            ServerSetupItem(
+                id: "cli_tools",
+                name: "Server CLI Utilities",
+                category: .devtools,
+                summary: "Interactive system monitor (htop), neofetch, tmux terminal multiplexer, tree, jq, and net-tools",
+                icon: "wrench.adjustable.fill",
+                installCommand: "SUDO=\"\"; if [ \"$(id -u)\" -ne 0 ]; then SUDO=\"sudo \"; fi; $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y htop neofetch tmux tree jq net-tools"
+            )
+        ]
+    }
+
+    func fullWebStackSetupCommand() -> String {
+        return """
+        SUDO=""; if [ "$(id -u)" -ne 0 ]; then SUDO="sudo "; fi
+        echo "=== [1/6] Updating APT Repositories & Upgrading System ==="
+        $SUDO apt-get update && $SUDO DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+        echo "=== [2/6] Installing Git, Curl, Wget & Build Tools ==="
+        $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y git curl wget unzip zip build-essential make gcc software-properties-common ca-certificates ufw htop tmux jq
+        echo "=== [3/6] Setting Up UFW Firewall ==="
+        $SUDO ufw allow OpenSSH
+        $SUDO ufw --force enable
+        echo "=== [4/6] Installing Nginx Web Server ==="
+        $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y nginx
+        $SUDO systemctl enable nginx
+        $SUDO systemctl start nginx
+        $SUDO ufw allow 'Nginx Full' 2>/dev/null || true
+        echo "=== [5/6] Installing NVM & Node.js LTS ==="
+        curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
+        export NVM_DIR="$HOME/.nvm"
+        [ -s "$NVM_DIR/nvm.sh" ] && \\. "$NVM_DIR/nvm.sh"
+        nvm install --lts
+        nvm alias default 'lts/*'
+        nvm use default
+        npm install -g pm2 || true
+        echo "=== [6/6] Installing Docker Engine & Docker Compose ==="
+        curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && $SUDO sh /tmp/get-docker.sh
+        $SUDO systemctl enable docker
+        $SUDO systemctl start docker
+        $SUDO usermod -aG docker $USER
+        $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-plugin || true
+        echo "=== SERVER SETUP COMPLETE ==="
+        """
+    }
+
+    func fetchServerSetupStatus() async {
+        guard isConnected else { return }
+        await MainActor.run { loadingServerSetup = true }
+        defer {
+            Task { @MainActor in
+                self.loadingServerSetup = false
+            }
+        }
+
+        if serverSetupItems.isEmpty {
+            await MainActor.run { self.serverSetupItems = defaultServerSetupItems() }
+        }
+
+        let probeScript = """
+        echo "===GIT==="
+        git --version 2>/dev/null || echo "NOT_INSTALLED"
+        echo "===NGINX==="
+        nginx -v 2>&1 || echo "NOT_INSTALLED"
+        systemctl is-active nginx 2>/dev/null || echo "inactive"
+        echo "===NODE==="
+        ([ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" && node -v 2>/dev/null) || node -v 2>/dev/null || echo "NOT_INSTALLED"
+        echo "===NVM==="
+        ([ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" && nvm --version 2>/dev/null) || echo "NOT_INSTALLED"
+        echo "===DOCKER==="
+        docker --version 2>/dev/null || echo "NOT_INSTALLED"
+        systemctl is-active docker 2>/dev/null || echo "inactive"
+        docker compose version 2>/dev/null || echo "NO_COMPOSE"
+        echo "===BUILD_TOOLS==="
+        (gcc --version 2>/dev/null | head -n 1) || echo "NOT_INSTALLED"
+        echo "===PM2==="
+        ([ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" && pm2 -v 2>/dev/null) || pm2 -v 2>/dev/null || echo "NOT_INSTALLED"
+        echo "===PYTHON==="
+        python3 --version 2>/dev/null || echo "NOT_INSTALLED"
+        echo "===UFW==="
+        ufw status 2>/dev/null | head -n 1 || echo "NOT_INSTALLED"
+        echo "===CERTBOT==="
+        certbot --version 2>/dev/null || echo "NOT_INSTALLED"
+        echo "===REDIS==="
+        redis-server --version 2>/dev/null || echo "NOT_INSTALLED"
+        systemctl is-active redis-server 2>/dev/null || echo "inactive"
+        echo "===CLI_TOOLS==="
+        (htop -v 2>&1 | head -n 1) || echo "NOT_INSTALLED"
+        echo "===APT==="
+        apt-get -s upgrade 2>/dev/null | grep -E '^[0-9]+ upgraded' || echo "0 upgraded"
+        """
+
+        do {
+            let output = try await session.exec("cat << 'EOF' | bash\n\(probeScript)\nEOF\n")
+            var items = self.serverSetupItems.isEmpty ? defaultServerSetupItems() : self.serverSetupItems
+            
+            let sections = output.components(separatedBy: "===")
+            var dict: [String: String] = [:]
+            for section in sections {
+                let trimmed = section.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let lines = trimmed.components(separatedBy: CharacterSet.newlines)
+                if let key = lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    let body = lines.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    dict[key] = body
+                }
+            }
+
+            for i in 0..<items.count {
+                let id = items[i].id
+                switch id {
+                case "git":
+                    if let raw = dict["GIT"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        items[i].versionString = raw.components(separatedBy: CharacterSet.newlines).first ?? raw
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                    }
+                case "nginx":
+                    if let raw = dict["NGINX"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        let lines = raw.components(separatedBy: CharacterSet.newlines)
+                        items[i].versionString = lines.first?.replacingOccurrences(of: "nginx version: ", with: "") ?? raw
+                        items[i].serviceStatus = lines.count > 1 ? lines[1] : nil
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                        items[i].serviceStatus = nil
+                    }
+                case "node_nvm":
+                    let nodeVer = dict["NODE"] ?? ""
+                    let nvmVer = dict["NVM"] ?? ""
+                    let hasNode = !nodeVer.contains("NOT_INSTALLED") && !nodeVer.isEmpty
+                    let hasNvm = !nvmVer.contains("NOT_INSTALLED") && !nvmVer.isEmpty
+                    items[i].isInstalled = hasNode || hasNvm
+                    if hasNode && hasNvm {
+                        items[i].versionString = "Node \(nodeVer) · NVM v\(nvmVer)"
+                    } else if hasNode {
+                        items[i].versionString = "Node \(nodeVer)"
+                    } else if hasNvm {
+                        items[i].versionString = "NVM v\(nvmVer)"
+                    } else {
+                        items[i].versionString = ""
+                    }
+                case "docker":
+                    if let raw = dict["DOCKER"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        let lines = raw.components(separatedBy: CharacterSet.newlines)
+                        var ver = lines.first?.replacingOccurrences(of: "Docker version ", with: "v") ?? raw
+                        if let compose = dict["DOCKER_COMPOSE"], !compose.contains("NO_COMPOSE") && !compose.isEmpty {
+                            ver += " · Compose \(compose)"
+                        }
+                        items[i].versionString = ver
+                        items[i].serviceStatus = lines.count > 1 ? lines[1] : nil
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                        items[i].serviceStatus = nil
+                    }
+                case "build_tools":
+                    if let raw = dict["BUILD_TOOLS"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        items[i].versionString = raw.components(separatedBy: CharacterSet.newlines).first ?? raw
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                    }
+                case "pm2":
+                    if let raw = dict["PM2"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        items[i].versionString = "v" + (raw.components(separatedBy: CharacterSet.newlines).first ?? raw)
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                    }
+                case "python":
+                    if let raw = dict["PYTHON"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        items[i].versionString = raw.components(separatedBy: CharacterSet.newlines).first ?? raw
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                    }
+                case "ufw":
+                    if let raw = dict["UFW"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        items[i].versionString = raw
+                        items[i].serviceStatus = raw.lowercased().contains("active") ? "active" : "inactive"
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                        items[i].serviceStatus = nil
+                    }
+                case "certbot":
+                    if let raw = dict["CERTBOT"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        items[i].versionString = raw.components(separatedBy: CharacterSet.newlines).first ?? raw
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                    }
+                case "redis":
+                    if let raw = dict["REDIS"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        let lines = raw.components(separatedBy: CharacterSet.newlines)
+                        items[i].versionString = lines.first ?? raw
+                        items[i].serviceStatus = lines.count > 1 ? lines[1] : nil
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                        items[i].serviceStatus = nil
+                    }
+                case "cli_tools":
+                    if let raw = dict["CLI_TOOLS"], !raw.contains("NOT_INSTALLED") && !raw.isEmpty {
+                        items[i].isInstalled = true
+                        items[i].versionString = raw.components(separatedBy: CharacterSet.newlines).first ?? raw
+                    } else {
+                        items[i].isInstalled = false
+                        items[i].versionString = ""
+                    }
+                case "apt_upgrade":
+                    items[i].isInstalled = true
+                    if let raw = dict["APT"], !raw.isEmpty {
+                        items[i].versionString = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                default:
+                    break
+                }
+            }
+
+            let updatedItems = items
+            await MainActor.run {
+                self.serverSetupItems = updatedItems
+                self.lastSetupScanDate = Date()
+            }
+        } catch {
+            await MainActor.run {
+                self.showToast("Failed to scan server setup: \(error.localizedDescription)", isError: true)
+            }
         }
     }
 

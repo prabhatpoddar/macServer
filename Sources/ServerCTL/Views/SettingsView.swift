@@ -142,6 +142,8 @@ struct SettingsView: View {
                         SecurityView()
                     } else if app.settingsTab == .health {
                         HealthView()
+                    } else if app.settingsTab == .setup {
+                        ServerSetupView()
                     } else {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 20) {
@@ -151,7 +153,7 @@ struct SettingsView: View {
                                     projectsRootCard
                                     securityCard
                                     aboutCard
-                                case .security, .health, .taskManager:
+                                case .security, .health, .taskManager, .setup:
                                     EmptyView()
                                 case .cron:
                                     cronSection
@@ -191,6 +193,10 @@ struct SettingsView: View {
 
     private func loadTabContent(_ tab: SettingsTab) {
         switch tab {
+        case .setup:
+            if app.serverSetupItems.isEmpty {
+                Task { await app.fetchServerSetupStatus() }
+            }
         case .security:
             Task { await app.fetchSecurityData() }
         case .storage:

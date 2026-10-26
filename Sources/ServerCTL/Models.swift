@@ -1261,8 +1261,39 @@ struct FailedLoginEntry: Identifiable, Equatable, Hashable {
     var message: String
 }
 
+// MARK: - Server Setup & Package Models
+enum SetupCategory: String, CaseIterable, Identifiable, Codable {
+    case all = "All Items"
+    case maintenance = "System Maintenance"
+    case devtools = "Core Dev Tools"
+    case web = "Web & Reverse Proxy"
+    case runtimes = "Runtimes & Containers"
+    case databases = "Databases & Caching"
 
+    var id: String { rawValue }
 
+    var symbol: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .maintenance: return "arrow.triangle.2.circlepath.circle"
+        case .devtools: return "hammer"
+        case .web: return "network"
+        case .runtimes: return "cpu"
+        case .databases: return "cylinder.split.1x2"
+        }
+    }
+}
 
-
-
+struct ServerSetupItem: Identifiable, Equatable {
+    let id: String
+    var name: String
+    var category: SetupCategory
+    var summary: String
+    var icon: String
+    var isInstalled: Bool = false
+    var versionString: String = ""
+    var serviceStatus: String? = nil // "active", "inactive", nil
+    var installCommand: String
+    var updateCommand: String? = nil
+    var isChecking: Bool = false
+}
