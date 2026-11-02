@@ -156,6 +156,13 @@ struct ProjectDetailView: View {
                     }
 
                     Badge(text: project.type)
+
+                    if let mem = project.memory, mem > 0 {
+                        Badge(text: "\(mem) MB RAM", kind: .success)
+                    }
+                    if let st = project.storageBytes, st > 0 {
+                        Badge(text: "\(Formatters.bytes(st)) Disk", kind: .outline)
+                    }
                 }
                 Text("\(project.shortRemote ?? project.path)")
                     .font(STT.monoXs)
@@ -311,7 +318,9 @@ struct ProjectDetailView: View {
 
                     STTCard {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("REPOSITORY DETAILS").font(STT.monoXs).tracking(1).foregroundStyle(STT.zinc400)
+                            Text("RESOURCE & REPOSITORY").font(STT.monoXs).tracking(1).foregroundStyle(STT.zinc400)
+                            detail("RAM Consumption", project.memoryDisplay)
+                            detail("Storage Consumed", project.storageDisplay)
                             detail("Stack Framework", project.stack)
                             if let b = project.branch { detail("Git Branch", b) }
                             detail("Server Path", project.path)

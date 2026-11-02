@@ -78,6 +78,22 @@ struct PM2Process: Identifiable, Hashable {
     var startedAtMs: Double = 0
     var port: String = ""
     var branch: String = ""
+    var storageBytes: Int64 = 0
+    var logBytes: Int64 = 0
+
+    var storageDisplay: String {
+        guard storageBytes > 0 else { return "—" }
+        return Formatters.bytes(storageBytes)
+    }
+
+    var storageTooltip: String {
+        guard storageBytes > 0 else { return "No disk usage data" }
+        let projBytes = max(0, storageBytes - logBytes)
+        var parts: [String] = []
+        if projBytes > 0 { parts.append("Project: \(Formatters.bytes(projBytes))") }
+        if logBytes > 0 { parts.append("Logs: \(Formatters.bytes(logBytes))") }
+        return parts.joined(separator: " • ")
+    }
 
     var isRestartingLoop: Bool {
         let st = status.lowercased()
@@ -145,6 +161,54 @@ struct DockerContainer: Identifiable, Hashable {
     var composeProject: String? = nil
     var composeService: String? = nil
     var labels: [String: String] = [:]
+    var size: String = ""
+    var sizeBytes: Int64 = 0
+    var virtualSizeBytes: Int64 = 0
+
+    var writableSize: String {
+        if size.contains("(") {
+            let parts = size.components(separatedBy: "(")
+            return parts[0].trimmingCharacters(in: .whitespaces)
+        }
+        return size.isEmpty ? "—" : size
+    }
+
+    var virtualSize: String {
+        if let start = size.range(of: "virtual "), let end = size.range(of: ")", range: start.upperBound..<size.endIndex) {
+            return String(size[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespaces)
+        }
+        if virtualSizeBytes > 0 {
+            return Formatters.bytes(virtualSizeBytes)
+        }
+        return ""
+    }
+
+    var storageDisplay: String {
+        if !virtualSize.isEmpty {
+            return virtualSize
+        }
+        if !writableSize.isEmpty && writableSize != "—" {
+            return writableSize
+        }
+        if virtualSizeBytes > 0 {
+            return Formatters.bytes(virtualSizeBytes)
+        }
+        if sizeBytes > 0 {
+            return Formatters.bytes(sizeBytes)
+        }
+        return "—"
+    }
+
+    var storageTooltip: String {
+        var parts: [String] = []
+        if !virtualSize.isEmpty {
+            parts.append("Virtual Image Size: \(virtualSize)")
+        }
+        if !writableSize.isEmpty && writableSize != "—" {
+            parts.append("Writable Layer: \(writableSize)")
+        }
+        return parts.isEmpty ? "No container storage data" : parts.joined(separator: " • ")
+    }
 
     var isMongo: Bool {
         let hay = "\(name) \(image)".lowercased()
@@ -696,6 +760,18 @@ struct ProjectEntry: Identifiable, Hashable {
     var pm2Uptime: TimeInterval?
     var pm2Restarts: Int?
     var pm2StartedAt: Date?
+    var memory: Int? = nil
+    var storageBytes: Int64? = nil
+
+    var memoryDisplay: String {
+        guard let m = memory, m > 0 else { return "—" }
+        return "\(m) MB"
+    }
+
+    var storageDisplay: String {
+        guard let s = storageBytes, s > 0 else { return "—" }
+        return Formatters.bytes(s)
+    }
 
     var lastRestartText: String? {
         guard let started = pm2StartedAt else {
@@ -802,6 +878,10 @@ struct ProjectEntry: Identifiable, Hashable {
                 status = (hit.status == "online") ? "running" : hit.status
                 pm2Uptime = hit.uptime
                 pm2Restarts = hit.restarts
+                memory = hit.memory
+                if (storageBytes == nil || storageBytes == 0) && hit.storageBytes > 0 {
+                    storageBytes = hit.storageBytes
+                }
                 if hit.startedAtMs > 0 {
                     pm2StartedAt = Date(timeIntervalSince1970: hit.startedAtMs / 1000)
                 } else if hit.uptime > 0 {
@@ -830,6 +910,10 @@ struct ProjectEntry: Identifiable, Hashable {
             status = (hit.status == "online") ? "running" : hit.status
             pm2Uptime = hit.uptime
             pm2Restarts = hit.restarts
+            memory = hit.memory
+            if (storageBytes == nil || storageBytes == 0) && hit.storageBytes > 0 {
+                storageBytes = hit.storageBytes
+            }
             if hit.startedAtMs > 0 {
                 pm2StartedAt = Date(timeIntervalSince1970: hit.startedAtMs / 1000)
             } else if hit.uptime > 0 {
@@ -847,6 +931,14 @@ struct ProjectEntry: Identifiable, Hashable {
             if stack == "unknown" || stack.isEmpty { stack = "docker" }
             let st = hit.status.lowercased()
             status = (st.contains("up") || st == "running") ? "running" : hit.status
+            memory = hit.memory
+            if storageBytes == nil || storageBytes == 0 {
+                if hit.virtualSizeBytes > 0 {
+                    storageBytes = hit.virtualSizeBytes
+                } else if hit.sizeBytes > 0 {
+                    storageBytes = hit.sizeBytes
+                }
+            }
         }
     }
 }
@@ -934,6 +1026,27 @@ enum Formatters {
         let mb = kb / 1024
         if mb < 1024 { return String(format: "%.1f MB", mb) }
         return String(format: "%.1f GB", mb / 1024)
+    }
+
+    static func parseBytes(_ raw: String) -> Int64 {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: " ", with: "")
+        guard !trimmed.isEmpty else { return 0 }
+        let upper = trimmed.uppercased()
+        var numStr = ""
+        var unitStr = ""
+        for ch in upper {
+            if ch.isNumber || ch == "." {
+                numStr.append(ch)
+            } else {
+                unitStr.append(ch)
+            }
+        }
+        guard let num = Double(numStr) else { return 0 }
+        if unitStr.hasPrefix("T") { return Int64(num * 1024 * 1024 * 1024 * 1024) }
+        if unitStr.hasPrefix("G") { return Int64(num * 1024 * 1024 * 1024) }
+        if unitStr.hasPrefix("M") { return Int64(num * 1024 * 1024) }
+        if unitStr.hasPrefix("K") { return Int64(num * 1024) }
+        return Int64(num)
     }
 }
 

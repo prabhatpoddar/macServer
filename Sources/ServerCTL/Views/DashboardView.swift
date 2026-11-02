@@ -1399,6 +1399,26 @@ struct DashboardView: View {
 
                     Spacer()
 
+                    if let mem = p.memory, mem > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "memorychip")
+                                .font(.system(size: 8))
+                            Text("\(mem) MB")
+                                .font(STT.monoXs)
+                        }
+                        .foregroundStyle(STT.emerald)
+                    }
+
+                    if let st = p.storageBytes, st > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "internaldrive")
+                                .font(.system(size: 8))
+                            Text(Formatters.bytes(st))
+                                .font(STT.monoXs)
+                        }
+                        .foregroundStyle(STT.violet)
+                    }
+
                     Badge(text: p.type.uppercased())
 
                     // Quick restart button if PM2 project

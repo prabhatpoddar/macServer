@@ -64,6 +64,19 @@ struct PM2View: View {
         processes.reduce(0) { $0 + $1.memory }
     }
 
+    private var totalStorageBytes: Int64 {
+        var seenCwds = Set<String>()
+        var total: Int64 = 0
+        for p in processes {
+            let key = p.cwd.isEmpty ? p.name : p.cwd
+            if seenCwds.insert(key).inserted {
+                total += max(0, p.storageBytes - p.logBytes)
+            }
+            total += p.logBytes
+        }
+        return total
+    }
+
     private var totalRestarts: Int {
         processes.reduce(0) { $0 + $1.restarts }
     }
@@ -467,7 +480,7 @@ struct PM2View: View {
     }
 
     private var statsOverviewGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 12) {
             STTStatCard(
                 title: "Online Processes",
                 value: "\(onlineCount) / \(processes.count)",
@@ -488,6 +501,13 @@ struct PM2View: View {
                 symbol: "memorychip",
                 subtitle: "Consumed",
                 accentColor: STT.cyan
+            )
+            STTStatCard(
+                title: "Total Storage",
+                value: totalStorageBytes > 0 ? Formatters.bytes(totalStorageBytes) : "—",
+                symbol: "internaldrive.fill",
+                subtitle: "Project + log disk",
+                accentColor: STT.violet
             )
             STTStatCard(
                 title: "Total Restarts",
@@ -630,14 +650,27 @@ struct PM2View: View {
                     PM2StatusDotCell(status: p.status).frame(width: 65, alignment: .leading)
 
                     MiniMetricBar(label: "", value: String(format: "%.1f%%", p.cpu), percentage: p.cpu, tint: STT.cyan)
-                        .frame(width: 100, alignment: .leading)
-                        .padding(.trailing, 16)
+                        .frame(width: 85, alignment: .leading)
+                        .padding(.trailing, 10)
 
                     MiniMetricBar(label: "", value: "\(p.memory)MB", percentage: min(Double(p.memory) / 10.0, 100.0), tint: STT.emerald)
-                        .frame(width: 100, alignment: .leading)
-                        .padding(.trailing, 16)
+                        .frame(width: 85, alignment: .leading)
+                        .padding(.trailing, 10)
 
-                    cell(Formatters.uptime(p.uptime), STT.zinc400, 90)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(p.storageDisplay)
+                            .font(STT.monoXs)
+                            .foregroundStyle(p.storageBytes > 0 ? STT.zinc200 : STT.zinc600)
+                        if p.logBytes > 0 {
+                            Text("\(Formatters.bytes(p.logBytes)) logs")
+                                .font(.system(size: 8))
+                                .foregroundStyle(STT.zinc500)
+                        }
+                    }
+                    .frame(width: 95, alignment: .leading)
+                    .help(p.storageTooltip)
+
+                    cell(Formatters.uptime(p.uptime), STT.zinc400, 80)
 
                     HStack(spacing: 4) {
                         Text("\(p.restarts)")
@@ -648,9 +681,9 @@ struct PM2View: View {
                             .background(p.restarts > 0 ? STT.amber.opacity(0.12) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 3))
                     }
-                    .frame(width: 70, alignment: .leading)
+                    .frame(width: 65, alignment: .leading)
 
-                    cell(p.port.isEmpty ? "—" : p.port, p.port.isEmpty ? STT.zinc600 : STT.cyan, 70)
+                    cell(p.port.isEmpty ? "—" : p.port, p.port.isEmpty ? STT.zinc600 : STT.cyan, 65)
                         .help(p.port.isEmpty ? (p.pid > 0 ? "No active port detected" : "Process offline") : "Listening on port \(p.port)")
 
                     HStack(spacing: 4) {
@@ -710,14 +743,15 @@ struct PM2View: View {
     private var headerRow: some View {
         HStack(spacing: 0) {
             Text("ID").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 50, alignment: .leading)
-            Text("Name & Path").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
-            Text("Branch").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 105, alignment: .leading)
+            Text("Name & Path").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(minWidth: 170, maxWidth: .infinity, alignment: .leading)
+            Text("Branch").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 100, alignment: .leading)
             Text("Status").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
-            Text("CPU").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
-            Text("Memory").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
-            Text("Uptime").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 90, alignment: .leading)
-            Text("Restarts").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 70, alignment: .leading)
-            Text("Port").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 70, alignment: .leading)
+            Text("CPU").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 95, alignment: .leading)
+            Text("RAM").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 95, alignment: .leading)
+            Text("Storage").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 95, alignment: .leading)
+            Text("Uptime").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 80, alignment: .leading)
+            Text("Restarts").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
+            Text("Port").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
             Text("Actions").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 176, alignment: .trailing)
         }
         .padding(.horizontal, 14)
@@ -1567,8 +1601,12 @@ struct DockerView: View {
 
     // MARK: - Containers Components
 
+    private var totalContainerStorageBytes: Int64 {
+        containers.reduce(0) { $0 + ($1.virtualSizeBytes > 0 ? $1.virtualSizeBytes : $1.sizeBytes) }
+    }
+
     private var containerStatsGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 12) {
             STTStatCard(
                 title: "Running Containers",
                 value: "\(runningCount) / \(containers.count)",
@@ -1589,6 +1627,13 @@ struct DockerView: View {
                 symbol: "memorychip",
                 subtitle: "Container memory",
                 accentColor: STT.cyan
+            )
+            STTStatCard(
+                title: "Container Storage",
+                value: totalContainerStorageBytes > 0 ? Formatters.bytes(totalContainerStorageBytes) : (diskUsage.rows.first(where: { $0.type.lowercased().contains("container") })?.size ?? "—"),
+                symbol: "internaldrive.fill",
+                subtitle: "Virtual footprint",
+                accentColor: STT.violet
             )
             STTStatCard(
                 title: "Workloads Split",
@@ -1992,13 +2037,14 @@ struct DockerView: View {
                 // Header row identical to PM2
                 HStack(spacing: 0) {
                     Text("ID").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 50, alignment: .leading)
-                    Text("Name & Path").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
-                    Text("Branch").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 105, alignment: .leading)
+                    Text("Name & Path").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(minWidth: 170, maxWidth: .infinity, alignment: .leading)
+                    Text("Branch").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 100, alignment: .leading)
                     Text("Status").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
-                    Text("CPU").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
-                    Text("Memory").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 116, alignment: .leading)
-                    Text("Created").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 90, alignment: .leading)
-                    Text("Port").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 70, alignment: .leading)
+                    Text("CPU").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 95, alignment: .leading)
+                    Text("RAM").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 95, alignment: .leading)
+                    Text("Storage").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 95, alignment: .leading)
+                    Text("Created").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 80, alignment: .leading)
+                    Text("Port").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 65, alignment: .leading)
                     Text("Actions").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 176, alignment: .trailing)
                 }
                 .padding(.horizontal, 14)
@@ -2076,16 +2122,29 @@ struct DockerView: View {
                             PM2StatusDotCell(status: c.status).frame(width: 65, alignment: .leading)
 
                             MiniMetricBar(label: "", value: String(format: "%.1f%%", c.cpu), percentage: c.cpu, tint: STT.cyan)
-                                .frame(width: 100, alignment: .leading)
-                                .padding(.trailing, 16)
+                                .frame(width: 85, alignment: .leading)
+                                .padding(.trailing, 10)
 
                             MiniMetricBar(label: "", value: "\(c.memory)MB", percentage: min(Double(c.memory) / 10.0, 100.0), tint: STT.emerald)
-                                .frame(width: 100, alignment: .leading)
-                                .padding(.trailing, 16)
+                                .frame(width: 85, alignment: .leading)
+                                .padding(.trailing, 10)
 
-                            cell(c.created, STT.zinc400, 90)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(c.storageDisplay)
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc200)
+                                if !c.writableSize.isEmpty && c.writableSize != "—" && !c.virtualSize.isEmpty {
+                                    Text("\(c.writableSize) diff")
+                                        .font(.system(size: 8))
+                                        .foregroundStyle(STT.zinc500)
+                                }
+                            }
+                            .frame(width: 95, alignment: .leading)
+                            .help(c.storageTooltip)
 
-                            cell(c.primaryPort.isEmpty ? "—" : c.primaryPort, c.primaryPort.isEmpty ? STT.zinc600 : STT.cyan, 70)
+                            cell(c.created, STT.zinc400, 80)
+
+                            cell(c.primaryPort.isEmpty ? "—" : c.primaryPort, c.primaryPort.isEmpty ? STT.zinc600 : STT.cyan, 65)
                                 .help(c.primaryPort.isEmpty ? "No active port exposed" : "Exposed port \(c.primaryPort)")
 
                             HStack(spacing: 4) {
@@ -2225,11 +2284,14 @@ struct DockerView: View {
                             .frame(width: 140, alignment: .leading)
 
                             // Metrics
-                            HStack(spacing: 12) {
+                            HStack(spacing: 10) {
                                 MiniMetricBar(label: "CPU", value: String(format: "%.1f%%", c.cpu), percentage: c.cpu, tint: STT.cyan)
-                                    .frame(width: 80)
+                                    .frame(width: 75)
                                 MiniMetricBar(label: "RAM", value: "\(c.memory)MB", percentage: min(Double(c.memory) / 10.0, 100.0), tint: STT.emerald)
-                                    .frame(width: 80)
+                                    .frame(width: 75)
+                                MiniMetricBar(label: "Disk", value: c.storageDisplay, percentage: 0, tint: STT.violet)
+                                    .frame(width: 75)
+                                    .help(c.storageTooltip)
                             }
 
                             // Utility Actions

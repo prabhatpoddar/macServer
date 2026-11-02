@@ -83,6 +83,14 @@ struct ProjectsView: View {
         entries.filter { $0.branch != nil || $0.remote != nil }.count
     }
 
+    private var totalProjectMemoryMB: Int {
+        entries.compactMap(\.memory).reduce(0, +)
+    }
+
+    private var totalProjectStorageBytes: Int64 {
+        entries.compactMap(\.storageBytes).reduce(0, +)
+    }
+
     var body: some View {
         ZStack {
             if let selected {
@@ -307,7 +315,7 @@ struct ProjectsView: View {
     }
 
     private var statsOverviewGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 12) {
             STTStatCard(
                 title: "Total Projects",
                 value: "\(totalProjects)",
@@ -323,18 +331,25 @@ struct ProjectsView: View {
                 accentColor: runningCount > 0 ? STT.emerald : STT.zinc400
             )
             STTStatCard(
+                title: "Total RAM Load",
+                value: totalProjectMemoryMB > 0 ? "\(totalProjectMemoryMB) MB" : "—",
+                symbol: "memorychip",
+                subtitle: "Active runtime RAM",
+                accentColor: totalProjectMemoryMB > 0 ? STT.emerald : STT.zinc500
+            )
+            STTStatCard(
+                title: "Total Storage",
+                value: totalProjectStorageBytes > 0 ? Formatters.bytes(totalProjectStorageBytes) : "—",
+                symbol: "internaldrive.fill",
+                subtitle: "Directory footprint",
+                accentColor: STT.violet
+            )
+            STTStatCard(
                 title: "Git Repositories",
                 value: "\(gitRepoCount)",
                 symbol: "arrow.triangle.pull",
-                subtitle: "Source controlled",
-                accentColor: STT.cyan
-            )
-            STTStatCard(
-                title: "GitHub Access",
-                value: app.hasGitHubToken ? "Configured" : "Missing",
-                symbol: "key.fill",
-                subtitle: app.hasGitHubToken ? "Token active" : "Token required for private repos",
-                accentColor: app.hasGitHubToken ? STT.emerald : STT.amber,
+                subtitle: app.hasGitHubToken ? "Token active" : "Source controlled",
+                accentColor: app.hasGitHubToken ? STT.emerald : STT.cyan,
                 action: { showToken = true }
             )
         }
@@ -509,10 +524,12 @@ struct ProjectsView: View {
         VStack(spacing: 0) {
             // Table Header
             HStack(spacing: 0) {
-                Text("NAME & PATH").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 240, alignment: .leading)
-                Text("STACK / TYPE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 130, alignment: .leading)
-                Text("BRANCH & REMOTE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 160, alignment: .leading)
-                Text("STATUS & RESTART").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(minWidth: 160, alignment: .leading)
+                Text("NAME & PATH").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 220, alignment: .leading)
+                Text("STACK / TYPE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 110, alignment: .leading)
+                Text("BRANCH & REMOTE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 130, alignment: .leading)
+                Text("STATUS & RESTART").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(minWidth: 140, alignment: .leading)
+                Text("RAM").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 90, alignment: .leading)
+                Text("STORAGE").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 95, alignment: .leading)
                 Spacer()
                 Text("ACTIONS").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc500).frame(width: 240, alignment: .trailing)
             }
@@ -826,6 +843,39 @@ struct ProjectCardView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 4))
             }
 
+            // Resource Row: Live RAM + Storage
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Image(systemName: "memorychip")
+                        .font(.system(size: 8))
+                        .foregroundStyle(entry.memory != nil && entry.memory! > 0 ? STT.emerald : STT.zinc600)
+                    Text(entry.memory != nil && entry.memory! > 0 ? "\(entry.memory!) MB RAM" : (entry.status == "running" ? "RAM —" : "0 MB RAM"))
+                        .font(STT.monoXs)
+                        .foregroundStyle(entry.memory != nil && entry.memory! > 0 ? STT.zinc300 : STT.zinc600)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(STT.zinc900)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                HStack(spacing: 4) {
+                    Image(systemName: "internaldrive")
+                        .font(.system(size: 8))
+                        .foregroundStyle(entry.storageBytes != nil && entry.storageBytes! > 0 ? STT.violet : STT.zinc600)
+                    Text(entry.storageBytes != nil && entry.storageBytes! > 0 ? "\(Formatters.bytes(entry.storageBytes!)) Disk" : "— Disk")
+                        .font(STT.monoXs)
+                        .foregroundStyle(entry.storageBytes != nil && entry.storageBytes! > 0 ? STT.zinc300 : STT.zinc600)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(STT.zinc900)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                Spacer()
+            }
+
             if let restartText = entry.lastRestartText {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.clockwise")
@@ -1088,6 +1138,22 @@ struct FolderCardView: View {
             .background(STT.zinc900)
             .clipShape(RoundedRectangle(cornerRadius: 4))
 
+            if let st = entry.storageBytes, st > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "internaldrive")
+                        .font(.system(size: 8))
+                        .foregroundStyle(STT.violet)
+                    Text("\(Formatters.bytes(st)) Disk")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc300)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(STT.zinc900)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+
             Spacer(minLength: 0)
 
             Divider()
@@ -1179,13 +1245,13 @@ struct ProjectListRowView: View {
                         .lineLimit(1)
                 }
             }
-            .frame(width: 240, alignment: .leading)
+            .frame(width: 220, alignment: .leading)
 
             // Stack Badge Column
             HStack {
                 StackBadge(stack: entry.stack)
             }
-            .frame(width: 130, alignment: .leading)
+            .frame(width: 110, alignment: .leading)
 
             // Branch / Remote Column
             HStack(spacing: 4) {
@@ -1202,7 +1268,7 @@ struct ProjectListRowView: View {
                         .foregroundStyle(STT.zinc600)
                 }
             }
-            .frame(width: 160, alignment: .leading)
+            .frame(width: 130, alignment: .leading)
 
             // Runtime Status & Last Restart Column
             HStack(spacing: 8) {
@@ -1236,7 +1302,41 @@ struct ProjectListRowView: View {
                     .help(entry.lastRestartTooltip ?? "")
                 }
             }
-            .frame(minWidth: 120, alignment: .leading)
+            .frame(minWidth: 140, alignment: .leading)
+
+            // RAM Usage Column
+            HStack(spacing: 4) {
+                if let mem = entry.memory, mem > 0 {
+                    Image(systemName: "memorychip")
+                        .font(.system(size: 8))
+                        .foregroundStyle(STT.emerald)
+                    Text("\(mem) MB")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc200)
+                } else {
+                    Text("—")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc600)
+                }
+            }
+            .frame(width: 90, alignment: .leading)
+
+            // Storage / Disk Column
+            HStack(spacing: 4) {
+                if let bytes = entry.storageBytes, bytes > 0 {
+                    Image(systemName: "internaldrive")
+                        .font(.system(size: 8))
+                        .foregroundStyle(STT.violet)
+                    Text(Formatters.bytes(bytes))
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc200)
+                } else {
+                    Text("—")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc600)
+                }
+            }
+            .frame(width: 95, alignment: .leading)
 
             Spacer()
 
@@ -1427,13 +1527,13 @@ struct FolderListRowView: View {
                         .lineLimit(1)
                 }
             }
-            .frame(width: 240, alignment: .leading)
+            .frame(width: 220, alignment: .leading)
 
             // Type Column
             HStack {
                 Badge(text: "FOLDER", kind: .outline)
             }
-            .frame(width: 130, alignment: .leading)
+            .frame(width: 110, alignment: .leading)
 
             // Path Context Column
             HStack(spacing: 4) {
@@ -1442,7 +1542,7 @@ struct FolderListRowView: View {
                     .foregroundStyle(STT.zinc400)
                     .lineLimit(1)
             }
-            .frame(width: 160, alignment: .leading)
+            .frame(width: 130, alignment: .leading)
 
             // Sub-items count Column
             HStack {
@@ -1450,7 +1550,32 @@ struct FolderListRowView: View {
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc500)
             }
-            .frame(width: 120, alignment: .leading)
+            .frame(minWidth: 140, alignment: .leading)
+
+            // RAM Column
+            HStack {
+                Text("—")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc600)
+            }
+            .frame(width: 90, alignment: .leading)
+
+            // Storage Column
+            HStack(spacing: 4) {
+                if let bytes = entry.storageBytes, bytes > 0 {
+                    Image(systemName: "internaldrive")
+                        .font(.system(size: 8))
+                        .foregroundStyle(STT.violet)
+                    Text(Formatters.bytes(bytes))
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc200)
+                } else {
+                    Text("—")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc600)
+                }
+            }
+            .frame(width: 95, alignment: .leading)
 
             Spacer()
 

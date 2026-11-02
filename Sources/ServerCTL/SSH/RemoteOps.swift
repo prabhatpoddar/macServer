@@ -367,8 +367,26 @@ for p in procs:
             except Exception:
                 pass
 
+    out_log = pm2_env.get("pm_out_log_path") or ""
+    err_log = pm2_env.get("pm_err_log_path") or ""
+    log_bytes = 0
+    for lp in (out_log, err_log):
+        if lp and os.path.isfile(lp):
+            try:
+                log_bytes += os.path.getsize(lp)
+            except Exception:
+                pass
+
+    dir_bytes = 0
+    if cwd and os.path.isdir(cwd):
+        try:
+            out = subprocess.check_output(["du", "-sk", os.path.realpath(cwd)], stderr=subprocess.DEVNULL, timeout=2, text=True)
+            dir_bytes = int(out.split()[0]) * 1024
+        except Exception:
+            dir_bytes = 0
+
     port_str = ", ".join(str(x) for x in sorted(ports))
-    print(f"{pm_id}:::{name}:::{branch}:::{port_str}")
+    print(f"{pm_id}:::{name}:::{branch}:::{port_str}:::{dir_bytes}:::{log_bytes}")
 PY
 }
 list_pm2() {
@@ -412,6 +430,8 @@ exit 1
         var nameToBranch: [String: String] = [:]
         var pmIdToPort: [Int: String] = [:]
         var nameToPort: [String: String] = [:]
+        var pmIdToStorage: [Int: (dir: Int64, log: Int64)] = [:]
+        var nameToStorage: [String: (dir: Int64, log: Int64)] = [:]
 
         if combined.contains("___META___") {
             let mParts = combined.components(separatedBy: "___META___")
@@ -426,6 +446,12 @@ exit 1
                         if let pmId, !pt.isEmpty { pmIdToPort[pmId] = pt }
                         if !procName.isEmpty && !pt.isEmpty { nameToPort[procName] = pt }
                         if !procName.isEmpty && !br.isEmpty { nameToBranch[procName] = br }
+                        if segs.count >= 6 {
+                            let dirB = Int64(segs[4].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                            let logB = Int64(segs[5].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                            if let pmId { pmIdToStorage[pmId] = (dirB, logB) }
+                            if !procName.isEmpty { nameToStorage[procName] = (dirB, logB) }
+                        }
                     }
                 }
             }
@@ -464,7 +490,9 @@ exit 1
             pidToPorts: pidToPorts,
             nameToBranch: nameToBranch,
             pmIdToPort: pmIdToPort,
-            nameToPort: nameToPort
+            nameToPort: nameToPort,
+            pmIdToStorage: pmIdToStorage,
+            nameToStorage: nameToStorage
         )
         if parsed.isEmpty, result.status != 0 {
             throw RemoteError.failed("PM2 is not installed or not in PATH")
@@ -706,7 +734,10 @@ exit 1
     }
 
     func fetchDocker() async throws -> [DockerContainer] {
-        let list = await execAllowFail(#"docker ps -a --format '{{json .}}'"#, timeout: 20)
+        var list = await execAllowFail(#"docker ps -a -s --format '{{json .}}'"#, timeout: 25)
+        if list.status != 0 {
+            list = await execAllowFail(#"docker ps -a --format '{{json .}}'"#, timeout: 20)
+        }
         if list.status != 0 {
             let msg = [list.stderr, list.stdout].joined(separator: "\n")
             if msg.localizedCaseInsensitiveContains("not found") || msg.contains("command not found") {
@@ -2146,6 +2177,18 @@ PY
         except Exception as e:
             print(json.dumps({"error": str(e)}))
             sys.exit(1)
+        dir_candidates = [os.path.join(dirpath, n) for n in names if os.path.isdir(os.path.join(dirpath, n))]
+        path_sizes = {}
+        if dir_candidates:
+            try:
+                cmd = ["du", "-sk"] + dir_candidates
+                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=4, text=True)
+                for line in out.splitlines():
+                    parts = line.split('\t', 1)
+                    if len(parts) == 2:
+                        path_sizes[parts[1].rstrip('/')] = int(parts[0]) * 1024
+            except Exception:
+                pass
         for name in names:
             if name.startswith('.') and name != '.git':
                 continue
@@ -2179,13 +2222,13 @@ PY
                     typ = settings["runtime"]
                 pm2_target = settings.get("pm2Target") or ""
                 updated_at = git(["log","-1","--format=%cI"], p) if is_git else settings.get("updatedAt") or ""
-                entries.append({"id": gid, "name": name, "kind": "project", "type": typ, "stack": stack, "path": p, "relativePath": rel_p, "branch": branch, "remote": remote, "status": "unknown", "childCount": 0, "pm2Target": pm2_target, "updatedAt": updated_at})
+                entries.append({"id": gid, "name": name, "kind": "project", "type": typ, "stack": stack, "path": p, "relativePath": rel_p, "branch": branch, "remote": remote, "status": "unknown", "childCount": 0, "pm2Target": pm2_target, "updatedAt": updated_at, "storageBytes": path_sizes.get(p.rstrip('/'), 0)})
             else:
                 try:
                     child = len([x for x in os.listdir(p) if os.path.isdir(os.path.join(p, x)) and x not in skip])
                 except Exception:
                     child = 0
-                entries.append({"id": gid, "name": name, "kind": "folder", "type": "folder", "path": p, "relativePath": rel_p, "branch": "", "remote": "", "status": "running", "childCount": child})
+                entries.append({"id": gid, "name": name, "kind": "folder", "type": "folder", "path": p, "relativePath": rel_p, "branch": "", "remote": "", "status": "running", "childCount": child, "storageBytes": path_sizes.get(p.rstrip('/'), 0)})
         print(json.dumps(entries))
         PY
         """
@@ -2221,7 +2264,8 @@ PY
                 childCount: (row["childCount"] as? Int) ?? Int(String(describing: row["childCount"] ?? "0")) ?? 0,
                 stack: String(describing: row["stack"] ?? "unknown"),
                 pm2Target: (row["pm2Target"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-                updatedAt: (row["updatedAt"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                updatedAt: (row["updatedAt"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                storageBytes: (row["storageBytes"] as? Int64) ?? (row["storageBytes"] as? Int).map(Int64.init) ?? Int64(String(describing: row["storageBytes"] ?? "0"))
             )
         }
         return (parent, entries)
@@ -2276,6 +2320,12 @@ except Exception:
     pass
 settings = dict(SETTINGS.get(name) or {})
 pm2_target = settings.get("pm2Target") or ""
+storage_bytes = 0
+try:
+    out = subprocess.check_output(["du", "-sk", p], stderr=subprocess.DEVNULL, timeout=2, text=True)
+    storage_bytes = int(out.split()[0]) * 1024
+except Exception:
+    pass
 entry = {
     "id": name,
     "name": name,
@@ -2289,7 +2339,8 @@ entry = {
     "status": "running",
     "childCount": 0,
     "pm2Target": pm2_target,
-    "updatedAt": updated_at
+    "updatedAt": updated_at,
+    "storageBytes": storage_bytes
 }
 print(json.dumps(entry))
 PY
@@ -2314,7 +2365,8 @@ PY
             childCount: (row["childCount"] as? Int) ?? Int(String(describing: row["childCount"] ?? "0")) ?? 0,
             stack: String(describing: row["stack"] ?? "node"),
             pm2Target: (row["pm2Target"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-            updatedAt: (row["updatedAt"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            updatedAt: (row["updatedAt"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            storageBytes: (row["storageBytes"] as? Int64) ?? (row["storageBytes"] as? Int).map(Int64.init) ?? Int64(String(describing: row["storageBytes"] ?? "0"))
         )
     }
 
@@ -3331,7 +3383,9 @@ PY
         pidToPorts: [Int: [Int]] = [:],
         nameToBranch: [String: String] = [:],
         pmIdToPort: [Int: String] = [:],
-        nameToPort: [String: String] = [:]
+        nameToPort: [String: String] = [:],
+        pmIdToStorage: [Int: (dir: Int64, log: Int64)] = [:],
+        nameToStorage: [String: (dir: Int64, log: Int64)] = [:]
     ) -> [PM2Process] {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let start = raw.firstIndex(of: "["),
@@ -3393,6 +3447,7 @@ PY
             }
 
             let branch = nameToBranch[name] ?? ""
+            let storage = pmIdToStorage[pmId] ?? nameToStorage[name] ?? (0, 0)
 
             return PM2Process(
                 id: pmId,
@@ -3409,7 +3464,9 @@ PY
                 maxMemoryRestart: maxMem,
                 startedAtMs: started,
                 port: detectedPort,
-                branch: branch
+                branch: branch,
+                storageBytes: storage.dir + storage.log,
+                logBytes: storage.log
             )
         }
     }
@@ -3460,6 +3517,21 @@ PY
                 }
             }
 
+            let rawSize = String(describing: row["Size"] ?? row["size"] ?? "").trimmingCharacters(in: .whitespaces)
+            var sizeBytes: Int64 = 0
+            var virtBytes: Int64 = 0
+            if !rawSize.isEmpty && rawSize != "0B" {
+                if rawSize.contains("(") {
+                    let parts = rawSize.components(separatedBy: "(")
+                    sizeBytes = Formatters.parseBytes(parts[0])
+                    if let start = rawSize.range(of: "virtual "), let end = rawSize.range(of: ")", range: start.upperBound..<rawSize.endIndex) {
+                        virtBytes = Formatters.parseBytes(String(rawSize[start.upperBound..<end.lowerBound]))
+                    }
+                } else {
+                    sizeBytes = Formatters.parseBytes(rawSize)
+                }
+            }
+
             rows.append(DockerContainer(
                 id: id,
                 name: name,
@@ -3473,7 +3545,10 @@ PY
                 branch: nil,
                 composeProject: composeProj,
                 composeService: composeServ,
-                labels: labelsMap
+                labels: labelsMap,
+                size: rawSize,
+                sizeBytes: sizeBytes,
+                virtualSizeBytes: virtBytes > 0 ? virtBytes : sizeBytes
             ))
         }
         return rows
