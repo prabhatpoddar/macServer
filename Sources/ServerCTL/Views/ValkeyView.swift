@@ -31,7 +31,14 @@ struct ValkeyView: View {
     @State private var loadingDetail = false
     @State private var loadingMore = false
     @State private var loadingServerInfo = false
+    @State private var isConnected = false
+    @State private var isConnecting = false
     @State private var error: String? = nil
+
+    private var isPasswordSaved: Bool {
+        guard let sel = selectedInstance else { return false }
+        return ValkeyPasswordStore.get(serverId: app.currentServerKey, instanceId: sel.id) != nil
+    }
 
     // Editing State
     @State private var editingStringValue: String = ""
@@ -142,13 +149,46 @@ struct ValkeyView: View {
             subtitle: selectedInstance.map { "\($0.name) · \($0.image)" } ?? "Fast in-memory key-value data explorer",
             actions: AnyView(
                 HStack(spacing: 8) {
+                    // Connection Status Badge
+                    HStack(spacing: 6) {
+                        if isConnecting {
+                            Circle().fill(STT.amber).frame(width: 7, height: 7)
+                            Text("Connecting…")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.amber)
+                        } else if isConnected {
+                            Circle().fill(STT.emerald).frame(width: 7, height: 7)
+                            Text("Connected")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.emerald)
+                            if let ver = serverInfo?.version, !ver.isEmpty {
+                                Text("· \(ver)")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc400)
+                            }
+                        } else {
+                            Circle().fill(STT.zinc500).frame(width: 7, height: 7)
+                            Text("Disconnected")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc500)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(STT.zinc900)
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(isConnected ? STT.emerald.opacity(0.35) : (isConnecting ? STT.amber.opacity(0.35) : STT.border), lineWidth: 1)
+                    )
+
                     STTButton(title: "CLI", symbol: "terminal", kind: pane == .cli ? .primary : .outline) {
                         pane = .cli
                     }
                     STTButton(title: "Telemetry", symbol: "gauge.with.needle", kind: pane == .telemetry ? .primary : .outline) {
                         pane = .telemetry
                     }
-                    STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loadingKeys || loadingInstances) {
+                    STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loadingKeys || loadingInstances || isConnecting) {
                         Task { await reloadAll() }
                     }
                 }
@@ -173,9 +213,23 @@ struct ValkeyView: View {
                 Task { await connect() }
             }
 
-            secureField("Password", text: $password, width: 140)
+            HStack(spacing: 5) {
+                secureField("Password", text: $password, width: 140)
+                if isPasswordSaved {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(STT.emerald)
+                        .help("Password saved automatically for this server")
+                }
+            }
 
-            STTButton(title: "Connect", symbol: "bolt.fill", kind: .primary, enabled: !selectedID.isEmpty, loading: loadingKeys) {
+            STTButton(
+                title: isConnected ? "Reconnect" : "Connect",
+                symbol: isConnected ? "arrow.clockwise" : "bolt.fill",
+                kind: isConnected ? .ghost : .primary,
+                enabled: !selectedID.isEmpty,
+                loading: isConnecting || loadingKeys
+            ) {
                 Task { await connect() }
             }
 
@@ -314,22 +368,33 @@ struct ValkeyView: View {
                     Spacer()
                 } else if filteredKeys.isEmpty {
                     Spacer()
-                    VStack(spacing: 6) {
-                        Image(systemName: "tray")
-                            .font(.system(size: 24))
-                            .foregroundStyle(STT.zinc700)
-                        Text(keys.isEmpty ? "No keys in db\(selectedDB)" : "No matching keys")
-                            .font(STT.monoSm)
-                            .foregroundStyle(STT.zinc500)
-                        Button("+ Add Key") {
-                            newKeyName = ""
-                            newKeyType = "string"
-                            newKeyValue = ""
-                            newKeyTTL = ""
-                            showAddKeyModal = true
+                    VStack(spacing: 8) {
+                        Image(systemName: isConnected ? "tray" : "exclamationmark.triangle")
+                            .font(.system(size: 26))
+                            .foregroundStyle(isConnected ? STT.zinc700 : STT.amber)
+                        Text(
+                            !isConnected ? "Not connected to Valkey/Redis" :
+                            (keys.isEmpty ? "No keys in db\(selectedDB)" : "No matching keys")
+                        )
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc400)
+
+                        if !isConnected {
+                            STTButton(title: "Connect Now", symbol: "bolt.fill", kind: .primary, loading: isConnecting) {
+                                Task { await connect() }
+                            }
+                            .padding(.top, 4)
+                        } else {
+                            Button("+ Add Key") {
+                                newKeyName = ""
+                                newKeyType = "string"
+                                newKeyValue = ""
+                                newKeyTTL = ""
+                                showAddKeyModal = true
+                            }
+                            .font(STT.monoXs)
+                            .buttonStyle(.link)
                         }
-                        .font(STT.monoXs)
-                        .buttonStyle(.link)
                     }
                     Spacer()
                 } else {
@@ -1305,15 +1370,15 @@ struct ValkeyView: View {
             error = nil
             if let pref = app.valkeyContainerID, let found = instances.first(where: { $0.id == pref }) {
                 selectedID = found.id
-                password = found.password
             } else if let first = instances.first {
                 selectedID = first.id
-                password = first.password
             }
+            applyInstanceDefaults()
             if !selectedID.isEmpty {
                 await connect()
             }
         } catch {
+            isConnected = false
             self.error = error.localizedDescription
         }
     }
@@ -1324,14 +1389,21 @@ struct ValkeyView: View {
         }
         if let found = instances.first(where: { $0.id == id }) {
             selectedID = found.id
-            password = found.password
+            applyInstanceDefaults()
             await connect()
         }
     }
 
     private func applyInstanceDefaults() {
-        if let sel = selectedInstance {
+        guard let sel = selectedInstance else { return }
+        let srvKey = app.currentServerKey
+        if let saved = ValkeyPasswordStore.get(serverId: srvKey, instanceId: sel.id), !saved.isEmpty {
+            password = saved
+        } else if !sel.password.isEmpty {
             password = sel.password
+            ValkeyPasswordStore.save(password: sel.password, serverId: srvKey, instanceId: sel.id)
+        } else {
+            password = ""
         }
     }
 
@@ -1345,6 +1417,8 @@ struct ValkeyView: View {
         currentInst.password = password
         let targetInst = currentInst
         error = nil
+        isConnecting = true
+        defer { isConnecting = false }
 
         async let dbTask = app.session.valkeyListDatabases(instance: targetInst)
         async let infoTask = app.session.valkeyGetServerInfo(instance: targetInst)
@@ -1352,8 +1426,23 @@ struct ValkeyView: View {
         do {
             databases = try await dbTask
             serverInfo = try await infoTask
+            isConnected = true
+
+            // Save password in persistent store so the user is never asked again
+            if !password.isEmpty {
+                ValkeyPasswordStore.save(password: password, serverId: app.currentServerKey, instanceId: inst.id)
+            }
+
+            // Auto-select first database that contains keys if currently selected DB has 0 keys
+            if let current = databases.first(where: { $0.index == selectedDB }), current.keysCount == 0 {
+                if let firstWithKeys = databases.first(where: { $0.keysCount > 0 }) {
+                    selectedDB = firstWithKeys.index
+                }
+            }
+
             await loadKeysForDB(resetCursor: true)
         } catch {
+            isConnected = false
             self.error = error.localizedDescription
         }
     }
@@ -1387,9 +1476,13 @@ struct ValkeyView: View {
             } else {
                 keys.append(contentsOf: result.keys)
             }
+            isConnected = true
             error = nil
         } catch {
             self.error = error.localizedDescription
+            if error.localizedDescription.contains("Authentication") || error.localizedDescription.contains("password") {
+                isConnected = false
+            }
         }
     }
 

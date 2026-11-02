@@ -5884,12 +5884,24 @@ PY
         let containers = (try? await fetchDocker()) ?? []
         for c in containers where c.isValkey && c.status == "running" {
             let env = await inspectContainerEnv(id: c.id)
-            let pass = env["VALKEY_PASSWORD"]
+            var pass = env["VALKEY_PASSWORD"]
                 ?? env["REDIS_PASSWORD"]
                 ?? env["VALKEY_AUTH"]
                 ?? env["REDIS_AUTH"]
                 ?? env["REQUIREPASS"]
                 ?? ""
+            if pass.isEmpty {
+                // Also inspect container args/command for --requirepass
+                let inspectRaw = await execAllowFail("docker inspect --format '{{json .Config.Cmd}}' '\(c.id)' 2>/dev/null", timeout: 6)
+                if inspectRaw.status == 0 && inspectRaw.stdout.contains("--requirepass") {
+                    let parts = inspectRaw.stdout.components(separatedBy: "--requirepass")
+                    if parts.count > 1 {
+                        let after = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let token = after.split(separator: "\"").first.map(String.init) ?? after.split(separator: " ").first.map(String.init) ?? ""
+                        pass = token.trimmingCharacters(in: CharacterSet(charactersIn: "[]\",' "))
+                    }
+                }
+            }
             instances.append(ValkeyInstance(
                 id: c.id,
                 name: c.name,
@@ -5903,17 +5915,42 @@ PY
 
         let hostCheck = await execAllowFail("pgrep -i valkey >/dev/null || pgrep -i redis >/dev/null || ss -tulpn 2>/dev/null | grep -q ':6379 ' && echo 1 || echo 0", timeout: 8)
         if hostCheck.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+            // Auto-discover host requirepass / masterauth from configuration files
+            let hostPassCmd = """
+            grep -h -E "^\\s*(requirepass|masterauth)\\s+" /etc/redis/redis.conf /etc/redis/*.conf /etc/valkey/valkey.conf /etc/valkey/*.conf /etc/redis.conf /etc/valkey.conf 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d '"\\r\\n'
+            """
+            let hostPassRes = await execAllowFail(hostPassCmd, timeout: 6)
+            let hostPass = hostPassRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
             instances.append(ValkeyInstance(
                 id: "host-service",
                 name: "Host Valkey / Redis",
                 image: "native service",
                 status: "running",
                 ports: ["6379"],
-                password: "",
+                password: hostPass,
                 isDocker: false
             ))
         }
         return instances
+    }
+
+    private func valkeyScriptHeader(pass: String) -> String {
+        let safePass = pass.replacingOccurrences(of: "'", with: "'\\''")
+        return """
+        set +e
+        export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/snap/bin:$PATH"
+        CLI=$(command -v valkey-cli || command -v redis-cli || which valkey-cli || which redis-cli || ls /usr/bin/valkey-cli /usr/bin/redis-cli /usr/local/bin/valkey-cli /usr/local/bin/redis-cli /snap/bin/redis-cli 2>/dev/null | head -n 1)
+        if [ -z "$CLI" ]; then echo "ERR=No valkey-cli or redis-cli found"; exit 1; fi
+        PASS='\(safePass)'
+        if [ -n "$PASS" ]; then
+            export REDISCLI_AUTH="$PASS"
+            export VALKEYCLI_AUTH="$PASS"
+            EXEC_CLI() { "$CLI" -a "$PASS" --no-auth-warning "$@"; }
+        else
+            EXEC_CLI() { "$CLI" "$@"; }
+        fi
+        """
     }
 
     private func valkeyExecScript(instance: ValkeyInstance, scriptContent: String, timeout: TimeInterval = 30) async throws -> String {
@@ -5926,28 +5963,27 @@ PY
             runner = "echo '\(b64)' | base64 -d | sh"
         }
         let res = await execAllowFail(runner, timeout: timeout)
-        let trimmedErr = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if res.status != 0 && (trimmedErr.contains("NOAUTH") || res.stdout.contains("NOAUTH")) {
+        let combined = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+        if combined.contains("NOAUTH") || combined.contains("ERR=NOAUTH") {
             throw RemoteError.failed("Authentication required. Please enter password in toolbar.")
         }
-        if res.status != 0 && (trimmedErr.contains("WRONGPASS") || res.stdout.contains("WRONGPASS")) {
+        if combined.contains("WRONGPASS") || combined.contains("ERR=WRONGPASS") {
             throw RemoteError.failed("Invalid password for Valkey/Redis instance.")
         }
-        if res.status != 0 && !trimmedErr.isEmpty && res.stdout.isEmpty {
-            throw RemoteError.failed(trimmedErr)
+        if res.status != 0 && !res.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && res.stdout.isEmpty {
+            throw RemoteError.failed(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return res.stdout
     }
 
     func valkeyGetServerInfo(instance: ValkeyInstance) async throws -> ValkeyServerInfo {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        if [ -z "$CLI" ]; then echo "ERR=No CLI client found"; exit 1; fi
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
-        "$CLI" --raw info 2>/dev/null || "$CLI" -a "$PASS" --no-auth-warning --raw info 2>/dev/null
+        \(header)
+        RAW_INFO=$(EXEC_CLI --raw info 2>&1)
+        if echo "$RAW_INFO" | grep -qi "NOAUTH"; then echo "ERR=NOAUTH"; exit 1; fi
+        if echo "$RAW_INFO" | grep -qi "WRONGPASS"; then echo "ERR=WRONGPASS"; exit 1; fi
+        echo "$RAW_INFO"
         """
         let raw = try await valkeyExecScript(instance: instance, scriptContent: script, timeout: 15)
         var info = ValkeyServerInfo()
@@ -6032,13 +6068,13 @@ PY
     }
 
     func valkeyListDatabases(instance: ValkeyInstance) async throws -> [ValkeyDBInfo] {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
-        "$CLI" --raw info keyspace 2>/dev/null || "$CLI" -a "$PASS" --no-auth-warning --raw info keyspace 2>/dev/null
+        \(header)
+        KEYSPACE_OUT=$(EXEC_CLI --raw info keyspace 2>&1)
+        if echo "$KEYSPACE_OUT" | grep -qi "NOAUTH"; then echo "ERR=NOAUTH"; exit 1; fi
+        if echo "$KEYSPACE_OUT" | grep -qi "WRONGPASS"; then echo "ERR=WRONGPASS"; exit 1; fi
+        echo "$KEYSPACE_OUT"
         """
         let raw = try await valkeyExecScript(instance: instance, scriptContent: script, timeout: 12)
         var dbMap: [Int: (keys: Int, expires: Int, ttl: Int)] = [:]
@@ -6079,34 +6115,52 @@ PY
     }
 
     func valkeyScanKeys(instance: ValkeyInstance, db: Int, match: String, count: Int = 100, cursor: String = "0") async throws -> (nextCursor: String, keys: [ValkeyKeyItem]) {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let pat = match.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "*" : match.trimmingCharacters(in: .whitespacesAndNewlines)
         let safePat = pat.replacingOccurrences(of: "\"", with: "\\\"")
         let cur = cursor.isEmpty ? "0" : cursor
 
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        if [ -z "$CLI" ]; then echo "ERR=No valkey-cli or redis-cli found"; exit 1; fi
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
+        CUR='\(cur)'
+        FOUND=0
+        ROUNDS=0
 
-        SCAN_OUT=$("$CLI" --raw -n \(db) SCAN \(cur) MATCH "\(safePat)" COUNT \(count) 2>/dev/null)
-        if [ $? -ne 0 ] && [ -n "$PASS" ]; then
-          SCAN_OUT=$("$CLI" --raw -a "$PASS" --no-auth-warning -n \(db) SCAN \(cur) MATCH "\(safePat)" COUNT \(count) 2>/dev/null || "$CLI" --raw -a "$PASS" -n \(db) SCAN \(cur) MATCH "\(safePat)" COUNT \(count) 2>/dev/null)
-        fi
-
-        NEXT_CUR=$(echo "$SCAN_OUT" | head -n 1)
-        echo "NEXT_CURSOR:$NEXT_CUR"
-
-        echo "$SCAN_OUT" | sed 1d | while IFS= read -r k; do
-          [ -z "$k" ] && continue
-          t=$("$CLI" --raw -n \(db) TYPE "$k" 2>/dev/null || echo "string")
-          ttl=$("$CLI" --raw -n \(db) TTL "$k" 2>/dev/null || echo "-1")
-          mem=$("$CLI" --raw -n \(db) MEMORY USAGE "$k" 2>/dev/null || echo "-1")
-          kb64=$(printf "%s" "$k" | base64 | tr -d '\\n')
-          echo "ENTRY|$kb64|$t|$ttl|$mem"
+        while [ "$ROUNDS" -lt 10 ]; do
+            ROUNDS=$((ROUNDS + 1))
+            SCAN_RAW=$(EXEC_CLI --raw -n \(db) SCAN "$CUR" MATCH "\(safePat)" COUNT \(count) 2>&1)
+            SCAN_STATUS=$?
+            
+            if [ "$SCAN_STATUS" -ne 0 ] || echo "$SCAN_RAW" | grep -qi "NOAUTH"; then
+                echo "ERR=NOAUTH"
+                exit 1
+            fi
+            if echo "$SCAN_RAW" | grep -qi "WRONGPASS"; then
+                echo "ERR=WRONGPASS"
+                exit 1
+            fi
+            
+            NEXT_CUR=$(echo "$SCAN_RAW" | head -n 1)
+            KEYS_CHUNK=$(echo "$SCAN_RAW" | sed 1d)
+            
+            if [ -n "$KEYS_CHUNK" ]; then
+                echo "$KEYS_CHUNK" | while IFS= read -r k; do
+                    [ -z "$k" ] && continue
+                    t=$(EXEC_CLI --raw -n \(db) TYPE "$k" 2>/dev/null || echo "string")
+                    ttl=$(EXEC_CLI --raw -n \(db) TTL "$k" 2>/dev/null || echo "-1")
+                    mem=$(EXEC_CLI --raw -n \(db) MEMORY USAGE "$k" 2>/dev/null || echo "-1")
+                    kb64=$(printf "%s" "$k" | base64 | tr -d '\\n')
+                    echo "ENTRY|$kb64|$t|$ttl|$mem"
+                done
+                FOUND=1
+            fi
+            
+            CUR="$NEXT_CUR"
+            [ "$CUR" = "0" ] && break
+            [ "$FOUND" -eq 1 ] && break
         done
+
+        echo "NEXT_CURSOR:$CUR"
         """
 
         let out = try await valkeyExecScript(instance: instance, scriptContent: script, timeout: 25)
@@ -6143,81 +6197,78 @@ PY
     }
 
     func valkeyGetKeyDetail(instance: ValkeyInstance, db: Int, key: String) async throws -> ValkeyKeyDetail {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
 
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
 
-        TYPE=$("$CLI" --raw -n \(db) TYPE "$KEY" 2>/dev/null || echo "string")
-        TTL=$("$CLI" --raw -n \(db) TTL "$KEY" 2>/dev/null || echo "-1")
-        MEM=$("$CLI" --raw -n \(db) MEMORY USAGE "$KEY" 2>/dev/null || echo "-1")
+        TYPE=$(EXEC_CLI --raw -n \(db) TYPE "$KEY" 2>/dev/null || echo "string")
+        TTL=$(EXEC_CLI --raw -n \(db) TTL "$KEY" 2>/dev/null || echo "-1")
+        MEM=$(EXEC_CLI --raw -n \(db) MEMORY USAGE "$KEY" 2>/dev/null || echo "-1")
 
         echo "META|$TYPE|$TTL|$MEM"
 
         case "$TYPE" in
           string)
-            LEN=$("$CLI" --raw -n \(db) STRLEN "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) STRLEN "$KEY" 2>/dev/null || echo "0")
             echo "LEN|$LEN"
             echo "DATA_START"
-            "$CLI" --raw -n \(db) GET "$KEY" 2>/dev/null
+            EXEC_CLI --raw -n \(db) GET "$KEY" 2>/dev/null
             echo ""
             echo "DATA_END"
             ;;
           hash)
-            LEN=$("$CLI" --raw -n \(db) HLEN "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) HLEN "$KEY" 2>/dev/null || echo "0")
             echo "LEN|$LEN"
             echo "HASH_START"
-            "$CLI" --raw -n \(db) HGETALL "$KEY" 2>/dev/null | while IFS= read -r line; do
+            EXEC_CLI --raw -n \(db) HGETALL "$KEY" 2>/dev/null | while IFS= read -r line; do
               printf "%s" "$line" | base64 | tr -d '\\n'
               printf "\\n"
             done
             echo "HASH_END"
             ;;
           list)
-            LEN=$("$CLI" --raw -n \(db) LLEN "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) LLEN "$KEY" 2>/dev/null || echo "0")
             echo "LEN|$LEN"
             echo "LIST_START"
-            "$CLI" --raw -n \(db) LRANGE "$KEY" 0 99 2>/dev/null | while IFS= read -r line; do
+            EXEC_CLI --raw -n \(db) LRANGE "$KEY" 0 99 2>/dev/null | while IFS= read -r line; do
               printf "%s" "$line" | base64 | tr -d '\\n'
               printf "\\n"
             done
             echo "LIST_END"
             ;;
           set)
-            LEN=$("$CLI" --raw -n \(db) SCARD "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) SCARD "$KEY" 2>/dev/null || echo "0")
             echo "LEN|$LEN"
             echo "SET_START"
-            "$CLI" --raw -n \(db) SMEMBERS "$KEY" 2>/dev/null | while IFS= read -r line; do
+            EXEC_CLI --raw -n \(db) SMEMBERS "$KEY" 2>/dev/null | while IFS= read -r line; do
               printf "%s" "$line" | base64 | tr -d '\\n'
               printf "\\n"
             done
             echo "SET_END"
             ;;
           zset)
-            LEN=$("$CLI" --raw -n \(db) ZCARD "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) ZCARD "$KEY" 2>/dev/null || echo "0")
             echo "LEN|$LEN"
             echo "ZSET_START"
-            "$CLI" --raw -n \(db) ZRANGE "$KEY" 0 99 WITHSCORES 2>/dev/null | while IFS= read -r line; do
+            EXEC_CLI --raw -n \(db) ZRANGE "$KEY" 0 99 WITHSCORES 2>/dev/null | while IFS= read -r line; do
               printf "%s" "$line" | base64 | tr -d '\\n'
               printf "\\n"
             done
             echo "ZSET_END"
             ;;
           stream)
-            LEN=$("$CLI" --raw -n \(db) XLEN "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) XLEN "$KEY" 2>/dev/null || echo "0")
             echo "LEN|$LEN"
             echo "STREAM_START"
-            "$CLI" -n \(db) XREVRANGE "$KEY" + - COUNT 30 2>/dev/null
+            EXEC_CLI -n \(db) XREVRANGE "$KEY" + - COUNT 30 2>/dev/null
             echo "STREAM_END"
             ;;
           *)
             echo "DATA_START"
-            "$CLI" -n \(db) DUMP "$KEY" 2>/dev/null || true
+            EXEC_CLI -n \(db) DUMP "$KEY" 2>/dev/null || true
             echo "DATA_END"
             ;;
         esac
@@ -6348,228 +6399,185 @@ PY
     }
 
     func valkeySetString(instance: ValkeyInstance, db: Int, key: String, value: String, ttl: Int64? = nil) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let valB64 = Data(value.utf8).base64EncodedString()
         let expCmd: String
         if let ttl, ttl > 0 {
-            expCmd = "\"$CLI\" -n \(db) EXPIRE \"$KEY\" \(ttl) >/dev/null"
+            expCmd = "EXEC_CLI -n \(db) EXPIRE \"$KEY\" \(ttl) >/dev/null"
         } else {
             expCmd = ""
         }
 
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
         VAL=$(echo '\(valB64)' | base64 -d)
-        echo "$VAL" | "$CLI" -x -n \(db) SET "$KEY" >/dev/null
+        echo "$VAL" | EXEC_CLI -x -n \(db) SET "$KEY" >/dev/null
         \(expCmd)
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyDeleteKey(instance: ValkeyInstance, db: Int, key: String) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
-        "$CLI" -n \(db) DEL "$KEY" >/dev/null
+        EXEC_CLI -n \(db) DEL "$KEY" >/dev/null
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyRenameKey(instance: ValkeyInstance, db: Int, oldKey: String, newKey: String) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let oldB64 = Data(oldKey.utf8).base64EncodedString()
         let newB64 = Data(newKey.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         OLDK=$(echo '\(oldB64)' | base64 -d)
         NEWK=$(echo '\(newB64)' | base64 -d)
-        "$CLI" -n \(db) RENAME "$OLDK" "$NEWK"
+        EXEC_CLI -n \(db) RENAME "$OLDK" "$NEWK"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeySetTTL(instance: ValkeyInstance, db: Int, key: String, ttl: Int64) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
-        "$CLI" -n \(db) EXPIRE "$KEY" \(ttl)
+        EXEC_CLI -n \(db) EXPIRE "$KEY" \(ttl)
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyPersistKey(instance: ValkeyInstance, db: Int, key: String) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
-        "$CLI" -n \(db) PERSIST "$KEY"
+        EXEC_CLI -n \(db) PERSIST "$KEY"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyHashSetField(instance: ValkeyInstance, db: Int, key: String, field: String, value: String) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let fieldB64 = Data(field.utf8).base64EncodedString()
         let valB64 = Data(value.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
         FLD=$(echo '\(fieldB64)' | base64 -d)
         VAL=$(echo '\(valB64)' | base64 -d)
-        "$CLI" -n \(db) HSET "$KEY" "$FLD" "$VAL"
+        EXEC_CLI -n \(db) HSET "$KEY" "$FLD" "$VAL"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyHashDeleteField(instance: ValkeyInstance, db: Int, key: String, field: String) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let fieldB64 = Data(field.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
         FLD=$(echo '\(fieldB64)' | base64 -d)
-        "$CLI" -n \(db) HDEL "$KEY" "$FLD"
+        EXEC_CLI -n \(db) HDEL "$KEY" "$FLD"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyListPush(instance: ValkeyInstance, db: Int, key: String, value: String, toTail: Bool) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let valB64 = Data(value.utf8).base64EncodedString()
         let cmd = toTail ? "RPUSH" : "LPUSH"
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
         VAL=$(echo '\(valB64)' | base64 -d)
-        "$CLI" -n \(db) \(cmd) "$KEY" "$VAL"
+        EXEC_CLI -n \(db) \(cmd) "$KEY" "$VAL"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeySetAddMember(instance: ValkeyInstance, db: Int, key: String, member: String) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let memB64 = Data(member.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
         MEM=$(echo '\(memB64)' | base64 -d)
-        "$CLI" -n \(db) SADD "$KEY" "$MEM"
+        EXEC_CLI -n \(db) SADD "$KEY" "$MEM"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeySetRemoveMember(instance: ValkeyInstance, db: Int, key: String, member: String) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let memB64 = Data(member.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
         MEM=$(echo '\(memB64)' | base64 -d)
-        "$CLI" -n \(db) SREM "$KEY" "$MEM"
+        EXEC_CLI -n \(db) SREM "$KEY" "$MEM"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyZSetAddMember(instance: ValkeyInstance, db: Int, key: String, member: String, score: Double) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let memB64 = Data(member.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
         MEM=$(echo '\(memB64)' | base64 -d)
-        "$CLI" -n \(db) ZADD "$KEY" \(score) "$MEM"
+        EXEC_CLI -n \(db) ZADD "$KEY" \(score) "$MEM"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyZSetRemoveMember(instance: ValkeyInstance, db: Int, key: String, member: String) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let keyB64 = Data(key.utf8).base64EncodedString()
         let memB64 = Data(member.utf8).base64EncodedString()
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
         MEM=$(echo '\(memB64)' | base64 -d)
-        "$CLI" -n \(db) ZREM "$KEY" "$MEM"
+        EXEC_CLI -n \(db) ZREM "$KEY" "$MEM"
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyFlushDB(instance: ValkeyInstance, db: Int) async throws {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
-        "$CLI" -n \(db) FLUSHDB
+        \(header)
+        EXEC_CLI -n \(db) FLUSHDB
         """
         _ = try await valkeyExecScript(instance: instance, scriptContent: script)
     }
 
     func valkeyRawCLI(instance: ValkeyInstance, db: Int, command: String) async throws -> String {
-        let pass = instance.password.replacingOccurrences(of: "'", with: "'\\''")
+        let header = valkeyScriptHeader(pass: instance.password)
         let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCmd.isEmpty else { return "" }
         let cmdB64 = Data(trimmedCmd.utf8).base64EncodedString()
 
         let script = """
-        set +e
-        CLI=$(command -v valkey-cli || command -v redis-cli)
-        if [ -z "$CLI" ]; then echo "ERR=No valkey-cli or redis-cli found"; exit 1; fi
-        PASS='\(pass)'
-        [ -n "$PASS" ] && export REDISCLI_AUTH="$PASS"
+        \(header)
         CMD=$(echo '\(cmdB64)' | base64 -d)
-        eval "\"$CLI\" -n \(db) $CMD" 2>&1
+        eval "EXEC_CLI -n \(db) $CMD" 2>&1
         """
         return try await valkeyExecScript(instance: instance, scriptContent: script, timeout: 30)
     }

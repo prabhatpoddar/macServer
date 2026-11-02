@@ -189,6 +189,7 @@ final class AppState: ObservableObject {
     @Published var selectedProjectId: String? = nil
     @Published var selectedProjectEntry: ProjectEntry? = nil
     @Published var projectReturnPage: Page? = nil
+    @Published var activeProjectTab: String = "overview"
     @Published var dashboardCpuHistory: [Double] = []
     @Published var dashboardRamHistory: [Double] = []
     @Published var lastCleanResult: SystemCleanResult?
@@ -199,6 +200,13 @@ final class AppState: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var toastTask: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
+
+    var currentServerKey: String {
+        if let sid = selectedServerID, !sid.isEmpty {
+            return sid
+        }
+        return "\(username)@\(host):\(port)"
+    }
 
     var serverTitle: String {
         let name = serverName.trimmingCharacters(in: .whitespacesAndNewlines)

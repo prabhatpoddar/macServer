@@ -96,6 +96,8 @@ struct ProjectsView: View {
             if let selected {
                 ProjectDetailView(
                     project: selected,
+                    initialProjects: entries.filter { $0.kind == "project" },
+                    initialTab: openInTerminal ? .terminal : (ProjectDetailView.Tab(rawValue: app.activeProjectTab) ?? .overview),
                     onBack: {
                         self.selected = nil
                         openInTerminal = false
@@ -103,6 +105,9 @@ struct ProjectsView: View {
                             app.projectReturnPage = nil
                             app.page = ret
                         }
+                    },
+                    onSelectProject: { newProject in
+                        self.selected = newProject
                     },
                     onRun: { title, name, command, target in
                         let kind: ProjectJob.Kind
@@ -121,8 +126,7 @@ struct ProjectsView: View {
                         )
                     },
                     onRefresh: { Task { await load() } },
-                    onDelete: { pendingDelete = selected },
-                    initialTab: openInTerminal ? .terminal : .overview
+                    onDelete: { pendingDelete = selected }
                 )
             } else {
                 listBody

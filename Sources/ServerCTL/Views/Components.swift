@@ -324,7 +324,7 @@ struct FileConnectionsMenu: View {
     var body: some View {
         Menu {
             Button(action: {
-                openWindow(value: "new")
+                openWindow(value: WindowOpener.newToken)
             }) {
                 Label("New Connection Window", systemImage: "plus.square.on.square")
             }
@@ -337,7 +337,7 @@ struct FileConnectionsMenu: View {
                 } else {
                     ForEach(app.savedServers) { server in
                         Button(action: {
-                            openWindow(value: server.id)
+                            openWindow(value: WindowOpener.token(for: server.id))
                         }) {
                             Label(
                                 "\(server.displayName) (\(server.username)@\(server.host):\(server.port))",
@@ -352,7 +352,7 @@ struct FileConnectionsMenu: View {
 
             ForEach(app.savedServers) { server in
                 Button(action: {
-                    openWindow(value: server.id)
+                    openWindow(value: WindowOpener.token(for: server.id))
                 }) {
                     HStack {
                         Image(systemName: server.useSudo ? "bolt.shield.fill" : "server.rack")

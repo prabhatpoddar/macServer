@@ -554,7 +554,7 @@ struct ConnectView: View {
             .buttonStyle(.plain)
             .help("Copy SSH Command: \(server.sshCommand)")
             Button {
-                openWindow(value: server.id)
+                openWindow(value: WindowOpener.token(for: server.id))
             } label: {
                 Image(systemName: "square.on.square")
                     .font(.system(size: 13))
@@ -596,7 +596,7 @@ struct ConnectView: View {
             Button("Fill details") { app.apply(server: server) }
             Button("Copy SSH Command") { copySshCommand(server.sshCommand) }
             Button("Connect") { Task { await app.connect(to: server) } }
-            Button("Connect in New Window") { openWindow(value: server.id) }
+            Button("Connect in New Window") { openWindow(value: WindowOpener.token(for: server.id)) }
             Divider()
             Button("Remove", role: .destructive) { app.removeServer(server) }
         }

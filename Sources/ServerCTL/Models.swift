@@ -335,6 +335,45 @@ struct ValkeyInstance: Identifiable, Hashable {
     var isDocker: Bool
 }
 
+// MARK: - Multi-window Helper
+
+enum WindowOpener {
+    static func token(for serverId: String) -> String {
+        "\(serverId)::\(UUID().uuidString)"
+    }
+    static var newToken: String {
+        "new::\(UUID().uuidString)"
+    }
+    static func resolveServerId(from token: String?) -> String? {
+        guard let token = token else { return nil }
+        if token == "new" || token.hasPrefix("new::") { return "new" }
+        if let idx = token.range(of: "::") {
+            return String(token[..<idx.lowerBound])
+        }
+        return token
+    }
+}
+
+// MARK: - Valkey Password Store
+
+enum ValkeyPasswordStore {
+    private static func storeKey(serverId: String, instanceId: String) -> String {
+        "valkey_pass_\(serverId)_\(instanceId)"
+    }
+
+    static func get(serverId: String, instanceId: String) -> String? {
+        UserDefaults.standard.string(forKey: storeKey(serverId: serverId, instanceId: instanceId))
+    }
+
+    static func save(password: String, serverId: String, instanceId: String) {
+        UserDefaults.standard.set(password, forKey: storeKey(serverId: serverId, instanceId: instanceId))
+    }
+
+    static func remove(serverId: String, instanceId: String) {
+        UserDefaults.standard.removeObject(forKey: storeKey(serverId: serverId, instanceId: instanceId))
+    }
+}
+
 struct ValkeyDBInfo: Identifiable, Hashable {
     var id: Int { index }
     var index: Int

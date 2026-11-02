@@ -25,7 +25,7 @@ struct FileMenuCommands: View {
 
     var body: some View {
         Button("New Connection Window") {
-            openWindow(value: "new")
+            openWindow(value: WindowOpener.newToken)
         }
         .keyboardShortcut("n", modifiers: [.command])
 
@@ -38,7 +38,7 @@ struct FileMenuCommands: View {
             } else {
                 ForEach(servers) { server in
                     Button("\(server.displayName) (\(server.username)@\(server.host))") {
-                        openWindow(value: server.id)
+                        openWindow(value: WindowOpener.token(for: server.id))
                     }
                 }
             }
@@ -67,11 +67,15 @@ struct RootView: View {
         self.targetServerId = targetServerId
     }
 
+    private var resolvedServerId: String? {
+        WindowOpener.resolveServerId(from: targetServerId)
+    }
+
     private var currentWindowTitle: String {
         if app.isConnected || app.connecting {
             return app.serverTitle
         }
-        if let serverId = targetServerId, serverId != "new",
+        if let serverId = resolvedServerId, serverId != "new",
            let server = app.savedServers.first(where: { $0.id == serverId }) {
             return server.displayName
         }
@@ -82,7 +86,7 @@ struct RootView: View {
         if app.isConnected || app.connecting {
             return app.serverColor
         }
-        if let serverId = targetServerId, serverId != "new",
+        if let serverId = resolvedServerId, serverId != "new",
            let server = app.savedServers.first(where: { $0.id == serverId }) {
             return server.color
         }
@@ -136,7 +140,7 @@ struct RootView: View {
             OnboardingView(isPresented: $showOnboardingSheet)
         }
         .task {
-            if let serverId = targetServerId {
+            if let serverId = resolvedServerId {
                 if serverId == "new" {
                     app.clearForm()
                 } else if let server = app.savedServers.first(where: { $0.id == serverId }) {

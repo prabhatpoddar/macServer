@@ -3,14 +3,20 @@ import SwiftUI
 struct ProjectDetailView: View {
     @EnvironmentObject var app: AppState
     @State var project: ProjectEntry
+    var initialProjects: [ProjectEntry] = []
+    var initialTab: Tab = .overview
     var onBack: () -> Void
+    var onSelectProject: ((ProjectEntry) -> Void)? = nil
     var onRun: (_ title: String, _ projectName: String, _ command: String, _ pm2Target: String?) -> Void
     var onRefresh: () -> Void
     var onDelete: () -> Void
-    var initialTab: Tab = .overview
 
     @StateObject private var logs = LogStreamController()
     @State private var tab: Tab = .overview
+    @State private var showProjectSwitcher = false
+    @State private var availableProjects: [ProjectEntry] = []
+    @State private var loadingOpenableProjects = false
+    @State private var projectFilterQuery = ""
     @State private var envText = ""
     @State private var envSaved = ""
     @State private var envError: String?
@@ -69,24 +75,40 @@ struct ProjectDetailView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            tabs
-            Group {
-                switch tab {
-                case .overview: overview
-                case .env: envPane
-                case .files: filesPane
-                case .logs: logsPane
-                case .terminal:
-                    TerminalScreen(workingDirectory: project.path, showsHeader: false)
+        ZStack {
+            VStack(spacing: 0) {
+                header
+                tabs
+                Group {
+                    switch tab {
+                    case .overview: overview
+                    case .env: envPane
+                    case .files: filesPane
+                    case .logs: logsPane
+                    case .terminal:
+                        TerminalScreen(workingDirectory: project.path, showsHeader: false)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showProjectSwitcher {
+                projectSwitcherModal
+            }
         }
         .task { await bootstrap() }
-        .onAppear { tab = initialTab }
+        .onAppear {
+            if let saved = Tab(rawValue: app.activeProjectTab) {
+                tab = saved
+            } else {
+                tab = initialTab
+            }
+            if availableProjects.isEmpty {
+                availableProjects = initialProjects.isEmpty ? [project] : initialProjects
+            }
+        }
         .onChange(of: tab) {
+            app.activeProjectTab = tab.rawValue
             if tab == .env && envText.isEmpty { Task { await loadEnv() } }
             if tab == .files && files.isEmpty { Task { await loadFiles() } }
             if tab == .logs { startLogs() }
@@ -142,29 +164,60 @@ struct ProjectDetailView: View {
             .buttonStyle(.plain)
             .help(app.projectReturnPage != nil ? "Back to \(app.projectReturnPage!.title)" : "Back to projects list")
 
-            VStack(alignment: .leading, spacing: 4) {
+            // Clean, interactive Project Switcher Trigger (Like Git Branch Picker)
+            Button {
+                showProjectSwitcher = true
+                Task { await loadOpenableProjects() }
+            } label: {
                 HStack(spacing: 8) {
-                    Text(project.name)
-                        .font(.system(size: 17, weight: .bold, design: .monospaced))
-                        .foregroundStyle(STT.zinc100)
-
                     StackBadge(stack: project.stack)
+
+                    Text(project.name)
+                        .font(.system(size: 16, weight: .bold, design: .monospaced))
+                        .foregroundStyle(STT.zinc100)
 
                     HStack(spacing: 4) {
                         StatusDot(status: project.status)
-                        Badge(text: project.status, kind: project.status == "running" ? .success : (project.status == "errored" ? .error : .outline))
+                        Text(project.status.uppercased())
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(project.status == "running" ? STT.emerald : STT.zinc400)
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(project.status == "running" ? STT.emerald.opacity(0.12) : STT.zinc800)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
 
-                    Badge(text: project.type)
-
-                    if let mem = project.memory, mem > 0 {
-                        Badge(text: "\(mem) MB RAM", kind: .success)
-                    }
-                    if let st = project.storageBytes, st > 0 {
-                        Badge(text: "\(Formatters.bytes(st)) Disk", kind: .outline)
-                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(STT.zinc500)
                 }
-                Text("\(project.shortRemote ?? project.path)")
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(STT.zinc800.opacity(0.75))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Switch to another project (like Git branch switcher)")
+
+            // Clean Git Branch & Path secondary metadata
+            HStack(spacing: 6) {
+                if let branch = project.branch, !branch.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 10))
+                            .foregroundStyle(STT.cyan)
+                        Text(branch)
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc300)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(STT.zinc900)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+
+                Text(project.shortRemote ?? project.path)
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc500)
                     .lineLimit(1)
@@ -770,6 +823,219 @@ struct ProjectDetailView: View {
                 onRefresh()
             } catch {
                 app.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    // MARK: - Project Switcher (Branch-style Switcher)
+
+    private var filteredOpenableProjects: [ProjectEntry] {
+        let q = projectFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return availableProjects }
+        return availableProjects.filter { p in
+            p.name.lowercased().contains(q) ||
+            p.stack.lowercased().contains(q) ||
+            p.path.lowercased().contains(q) ||
+            (p.branch ?? "").lowercased().contains(q)
+        }
+    }
+
+    private var projectSwitcherModal: some View {
+        STTModal(
+            title: "Switch Project",
+            subtitle: "Currently open: \(project.name) · Click any project to switch",
+            width: 540,
+            onClose: { showProjectSwitcher = false }
+        ) {
+            VStack(spacing: 12) {
+                // Top search and fetch controls
+                HStack(spacing: 10) {
+                    STTSearchField(text: $projectFilterQuery, placeholder: "Search openable projects…", width: 280)
+                    Spacer()
+                    STTButton(
+                        title: "Fetch & Refresh",
+                        symbol: "arrow.clockwise",
+                        kind: .ghost,
+                        loading: loadingOpenableProjects
+                    ) {
+                        Task { await loadOpenableProjects() }
+                    }
+                }
+
+                Divider().background(STT.border)
+
+                // Projects List
+                if loadingOpenableProjects && availableProjects.isEmpty {
+                    VStack(spacing: 8) {
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                        Text("Fetching openable projects on server…")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc500)
+                        Spacer()
+                    }
+                    .frame(height: 220)
+                } else if filteredOpenableProjects.isEmpty {
+                    VStack(spacing: 6) {
+                        Spacer()
+                        Image(systemName: "folder.badge.questionmark")
+                            .font(.system(size: 28))
+                            .foregroundStyle(STT.zinc600)
+                        Text("No matching projects found")
+                            .font(STT.monoSm)
+                            .foregroundStyle(STT.zinc400)
+                        Spacer()
+                    }
+                    .frame(height: 180)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(filteredOpenableProjects) { item in
+                                let isCurrent = (item.id == project.id || item.path == project.path)
+                                Button {
+                                    switchProject(to: item)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        StackBadge(stack: item.stack)
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(item.name)
+                                                    .font(.system(size: 13, weight: isCurrent ? .bold : .semibold, design: .monospaced))
+                                                    .foregroundStyle(isCurrent ? STT.cyan : STT.zinc100)
+
+                                                StatusDot(status: item.status)
+
+                                                if let branch = item.branch, !branch.isEmpty {
+                                                    HStack(spacing: 3) {
+                                                        Image(systemName: "arrow.triangle.branch")
+                                                            .font(.system(size: 9))
+                                                        Text(branch)
+                                                            .font(.system(size: 10, design: .monospaced))
+                                                    }
+                                                    .foregroundStyle(STT.zinc400)
+                                                }
+                                            }
+
+                                            Text(item.path)
+                                                .font(STT.monoXs)
+                                                .foregroundStyle(STT.zinc500)
+                                                .lineLimit(1)
+                                        }
+
+                                        Spacer()
+
+                                        if let mem = item.memory, mem > 0 {
+                                            Badge(text: "\(mem) MB", kind: .success)
+                                        }
+
+                                        if isCurrent {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(STT.cyan)
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(isCurrent ? STT.zinc800 : STT.zinc900.opacity(0.6))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(isCurrent ? STT.cyan.opacity(0.4) : STT.border, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .frame(maxHeight: 340)
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func loadOpenableProjects() async {
+        loadingOpenableProjects = true
+        defer { loadingOpenableProjects = false }
+        do {
+            let result = try await app.session.browseProjects(root: app.projectsRoot, path: "")
+            var list = result.entries.filter { $0.kind == "project" }
+
+            let pm2 = (try? await app.session.fetchPM2()) ?? []
+            let docker = (try? await app.session.fetchDocker()) ?? []
+
+            // Add PM2 processes that have a cwd outside browseProjects or custom projects
+            for p in pm2 {
+                let pPath = p.cwd.isEmpty ? "\(app.projectsRoot)/\(p.name)" : p.cwd
+                if !list.contains(where: { $0.path == pPath || $0.name == p.name }) {
+                    list.append(ProjectEntry(
+                        id: p.name,
+                        name: p.name,
+                        kind: "project",
+                        type: "pm2",
+                        path: pPath,
+                        relativePath: p.name,
+                        branch: p.branch.isEmpty ? nil : p.branch,
+                        remote: nil,
+                        status: p.status,
+                        childCount: 0,
+                        stack: "node",
+                        pm2Target: p.name
+                    ))
+                }
+            }
+
+            for i in list.indices {
+                list[i].applyRuntime(pm2: pm2, docker: docker)
+            }
+
+            if !list.contains(where: { $0.id == project.id || $0.path == project.path }) {
+                list.append(project)
+            }
+
+            availableProjects = list.sorted { $0.name.lowercased() < $1.name.lowercased() }
+        } catch {
+            if availableProjects.isEmpty {
+                availableProjects = [project]
+            }
+        }
+    }
+
+    private func switchProject(to newProject: ProjectEntry) {
+        guard newProject.id != project.id || newProject.path != project.path else {
+            showProjectSwitcher = false
+            return
+        }
+        showProjectSwitcher = false
+
+        // Update project instance
+        self.project = newProject
+        onSelectProject?(newProject)
+
+        // Reset project-specific caches
+        envText = ""
+        envSaved = ""
+        envError = nil
+        files = []
+        fileError = nil
+        editing = nil
+        projectScripts = []
+        shellScripts = []
+        gitCommits = []
+        healthResult = nil
+        logs.clear()
+
+        // Reload data for the new project while PRESERVING the current active tab
+        Task {
+            await bootstrap()
+            if tab == .env {
+                await loadEnv()
+            } else if tab == .files {
+                await loadFiles()
+            } else if tab == .logs {
+                startLogs()
             }
         }
     }
