@@ -301,6 +301,9 @@ struct SidebarView: View {
     private func navRow(_ page: Page) -> some View {
         let active = app.page == page
         return Button {
+            if page != app.page {
+                app.projectReturnPage = nil
+            }
             app.page = page
         } label: {
             HStack(spacing: 10) {

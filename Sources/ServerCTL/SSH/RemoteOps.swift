@@ -5497,6 +5497,11 @@ PY
     func fetchActiveUserSessions() async throws -> [ActiveUserSession] {
         let script = #"""
         set +e
+        if [ -f /usr/share/zoneinfo/Asia/Kolkata ]; then
+            export TZ="Asia/Kolkata"
+        else
+            export TZ="IST-05:30"
+        fi
         export PROCPS_USERLEN=64
         export PROCPS_FROMLEN=64
 
@@ -5589,6 +5594,18 @@ PY
                     is_curr="1"
                 fi
 
+                # Extract accurate login time in IST
+                if [ -n "$p" ]; then
+                    ps_time=$(ps -p "$p" -o lstart= 2>/dev/null | awk '{if(NF>=5) printf "%s %s %s IST", $3, $2, substr($4,1,5)}')
+                    if [ -n "$ps_time" ]; then
+                        l="$ps_time"
+                    fi
+                fi
+                case "$l" in
+                    *IST*) ;;
+                    *) l="$l IST" ;;
+                esac
+
                 echo "$u|$t|$f|$l|$idl|$p|$cmd|$is_curr|$sid"
             done
         else
@@ -5619,6 +5636,17 @@ PY
                 if [ -n "$p" ] && [ "$p" = "$MY_SSHD_PID" -o "$p" = "$MY_SSHD_PARENT" ]; then
                     is_curr="1"
                 fi
+
+                if [ -n "$p" ]; then
+                    ps_time=$(ps -p "$p" -o lstart= 2>/dev/null | awk '{if(NF>=5) printf "%s %s %s IST", $3, $2, substr($4,1,5)}')
+                    if [ -n "$ps_time" ]; then
+                        l="$ps_time"
+                    fi
+                fi
+                case "$l" in
+                    *IST*) ;;
+                    *) l="$l IST" ;;
+                esac
 
                 echo "$u|$t|$f|$l|$idl|$p|$cmd|$is_curr|$sid"
             done
@@ -5660,7 +5688,14 @@ PY
     }
 
     func fetchLoginAuditHistory(limit: Int = 30) async throws -> [LoginAuditEntry] {
-        let script = "last -n \(limit) 2>/dev/null || true"
+        let script = #"""
+        if [ -f /usr/share/zoneinfo/Asia/Kolkata ]; then
+            export TZ="Asia/Kolkata"
+        else
+            export TZ="IST-05:30"
+        fi
+        last -n \#(limit) 2>/dev/null || true
+        """#
         let raw = try await exec(script, timeout: 8)
         let lines = raw.components(separatedBy: "\n").filter {
             let t = $0.trimmingCharacters(in: .whitespaces)
@@ -5681,7 +5716,8 @@ PY
 
             if user.lowercased() == "reboot" {
                 fromHost = "kernel"
-                loginTime = parts.dropFirst(2).prefix(4).joined(separator: " ")
+                let rawTime = parts.dropFirst(2).prefix(4).joined(separator: " ")
+                loginTime = rawTime.contains("IST") ? rawTime : "\(rawTime) IST"
                 logoutTime = line.lowercased().contains("still running") ? "still running" : "reboot"
                 duration = ""
             } else {
@@ -5689,15 +5725,19 @@ PY
                 let remaining = line.lowercased()
                 if remaining.contains("still logged in") {
                     logoutTime = "still logged in"
-                    loginTime = parts.dropFirst(fromHost == "local" ? 2 : 3).prefix(4).joined(separator: " ")
+                    let rawTime = parts.dropFirst(fromHost == "local" ? 2 : 3).prefix(4).joined(separator: " ")
+                    loginTime = rawTime.contains("IST") ? rawTime : "\(rawTime) IST"
                     duration = "Active"
                 } else if let dashIdx = parts.firstIndex(of: "-") {
                     let beforeDash = parts.prefix(upTo: dashIdx)
-                    loginTime = beforeDash.suffix(4).joined(separator: " ")
-                    logoutTime = parts.count > dashIdx + 1 ? parts[dashIdx + 1] : "logged out"
+                    let rawTime = beforeDash.suffix(4).joined(separator: " ")
+                    loginTime = rawTime.contains("IST") ? rawTime : "\(rawTime) IST"
+                    let rawLogout = parts.count > dashIdx + 1 ? parts[dashIdx + 1] : "logged out"
+                    logoutTime = (rawLogout.contains(":") && !rawLogout.contains("IST")) ? "\(rawLogout) IST" : rawLogout
                     duration = parts.last?.hasPrefix("(") == true ? parts.last ?? "" : ""
                 } else {
-                    loginTime = parts.dropFirst(2).prefix(4).joined(separator: " ")
+                    let rawTime = parts.dropFirst(2).prefix(4).joined(separator: " ")
+                    loginTime = rawTime.contains("IST") ? rawTime : "\(rawTime) IST"
                     logoutTime = "closed"
                     duration = ""
                 }
@@ -5718,8 +5758,13 @@ PY
     func fetchFailedLogins(limit: Int = 20) async throws -> [FailedLoginEntry] {
         let script = #"""
         set +e
+        if [ -f /usr/share/zoneinfo/Asia/Kolkata ]; then
+            export TZ="Asia/Kolkata"
+        else
+            export TZ="IST-05:30"
+        fi
         if command -v lastb >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-            sudo -n lastb -n \#(limit) 2>/dev/null | head -n \#(limit)
+            sudo -n TZ="$TZ" lastb -n \#(limit) 2>/dev/null | head -n \#(limit)
         elif [ -r /var/log/auth.log ]; then
             grep -E 'Failed password|authentication failure' /var/log/auth.log 2>/dev/null | tail -n \#(limit)
         elif [ -r /var/log/secure ]; then
@@ -5741,11 +5786,12 @@ PY
             guard !parts.isEmpty else { continue }
             let user = parts[0]
             let source = parts.count > 2 ? parts[2] : "unknown"
-            let time = parts.count > 5 ? parts.suffix(parts.count - 3).prefix(4).joined(separator: " ") : ""
+            let rawTime = parts.count > 5 ? parts.suffix(parts.count - 3).prefix(4).joined(separator: " ") : ""
+            let istTime = rawTime.isEmpty ? "Recent" : (rawTime.contains("IST") ? rawTime : "\(rawTime) IST")
             results.append(FailedLoginEntry(
                 user: user,
                 source: source,
-                timestamp: time.isEmpty ? "Recent" : time,
+                timestamp: istTime,
                 message: line
             ))
         }

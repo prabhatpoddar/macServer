@@ -56,6 +56,29 @@ struct SavedServer: Codable, Identifiable, Equatable, Hashable {
         return parts.joined(separator: " · ")
     }
 
+    var sshCommand: String {
+        let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        var h = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        var finalUser = u.isEmpty ? "user" : u
+        if h.contains("@") {
+            let parts = h.split(separator: "@", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                if u.isEmpty { finalUser = parts[0] }
+                h = parts[1]
+            }
+        }
+        let targetHost = h.isEmpty ? "host" : h
+        let p = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let portFlag = (!p.isEmpty && p != "22") ? "-p \(p) " : ""
+        let target = "\(finalUser)@\(targetHost)"
+        if authMethod == .pemKey, let kp = keyPath, !kp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let key = kp.trimmingCharacters(in: .whitespacesAndNewlines)
+            let formattedKey = key.contains(" ") ? "\"\(key)\"" : key
+            return "ssh -i \(formattedKey) \(portFlag)\(target)"
+        }
+        return "ssh \(portFlag)\(target)"
+    }
+
     // hasPassword check removed from view computed property to avoid repeated Keychain security prompts
     var initials: String {
         let parts = username.split { !$0.isLetter && !$0.isNumber }.map(String.init)

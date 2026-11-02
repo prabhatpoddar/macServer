@@ -784,7 +784,7 @@ struct PM2View: View {
                 pm2Target: p.name
             )
             await MainActor.run {
-                app.openProject(id: entry.id, entry: entry)
+                app.openProject(id: entry.id, entry: entry, returnPage: .pm2)
             }
         }
     }
@@ -2583,7 +2583,7 @@ struct DockerView: View {
                 dockerName: c.name
             )
             await MainActor.run {
-                app.openProject(id: entry.id, entry: entry)
+                app.openProject(id: entry.id, entry: entry, returnPage: .docker)
             }
         }
     }

@@ -103,9 +103,27 @@ struct SessionsView: View {
                         Capsule()
                             .stroke((app.activeSessions.isEmpty ? STT.zinc600 : STT.emerald).opacity(0.3), lineWidth: 1)
                     )
+
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 8))
+                        Text("IST")
+                            .font(STT.monoXs)
+                            .fontWeight(.bold)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(STT.cyan.opacity(0.14))
+                    .foregroundStyle(STT.cyan)
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(STT.cyan.opacity(0.3), lineWidth: 1)
+                    )
+                    .help("All session & login timestamps are displayed in Indian Standard Time (IST, UTC+5:30)")
                 }
 
-                Text("Audit live SSH logins, terminal sessions, activity tracking & authentication history")
+                Text("Audit live SSH logins, terminal sessions, activity tracking & authentication history (IST)")
                     .font(STT.monoXs)
                     .foregroundStyle(STT.zinc500)
             }

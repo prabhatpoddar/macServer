@@ -7,6 +7,8 @@ struct ConnectView: View {
     @Environment(\.openWindow) private var openWindow
     @FocusState private var focused: Field?
     @State private var isDraggingKey: Bool = false
+    @State private var copiedSsh: Bool = false
+    @State private var copiedResetTask: Task<Void, Never>? = nil
 
     enum Field { case name, host, port, user, password, sudoPassword, keyPath }
 
@@ -123,25 +125,81 @@ struct ConnectView: View {
         .background(STT.zinc900.opacity(0.45))
     }
 
-    private var sshCommandPreview: String {
-        let u = app.username.isEmpty ? "user" : app.username
-        let h = app.host.isEmpty ? "host" : app.host
-        let p = app.port.isEmpty ? "PORT" : app.port
-        if app.authMethod == .pemKey {
-            let keyName = app.keyPath.isEmpty ? "key.pem" : URL(fileURLWithPath: app.keyPath).lastPathComponent
-            return "ssh -i \(keyName) -p \(p) \(u)@\(h)"
+    private var cleanSshCommand: String {
+        let u = app.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        var h = app.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        var finalUser = u.isEmpty ? "user" : u
+        if h.contains("@") {
+            let parts = h.split(separator: "@", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                if u.isEmpty { finalUser = parts[0] }
+                h = parts[1]
+            }
         }
-        return "ssh -p \(p) \(u)@\(h)"
+        let targetHost = h.isEmpty ? "host" : h
+        let p = app.port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let portFlag = (!p.isEmpty && p != "22") ? "-p \(p) " : ""
+        let target = "\(finalUser)@\(targetHost)"
+        if app.authMethod == .pemKey && !app.keyPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let key = app.keyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let formattedKey = key.contains(" ") ? "\"\(key)\"" : key
+            return "ssh -i \(formattedKey) \(portFlag)\(target)"
+        }
+        return "ssh \(portFlag)\(target)"
+    }
+
+    private func copySshCommand(_ cmd: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copiedSsh = true
+        }
+        copiedResetTask?.cancel()
+        copiedResetTask = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    copiedSsh = false
+                }
+            }
+        }
+        app.showToast("Copied: \(cmd)")
     }
 
     private var formColumn: some View {
         VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("SSH connect").font(.system(size: 15, weight: .semibold)).foregroundStyle(STT.zinc100)
-                Text(sshCommandPreview)
-                    .font(STT.monoXs)
-                    .foregroundStyle(STT.zinc500)
-                    .lineLimit(1)
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("SSH connect").font(.system(size: 15, weight: .semibold)).foregroundStyle(STT.zinc100)
+                    Text(cleanSshCommand)
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button {
+                    copySshCommand(cleanSshCommand)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: copiedSsh ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(copiedSsh ? "Copied!" : "Copy SSH")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(copiedSsh ? STT.emerald.opacity(0.18) : STT.zinc800)
+                    .foregroundStyle(copiedSsh ? STT.emerald : STT.zinc200)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(copiedSsh ? STT.emerald.opacity(0.4) : STT.zinc700, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Copy '\(cleanSshCommand)' to clipboard")
             }
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -487,6 +545,15 @@ struct ConnectView: View {
             }
             Spacer(minLength: 0)
             Button {
+                copySshCommand(server.sshCommand)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.zinc400)
+            }
+            .buttonStyle(.plain)
+            .help("Copy SSH Command: \(server.sshCommand)")
+            Button {
                 openWindow(value: server.id)
             } label: {
                 Image(systemName: "square.on.square")
@@ -527,6 +594,7 @@ struct ConnectView: View {
         .onTapGesture { app.apply(server: server) }
         .contextMenu {
             Button("Fill details") { app.apply(server: server) }
+            Button("Copy SSH Command") { copySshCommand(server.sshCommand) }
             Button("Connect") { Task { await app.connect(to: server) } }
             Button("Connect in New Window") { openWindow(value: server.id) }
             Divider()

@@ -140,7 +140,7 @@ struct ProjectDetailView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
-            .help("Back to projects list")
+            .help(app.projectReturnPage != nil ? "Back to \(app.projectReturnPage!.title)" : "Back to projects list")
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {

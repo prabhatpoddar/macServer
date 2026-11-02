@@ -1440,11 +1440,11 @@ struct DashboardView: View {
                 .padding(.vertical, 10)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    app.openProject(id: p.id)
+                    app.openProject(id: p.id, returnPage: .dashboard)
                 }
                 .contextMenu {
                     Button("Open Project Details") {
-                        app.openProject(id: p.id)
+                        app.openProject(id: p.id, returnPage: .dashboard)
                     }
                     if p.needsPm2 || p.type == "pm2" {
                         Button("Restart PM2 Process") {

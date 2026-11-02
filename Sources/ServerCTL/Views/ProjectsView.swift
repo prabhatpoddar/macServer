@@ -99,6 +99,10 @@ struct ProjectsView: View {
                     onBack: {
                         self.selected = nil
                         openInTerminal = false
+                        if let ret = app.projectReturnPage {
+                            app.projectReturnPage = nil
+                            app.page = ret
+                        }
                     },
                     onRun: { title, name, command, target in
                         let kind: ProjectJob.Kind
@@ -685,7 +689,13 @@ struct ProjectsView: View {
         defer { busy = nil }
         do {
             try await app.session.deleteProject(path: entry.path, id: entry.id, projectsRoot: app.projectsRoot)
-            if selected?.id == entry.id { selected = nil }
+            if selected?.id == entry.id {
+                selected = nil
+                if let ret = app.projectReturnPage {
+                    app.projectReturnPage = nil
+                    app.page = ret
+                }
+            }
             app.log("delete project", project: entry.name)
             app.showToast("Deleted \(entry.name)")
             await load()
