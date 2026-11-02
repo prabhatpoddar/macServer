@@ -5,28 +5,93 @@ import Combine
 struct RealTerminalView: NSViewRepresentable {
     @ObservedObject var terminalController: PTYTerminalController
     var fontSize: Double = 13.0
-    var onInput: ((String) -> Void)?
+    var onCommandSubmitted: ((String) -> Void)?
 
     class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var parent: RealTerminalView
         weak var webView: WKWebView?
+        var isReady = false
+        var pendingData: [Data] = []
+        private var commandAccumulator = ""
 
         init(_ parent: RealTerminalView) {
             self.parent = parent
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            if message.name == "terminalInput", let dataString = message.body as? String {
-                parent.terminalController.sendText(dataString)
-                parent.onInput?(dataString)
-            } else if message.name == "terminalResize", let dict = message.body as? [String: Any],
-                      let cols = dict["cols"] as? Int, let rows = dict["rows"] as? Int {
-                parent.terminalController.resize(cols: cols, rows: rows)
+            switch message.name {
+            case "terminalInput":
+                if let dataString = message.body as? String {
+                    parent.terminalController.sendText(dataString)
+                    trackCommands(from: dataString)
+                }
+            case "terminalResize":
+                if let dict = message.body as? [String: Any],
+                   let cols = dict["cols"] as? Int, let rows = dict["rows"] as? Int {
+                    parent.terminalController.resize(cols: cols, rows: rows)
+                }
+            case "terminalReady":
+                isReady = true
+                if let dict = message.body as? [String: Any],
+                   let cols = dict["cols"] as? Int, let rows = dict["rows"] as? Int {
+                    parent.terminalController.resize(cols: cols, rows: rows)
+                }
+                flushPendingData()
+            case "terminalCopy":
+                if let text = message.body as? String, !text.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+            default:
+                break
             }
         }
 
+        private func trackCommands(from input: String) {
+            for char in input {
+                if char == "\r" || char == "\n" {
+                    let cmd = commandAccumulator.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cmd.isEmpty {
+                        parent.onCommandSubmitted?(cmd)
+                    }
+                    commandAccumulator = ""
+                } else if char == "\u{7f}" || char == "\u{08}" { // Backspace
+                    if !commandAccumulator.isEmpty {
+                        commandAccumulator.removeLast()
+                    }
+                } else if char == "\u{03}" || char == "\u{15}" { // Ctrl+C, Ctrl+U
+                    commandAccumulator = ""
+                } else if !char.isNewline && (char.isASCII || !char.isWhitespace) {
+                    commandAccumulator.append(char)
+                }
+            }
+        }
+
+        func writeData(_ data: Data) {
+            guard isReady, let webView = webView else {
+                pendingData.append(data)
+                return
+            }
+            let base64 = data.base64EncodedString()
+            let js = "if (window.termWriteBase64) window.termWriteBase64('\(base64)');"
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+
+        func flushPendingData() {
+            guard isReady, let webView = webView else { return }
+            for data in pendingData {
+                let base64 = data.base64EncodedString()
+                let js = "if (window.termWriteBase64) window.termWriteBase64('\(base64)');"
+                webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+            pendingData.removeAll()
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            let js = "if (window.updateFontSize) window.updateFontSize(\(parent.fontSize));"
+            let js = """
+            if (window.updateFontSize) window.updateFontSize(\(parent.fontSize));
+            if (window.fitTerminal) window.fitTerminal();
+            """
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
     }
@@ -41,19 +106,19 @@ struct RealTerminalView: NSViewRepresentable {
 
         userContentController.add(context.coordinator, name: "terminalInput")
         userContentController.add(context.coordinator, name: "terminalResize")
+        userContentController.add(context.coordinator, name: "terminalReady")
+        userContentController.add(context.coordinator, name: "terminalCopy")
         config.userContentController = userContentController
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
-        webView.setValue(false, forKey: "drawsBackground") // Transparent background for glassmorphism
+        webView.setValue(false, forKey: "drawsBackground") // Transparent background
         context.coordinator.webView = webView
 
-        // Wire raw PTY data callback from Swift controller directly to JS termWriteBase64
-        terminalController.onRawData = { [weak webView] data in
-            let base64 = data.base64EncodedString()
+        // Wire raw PTY data callback from Swift controller to coordinator
+        terminalController.onRawData = { [weak coordinator = context.coordinator] data in
             DispatchQueue.main.async {
-                let js = "if (window.termWriteBase64) window.termWriteBase64('\(base64)');"
-                webView?.evaluateJavaScript(js, completionHandler: nil)
+                coordinator?.writeData(data)
             }
         }
 
@@ -65,7 +130,18 @@ struct RealTerminalView: NSViewRepresentable {
 
     func updateNSView(_ nsView: WKWebView, context: Context) {
         context.coordinator.parent = self
-        let js = "if (window.updateFontSize) window.updateFontSize(\(fontSize));"
+        context.coordinator.webView = nsView
+
+        terminalController.onRawData = { [weak coordinator = context.coordinator] data in
+            DispatchQueue.main.async {
+                coordinator?.writeData(data)
+            }
+        }
+
+        let js = """
+        if (window.updateFontSize) window.updateFontSize(\(fontSize));
+        if (window.fitTerminal) window.fitTerminal();
+        """
         nsView.evaluateJavaScript(js, completionHandler: nil)
     }
 }
@@ -97,6 +173,7 @@ struct TerminalHTMLProvider {
         <html>
         <head>
             <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
             <style>
                 html, body {
                     margin: 0;
@@ -110,7 +187,13 @@ struct TerminalHTMLProvider {
                 #terminal-container {
                     width: 100%;
                     height: 100%;
-                    padding: 4px;
+                    margin: 0;
+                    padding: 0;
+                    box-sizing: border-box;
+                    overflow: hidden;
+                }
+                .xterm {
+                    padding: 4px 8px;
                     box-sizing: border-box;
                 }
                 \(cssContent)
@@ -121,18 +204,67 @@ struct TerminalHTMLProvider {
             <div id="terminal-container"></div>
             <script>
                 (function() {
+                    let term = null;
+                    let fitAddon = null;
+                    let lastCols = 0;
+                    let lastRows = 0;
+                    const queue = [];
+
+                    window.termWriteBase64 = function(b64Data) {
+                        if (!term) {
+                            queue.push(b64Data);
+                            return;
+                        }
+                        try {
+                            const raw = atob(b64Data);
+                            const bytes = new Uint8Array(raw.length);
+                            for (let i = 0; i < raw.length; i++) {
+                                bytes[i] = raw.charCodeAt(i);
+                            }
+                            term.write(bytes);
+                        } catch(e) {
+                            console.error('termWrite error:', e);
+                        }
+                    };
+
+                    function fitTerminal() {
+                        if (!term || !fitAddon) return;
+                        try {
+                            fitAddon.fit();
+                            const cols = term.cols;
+                            const rows = term.rows;
+                            if (cols && rows && (cols !== lastCols || rows !== lastRows)) {
+                                lastCols = cols;
+                                lastRows = rows;
+                                if (window.webkit && window.webkit.messageHandlers.terminalResize) {
+                                    window.webkit.messageHandlers.terminalResize.postMessage({ cols: cols, rows: rows });
+                                }
+                            }
+                        } catch(e) {
+                            console.warn('fitTerminal failed:', e);
+                        }
+                    }
+                    window.fitTerminal = fitTerminal;
+
+                    window.updateFontSize = function(size) {
+                        if (!term) return;
+                        term.options.fontSize = size;
+                        fitTerminal();
+                    };
+
                     function initTerminal() {
                         if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') {
                             setTimeout(initTerminal, 30);
                             return;
                         }
 
-                        const term = new Terminal({
+                        term = new Terminal({
                             cursorBlink: true,
                             cursorStyle: 'block',
                             fontFamily: 'Menlo, Monaco, "SF Mono", "Courier New", monospace',
                             fontSize: \(fontSize),
-                            lineHeight: 1.2,
+                            lineHeight: 1.22,
+                            letterSpacing: 0,
                             theme: {
                                 background: '#0a0a0c',
                                 foreground: '#e4e4e7',
@@ -157,49 +289,76 @@ struct TerminalHTMLProvider {
                             },
                             allowProposedApi: true,
                             scrollback: 10000,
-                            convertEol: true
+                            convertEol: false
                         });
 
-                        const fitAddon = new FitAddon.FitAddon();
+                        fitAddon = new FitAddon.FitAddon();
                         term.loadAddon(fitAddon);
-                        term.open(document.getElementById('terminal-container'));
+                        const container = document.getElementById('terminal-container');
+                        term.open(container);
 
-                        function fitWindow() {
-                            try {
-                                fitAddon.fit();
-                                if (window.webkit && window.webkit.messageHandlers.terminalResize) {
-                                    window.webkit.messageHandlers.terminalResize.postMessage({ cols: term.cols, rows: term.rows });
-                                }
-                            } catch(e) {}
+                        // Attach ResizeObserver to container to react immediately to layout changes
+                        if (window.ResizeObserver) {
+                            const ro = new ResizeObserver(() => {
+                                requestAnimationFrame(fitTerminal);
+                            });
+                            ro.observe(container);
                         }
 
-                        setTimeout(fitWindow, 50);
+                        window.addEventListener('resize', () => {
+                            requestAnimationFrame(fitTerminal);
+                        });
 
-                        window.addEventListener('resize', fitWindow);
+                        // Copy selected text automatically or on selection
+                        term.onSelectionChange(() => {
+                            if (term.hasSelection()) {
+                                const selected = term.getSelection();
+                                if (selected && window.webkit && window.webkit.messageHandlers.terminalCopy) {
+                                    window.webkit.messageHandlers.terminalCopy.postMessage(selected);
+                                }
+                            }
+                        });
 
+                        // Paste listener
+                        window.addEventListener('paste', e => {
+                            e.preventDefault();
+                            const text = (e.clipboardData || window.clipboardData).getData('text');
+                            if (text && window.webkit && window.webkit.messageHandlers.terminalInput) {
+                                window.webkit.messageHandlers.terminalInput.postMessage(text);
+                            }
+                        });
+
+                        // Keystroke forwarding
                         term.onData(data => {
                             if (window.webkit && window.webkit.messageHandlers.terminalInput) {
                                 window.webkit.messageHandlers.terminalInput.postMessage(data);
                             }
                         });
 
-                        window.termWriteBase64 = function(b64Data) {
-                            try {
-                                const raw = atob(b64Data);
-                                const bytes = new Uint8Array(raw.length);
-                                for (let i = 0; i < raw.length; i++) {
-                                    bytes[i] = raw.charCodeAt(i);
-                                }
-                                term.write(bytes);
-                            } catch(e) {
-                                console.error('Write error', e);
-                            }
-                        };
+                        // Accurate font metric handling
+                        if (document.fonts) {
+                            document.fonts.ready.then(() => {
+                                fitTerminal();
+                            });
+                        }
 
-                        window.updateFontSize = function(size) {
-                            term.options.fontSize = size;
-                            fitWindow();
-                        };
+                        // Staggered initialization fits
+                        fitTerminal();
+                        setTimeout(fitTerminal, 40);
+                        setTimeout(fitTerminal, 120);
+                        setTimeout(fitTerminal, 250);
+                        setTimeout(fitTerminal, 500);
+
+                        // Signal to Swift that terminal is ready
+                        if (window.webkit && window.webkit.messageHandlers.terminalReady) {
+                            window.webkit.messageHandlers.terminalReady.postMessage({ cols: term.cols, rows: term.rows });
+                        }
+
+                        // Flush buffered data
+                        while (queue.length > 0) {
+                            const b64 = queue.shift();
+                            window.termWriteBase64(b64);
+                        }
                     }
 
                     if (document.readyState === 'complete' || document.readyState === 'interactive') {
@@ -215,15 +374,24 @@ struct TerminalHTMLProvider {
     }
 
     private static func loadResourceFile(name: String, ext: String) -> String? {
-        // Check relative project Resources path
         let fm = FileManager.default
         let currentDir = fm.currentDirectoryPath
-        let possiblePaths = [
+        var possiblePaths: [String] = [
             "\(currentDir)/Resources/terminal/\(name).\(ext)",
-            "\(currentDir)/Resources/\(name).\(ext)",
-            Bundle.main.path(forResource: name, ofType: ext, inDirectory: "terminal") ?? "",
-            Bundle.main.path(forResource: name, ofType: ext) ?? ""
+            "\(currentDir)/Resources/\(name).\(ext)"
         ]
+
+        if let resURL = Bundle.main.resourceURL {
+            possiblePaths.append(resURL.appendingPathComponent("terminal/\(name).\(ext)").path)
+            possiblePaths.append(resURL.appendingPathComponent("\(name).\(ext)").path)
+        }
+        if let path = Bundle.main.path(forResource: name, ofType: ext, inDirectory: "terminal") {
+            possiblePaths.append(path)
+        }
+        if let path = Bundle.main.path(forResource: name, ofType: ext) {
+            possiblePaths.append(path)
+        }
+
         for path in possiblePaths where !path.isEmpty {
             if let content = try? String(contentsOfFile: path, encoding: .utf8), !content.isEmpty {
                 return content

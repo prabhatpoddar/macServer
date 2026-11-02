@@ -555,18 +555,7 @@ struct TerminalScreen: View {
             .background(STT.zinc950)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-            if let tab = activeTab {
-                RealTerminalView(
-                    terminalController: tab.terminal,
-                    fontSize: app.terminalFontSize,
-                    onInput: { inputStr in
-                        if !inputStr.isEmpty {
-                            CommandHistoryStore.push(inputStr.trimmingCharacters(in: .whitespacesAndNewlines), onto: &tab.history, key: historyKey)
-                        }
-                    }
-                )
-                .background(Color(red: 10 / 255, green: 10 / 255, blue: 12 / 255))
-            } else {
+            if tabs.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text("Initializing terminal session…")
@@ -574,6 +563,22 @@ struct TerminalScreen: View {
                         .foregroundStyle(STT.zinc400)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(red: 10 / 255, green: 10 / 255, blue: 12 / 255))
+            } else {
+                ZStack {
+                    ForEach(tabs) { tab in
+                        RealTerminalView(
+                            terminalController: tab.terminal,
+                            fontSize: app.terminalFontSize,
+                            onCommandSubmitted: { cmd in
+                                CommandHistoryStore.push(cmd, onto: &tab.history, key: historyKey)
+                            }
+                        )
+                        .opacity(tab.id == activeTabId ? 1 : 0)
+                        .allowsHitTesting(tab.id == activeTabId)
+                        .zIndex(tab.id == activeTabId ? 1 : 0)
+                    }
+                }
                 .background(Color(red: 10 / 255, green: 10 / 255, blue: 12 / 255))
             }
         }

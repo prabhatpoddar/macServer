@@ -10,15 +10,23 @@ final class PTYTerminalController: NSObject, ObservableObject {
     var onRawData: ((Data) -> Void)?
     var onTerminated: (() -> Void)?
 
+    var currentCols: Int = 100
+    var currentRows: Int = 30
+
     private var process: Process?
     private var masterFd: Int32 = -1
     private var readSource: (any DispatchSourceRead)?
     private let maxChars = 50_000
     private let readQueue = DispatchQueue(label: "com.spacetotech.pty.read", qos: .userInitiated)
 
-    func start(arguments: [String], sudoPassword: String? = nil, initialCols: Int = 80, initialRows: Int = 24) {
+    func start(arguments: [String], sudoPassword: String? = nil, initialCols: Int? = nil, initialRows: Int? = nil) {
         stop()
         error = nil
+        let cols = initialCols ?? currentCols
+        let rows = initialRows ?? currentRows
+        currentCols = cols
+        currentRows = rows
+
         if output.isEmpty {
             output = "Connecting interactive shell…\r\n"
         } else {
@@ -27,7 +35,7 @@ final class PTYTerminalController: NSObject, ObservableObject {
 
         var mFd: Int32 = -1
         var sFd: Int32 = -1
-        var ws = winsize(ws_row: UInt16(initialRows), ws_col: UInt16(initialCols), ws_xpixel: 0, ws_ypixel: 0)
+        var ws = winsize(ws_row: UInt16(rows), ws_col: UInt16(cols), ws_xpixel: 0, ws_ypixel: 0)
         if openpty(&mFd, &sFd, nil, nil, &ws) != 0 {
             error = "Failed to create pseudo-terminal"
             connected = false
@@ -48,6 +56,9 @@ final class PTYTerminalController: NSObject, ObservableObject {
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
+        // Ensure static terminal size variables in parent env do not override the PTY
+        env.removeValue(forKey: "COLUMNS")
+        env.removeValue(forKey: "LINES")
         proc.environment = env
         proc.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async {
@@ -63,6 +74,19 @@ final class PTYTerminalController: NSObject, ObservableObject {
             connected = true
             startReader()
 
+            // Ensure window size is synced to process right after spawn
+            if proc.processIdentifier > 0 {
+                kill(proc.processIdentifier, SIGWINCH)
+            }
+
+            // Delayed SIGWINCH ensures SSH channel receives window-change after PTY setup
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self = self, let pid = self.process?.processIdentifier, pid > 0, self.masterFd >= 0 else { return }
+                var currentWs = winsize(ws_row: UInt16(self.currentRows), ws_col: UInt16(self.currentCols), ws_xpixel: 0, ws_ypixel: 0)
+                _ = ioctl(self.masterFd, TIOCSWINSZ, &currentWs)
+                kill(pid, SIGWINCH)
+            }
+
             if let sudoPassword, !sudoPassword.isEmpty {
                 DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     _ = self?.sendText(sudoPassword + "\n")
@@ -76,9 +100,15 @@ final class PTYTerminalController: NSObject, ObservableObject {
     }
 
     func resize(cols: Int, rows: Int) {
-        guard masterFd >= 0, cols > 0, rows > 0 else { return }
+        guard cols > 0, rows > 0 else { return }
+        currentCols = cols
+        currentRows = rows
+        guard masterFd >= 0 else { return }
         var ws = winsize(ws_row: UInt16(rows), ws_col: UInt16(cols), ws_xpixel: 0, ws_ypixel: 0)
         _ = ioctl(masterFd, TIOCSWINSZ, &ws)
+        if let pid = process?.processIdentifier, pid > 0 {
+            kill(pid, SIGWINCH)
+        }
     }
 
     @discardableResult
