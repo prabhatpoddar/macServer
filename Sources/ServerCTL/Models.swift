@@ -153,13 +153,20 @@ struct DockerContainer: Identifiable, Hashable {
         return true
     }
 
+    var isValkey: Bool {
+        let hay = "\(name) \(image)".lowercased()
+        guard hay.contains("valkey") || hay.contains("redis") else { return false }
+        if hay.contains("commander") || hay.contains("insight") || hay.contains("exporter") { return false }
+        return true
+    }
+
     var isRestartingLoop: Bool {
         let st = status.lowercased()
         return st.contains("restarting") || (st.contains("exited") && !st.contains("exited (0)"))
     }
 
     var isUtility: Bool {
-        if isMongo { return true }
+        if isMongo || isValkey { return true }
         let lowerName = name.lowercased()
         let lowerImage = image.lowercased()
 
@@ -201,7 +208,8 @@ struct DockerContainer: Identifiable, Hashable {
     var utilityType: String {
         let hay = "\(name) \(image)".lowercased()
         if hay.contains("mongo") { return "MongoDB" }
-        if hay.contains("redis") || hay.contains("valkey") { return "Redis" }
+        if hay.contains("valkey") { return "Valkey" }
+        if hay.contains("redis") { return "Redis" }
         if hay.contains("postgres") { return "PostgreSQL" }
         if hay.contains("mysql") || hay.contains("mariadb") { return "MySQL" }
         if hay.contains("nginx") { return "Nginx" }
@@ -251,6 +259,114 @@ struct MongoInstance: Identifiable, Hashable {
     var username: String
     var password: String
     var authDB: String
+}
+
+struct ValkeyInstance: Identifiable, Hashable {
+    var id: String
+    var name: String
+    var image: String
+    var status: String
+    var ports: [String]
+    var password: String
+    var isDocker: Bool
+}
+
+struct ValkeyDBInfo: Identifiable, Hashable {
+    var id: Int { index }
+    var index: Int
+    var name: String
+    var keysCount: Int
+    var expiresCount: Int
+    var avgTTL: Int
+}
+
+struct ValkeyKeyItem: Identifiable, Hashable {
+    var id: String { key }
+    var key: String
+    var type: String
+    var ttl: Int64
+    var memoryUsage: Int64?
+    var length: Int?
+}
+
+struct ValkeyHashEntry: Identifiable, Hashable {
+    var id: String { field }
+    var field: String
+    var value: String
+}
+
+struct ValkeyListEntry: Identifiable, Hashable {
+    var id: Int { index }
+    var index: Int
+    var value: String
+}
+
+struct ValkeyZSetEntry: Identifiable, Hashable {
+    var id: String { member }
+    var score: Double
+    var member: String
+}
+
+struct ValkeyStreamEntry: Identifiable, Hashable {
+    var id: String
+    var fields: [ValkeyHashEntry]
+}
+
+struct ValkeyKeyDetail: Identifiable, Hashable {
+    var id: String { key }
+    var key: String
+    var type: String
+    var ttl: Int64
+    var memoryUsage: Int64?
+    var length: Int
+    var stringValue: String?
+    var hashFields: [ValkeyHashEntry]?
+    var listItems: [ValkeyListEntry]?
+    var setMembers: [String]?
+    var zsetMembers: [ValkeyZSetEntry]?
+    var streamEntries: [ValkeyStreamEntry]?
+    var rawOutput: String?
+}
+
+struct ValkeyInfoEntry: Identifiable, Hashable {
+    var id: String { key }
+    var key: String
+    var value: String
+}
+
+struct ValkeyServerInfo: Hashable {
+    var version: String = ""
+    var serverMode: String = ""
+    var os: String = ""
+    var uptimeDays: Int = 0
+    var connectedClients: Int = 0
+    var blockedClients: Int = 0
+    var usedMemoryHuman: String = ""
+    var peakMemoryHuman: String = ""
+    var memFragmentationRatio: String = ""
+    var totalCommands: Int64 = 0
+    var opsPerSec: Int = 0
+    var hitRatePercentage: Double? = nil
+    var totalKeys: Int = 0
+    var role: String = "master"
+    var connectedSlaves: Int = 0
+    var rawSections: [String: [ValkeyInfoEntry]] = [:]
+}
+
+struct ValkeyHistoryItem: Identifiable, Hashable {
+    let id: UUID
+    let command: String
+    let db: Int
+    let date: Date
+    let isError: Bool
+
+    init(command: String, db: Int, isError: Bool = false) {
+        self.id = UUID()
+        self.command = command
+        self.db = db
+        self.date = Date()
+        self.isError = isError
+    }
 }
 
 struct MongoDatabase: Identifiable, Hashable {

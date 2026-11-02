@@ -38,7 +38,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case dashboard, files, projects, pm2, benchmark, docker, mongo, nginx, terminal, sessions, settings
+    case dashboard, files, projects, pm2, benchmark, docker, mongo, valkey, nginx, terminal, sessions, settings
     var id: String { rawValue }
 
     var title: String {
@@ -50,6 +50,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .benchmark: return "Benchmark"
         case .docker: return "Docker"
         case .mongo: return "MongoDB"
+        case .valkey: return "Valkey / Redis"
         case .nginx: return "Nginx"
         case .terminal: return "Terminal"
         case .sessions: return "Sessions"
@@ -66,6 +67,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .benchmark: return "HTTP timing and resource use from PM2 logs"
         case .docker: return "Host containers"
         case .mongo: return "Browse data in Docker MongoDB"
+        case .valkey: return "Browse data in Valkey & Redis"
         case .nginx: return "Web server & reverse proxy"
         case .terminal: return "Interactive SSH shell"
         case .sessions: return "Live users, SSH logins & session control"
@@ -82,6 +84,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .benchmark: return "speedometer"
         case .docker: return "shippingbox"
         case .mongo: return "cylinder.split.1x2"
+        case .valkey: return "bolt.horizontal.fill"
         case .nginx: return "globe"
         case .terminal: return "chevron.left.forwardslash.chevron.right"
         case .sessions: return "person.2.fill"
@@ -152,6 +155,8 @@ final class AppState: ObservableObject {
     @Published var selectedServerID: String?
     @Published var mongoContainerID: String?
     @Published var mongoAvailable = false
+    @Published var valkeyContainerID: String?
+    @Published var valkeyAvailable = false
     @Published var benchmarkTarget = ""
     @Published var benchmarkSnapshots: [BenchmarkSnapshot] = []
     @Published var sloTargets: SLOTargets = SLOTargets()
@@ -365,6 +370,7 @@ final class AppState: ObservableObject {
             isConnected = true
             page = .dashboard
             mongoAvailable = false
+            valkeyAvailable = false
             rememberServer(name: serverName, host: host, port: port, user: user)
             log("SSH connected \(user)@\(host):\(portNum)\(sudoActive ? " (sudo)" : "")", status: .success)
             showToast(sudoActive ? "Connected as sudo (root)" : "Connected to \(serverName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : serverName)")
@@ -374,6 +380,7 @@ final class AppState: ObservableObject {
             )
             startHeartbeat()
             await refreshMongoAvailability()
+            await refreshValkeyAvailability()
         } catch {
             connectError = error.localizedDescription
             isConnected = false
@@ -390,6 +397,8 @@ final class AppState: ObservableObject {
         sudoActive = false
         mongoAvailable = false
         mongoContainerID = nil
+        valkeyAvailable = false
+        valkeyContainerID = nil
         benchmarkTarget = ""
         activeSessions = []
         loginHistory = []
@@ -432,6 +441,14 @@ final class AppState: ObservableObject {
         mongoAvailable = true
         mongoContainerID = containerID
         page = .mongo
+    }
+
+    func openValkey(containerID: String? = nil) {
+        valkeyAvailable = true
+        if let containerID {
+            valkeyContainerID = containerID
+        }
+        page = .valkey
     }
 
     func openBenchmark(target: String = "") {
@@ -477,6 +494,27 @@ final class AppState: ObservableObject {
         if !running {
             if page == .mongo { page = .dashboard }
             mongoContainerID = nil
+        }
+    }
+
+    func setValkeyAvailable(from containers: [DockerContainer]) {
+        applyValkeyAvailable(containers.contains { $0.isValkey && $0.status == "running" })
+    }
+
+    func setValkeyRunning(_ running: Bool) {
+        applyValkeyAvailable(running)
+    }
+
+    func refreshValkeyAvailability() async {
+        let running = await session.hasRunningValkey()
+        applyValkeyAvailable(running)
+    }
+
+    private func applyValkeyAvailable(_ running: Bool) {
+        valkeyAvailable = running
+        if !running {
+            if page == .valkey { page = .dashboard }
+            valkeyContainerID = nil
         }
     }
 
@@ -580,6 +618,7 @@ final class AppState: ObservableObject {
                     await MainActor.run {
                         self.isConnected = false
                         self.mongoAvailable = false
+                        self.valkeyAvailable = false
                         self.connectError = "SSH session dropped"
                         self.showToast("SSH session dropped", isError: true)
                         NotificationManager.shared.sendNotification(
@@ -591,6 +630,7 @@ final class AppState: ObservableObject {
                     return
                 }
                 await self.refreshMongoAvailability()
+                await self.refreshValkeyAvailability()
                 await self.checkUptimeTargets()
                 await self.pollBackgroundAlertsAndLogins()
             }

@@ -19,6 +19,7 @@ struct MainShell: View {
                         case .benchmark: BenchmarkView()
                         case .docker: DockerView()
                         case .mongo: MongoView()
+                        case .valkey: ValkeyView()
                         case .nginx: NginxView()
                         case .terminal: TerminalScreen()
                         case .sessions: SessionsView()
@@ -291,7 +292,10 @@ struct SidebarView: View {
     }
 
     private var navPages: [Page] {
-        Page.allCases.filter { $0 != .mongo || app.mongoAvailable }
+        Page.allCases.filter {
+            ($0 != .mongo || app.mongoAvailable) &&
+            ($0 != .valkey || app.valkeyAvailable)
+        }
     }
 
     private func navRow(_ page: Page) -> some View {

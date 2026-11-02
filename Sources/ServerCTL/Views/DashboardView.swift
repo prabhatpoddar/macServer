@@ -369,7 +369,7 @@ struct DashboardView: View {
                         let isPm2Active = health.overview.pm2Running || !pm2.isEmpty
                         let isDockerActive = health.overview.dockerRunning || !docker.isEmpty
                         let isMongoActive = health.overview.mongoRunning || docker.contains { $0.isMongo && $0.status == "running" }
-                        let isRedisActive = health.overview.redisRunning || health.overview.listeningPorts.contains("6379")
+                        let isRedisActive = health.overview.redisRunning || health.overview.listeningPorts.contains("6379") || docker.contains { $0.isValkey && $0.status == "running" }
 
                         HStack(spacing: 8) {
                             interactiveDaemonBadge(
@@ -423,10 +423,15 @@ struct DashboardView: View {
                             interactiveDaemonBadge(
                                 "Valkey / Redis",
                                 active: isRedisActive,
-                                icon: "server.rack"
+                                icon: "bolt.horizontal.fill"
                             ) {
-                                app.openTerminal(initialCommand: "valkey-cli ping 2>/dev/null || redis-cli ping 2>/dev/null")
+                                if isRedisActive {
+                                    app.openValkey()
+                                } else {
+                                    app.openTerminal(initialCommand: "valkey-cli ping 2>/dev/null || redis-cli ping 2>/dev/null")
+                                }
                             } contextMenu: {
+                                Button("Open Valkey / Redis Browser") { app.openValkey() }
                                 Button("Test Connection in Terminal") {
                                     app.openTerminal(initialCommand: "valkey-cli ping 2>/dev/null || redis-cli ping 2>/dev/null")
                                 }
@@ -1598,6 +1603,7 @@ struct DashboardView: View {
             docker = try await app.session.fetchDocker()
             dockerError = false
             app.setMongoAvailable(from: docker)
+            app.setValkeyAvailable(from: docker)
         } catch {
             dockerError = true
             docker = []

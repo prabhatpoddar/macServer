@@ -92,6 +92,10 @@ struct PM2View: View {
                             STTButton(title: "Save PM2", symbol: "tray.and.arrow.down", kind: .outline) {
                                 Task { await savePM2State() }
                             }
+                            STTButton(title: "Resurrect", symbol: "arrow.clockwise.icloud", kind: .outline) {
+                                Task { await resurrectPM2State() }
+                            }
+                            .help("Restore PM2 processes from saved dump (pm2 resurrect)")
                             STTButton(title: loadingDisk ? "Junk…" : "Junk \(Formatters.bytes(disk.junkBytes))", symbol: "trash", kind: .outline) {
                                 showClean = true
                                 Task { await loadDisk() }
@@ -535,6 +539,10 @@ struct PM2View: View {
                 STTButton(title: "Stop All", symbol: "stop.fill", kind: .ghost) {
                     showStopAllAlert = true
                 }
+                STTButton(title: "Resurrect", symbol: "arrow.clockwise.icloud", kind: .ghost) {
+                    Task { await resurrectPM2State() }
+                }
+                .help("Restore PM2 processes from saved dump (pm2 resurrect)")
             }
         }
     }
@@ -946,11 +954,23 @@ struct PM2View: View {
 
     private func savePM2State() async {
         do {
-            _ = try await app.session.exec("pm2 save")
+            _ = try await app.session.pm2Save()
             app.log("PM2 save")
             app.showToast("PM2 process list saved (pm2 save)")
         } catch {
             app.log("PM2 save", status: .failure)
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func resurrectPM2State() async {
+        do {
+            _ = try await app.session.pm2Resurrect()
+            app.log("PM2 resurrect")
+            app.showToast("PM2 processes resurrected (pm2 resurrect)")
+            await load()
+        } catch {
+            app.log("PM2 resurrect", status: .failure)
             app.showToast(error.localizedDescription, isError: true)
         }
     }
@@ -1026,6 +1046,23 @@ struct DockerView: View {
     @State private var branchFilterQuery: String = ""
     @State private var switchingBranch: String? = nil
 
+    enum DockerSubTab: String, CaseIterable, Identifiable {
+        case containers = "Containers"
+        case images = "Images"
+        case storage = "Storage & Prune"
+
+        var id: String { rawValue }
+        var icon: String {
+            switch self {
+            case .containers: return "shippingbox.fill"
+            case .images: return "square.stack.3d.up.fill"
+            case .storage: return "externaldrive.fill"
+            }
+        }
+    }
+
+    @State private var subTab: DockerSubTab = .containers
+
     enum DockerCategoryFilter: String, CaseIterable, Identifiable {
         case all = "All Containers"
         case projects = "App Projects"
@@ -1092,20 +1129,24 @@ struct DockerView: View {
                     subtitle: headerSubtitle,
                     actions: AnyView(
                         HStack(spacing: 8) {
-                            STTButton(title: "Pull", symbol: "arrow.down.circle", kind: .outline) {
-                                showPull = true
-                            }
-                            STTButton(title: "Run", symbol: "play.circle", kind: .outline) {
-                                runImage = ""
-                                showRun = true
-                            }
-                            STTButton(
-                                title: loadingDisk ? "Junk…" : "Junk \(Formatters.bytes(diskUsage.junkBytes))",
-                                symbol: "trash",
-                                kind: .outline
-                            ) {
-                                showPrune = true
-                                Task { await loadDisk() }
+                            if subTab == .containers {
+                                STTButton(title: "Run Container", symbol: "play.circle", kind: .outline) {
+                                    runImage = ""
+                                    showRun = true
+                                }
+                            } else if subTab == .images {
+                                STTButton(title: "Pull Image", symbol: "arrow.down.circle", kind: .outline) {
+                                    showPull = true
+                                }
+                            } else {
+                                STTButton(
+                                    title: diskUsage.junkBytes > 0 ? "Clean Junk (\(Formatters.bytes(diskUsage.junkBytes)))" : "Prune System",
+                                    symbol: "trash",
+                                    kind: diskUsage.junkBytes > 0 ? .primary : .outline
+                                ) {
+                                    showPrune = true
+                                    Task { await loadDisk() }
+                                }
                             }
                             STTButton(title: "Logs", symbol: "doc.text", kind: .outline) {
                                 openLogs(logSource)
@@ -1116,6 +1157,9 @@ struct DockerView: View {
                         }
                     )
                 )
+
+                subTabBar
+
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         if !dockerTasks.jobs.isEmpty {
@@ -1132,22 +1176,14 @@ struct DockerView: View {
                         }
                         if let error { ErrorBanner(text: error) { Task { await load() } } }
 
-                        statsOverviewGrid
-
-                        dockerJunkCard
-
-                        containerFilterToolbar
-
-                        if categoryFilter == .all || categoryFilter == .projects {
-                            appProjectsSection
+                        switch subTab {
+                        case .containers:
+                            containersSubView
+                        case .images:
+                            imagesSubView
+                        case .storage:
+                            storageSubView
                         }
-
-                        if categoryFilter == .all || categoryFilter == .utilities {
-                            utilitiesSection
-                        }
-
-                        sectionLabel("Images", count: images.count)
-                        imageTable
                     }
                     .padding(24)
                 }
@@ -1436,7 +1472,102 @@ struct DockerView: View {
         }
     }
 
-    private var statsOverviewGrid: some View {
+    // MARK: - SubTabBar
+
+    private var subTabBar: some View {
+        HStack(spacing: 6) {
+            dockerSubTabButton(
+                .containers,
+                badge: containers.isEmpty ? nil : "\(containers.count)",
+                badgeColor: runningCount > 0 ? STT.emerald : nil
+            )
+            dockerSubTabButton(
+                .images,
+                badge: images.isEmpty ? nil : "\(images.count)"
+            )
+            dockerSubTabButton(
+                .storage,
+                badge: diskUsage.junkBytes > 0 ? Formatters.bytes(diskUsage.junkBytes) : nil,
+                badgeColor: diskUsage.junkBytes > 0 ? STT.amber : nil
+            )
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 8)
+        .background(STT.zinc900.opacity(0.4))
+        .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+    }
+
+    private func dockerSubTabButton(_ tab: DockerSubTab, badge: String? = nil, badgeColor: Color? = nil) -> some View {
+        let active = subTab == tab
+        return Button {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                subTab = tab
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: tab.icon)
+                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? app.accent : STT.zinc400)
+                Text(tab.rawValue)
+                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? STT.zinc100 : STT.zinc400)
+
+                if let badge {
+                    Text(badge)
+                        .font(STT.monoXs)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(badgeColor?.opacity(0.18) ?? (active ? app.accent.opacity(0.2) : STT.zinc800))
+                        .foregroundStyle(badgeColor ?? (active ? app.accent : STT.zinc400))
+                        .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(active ? STT.zinc800 : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(active ? STT.border : Color.clear, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - SubViews
+
+    private var containersSubView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            containerStatsGrid
+
+            containerFilterToolbar
+
+            containersContent
+        }
+    }
+
+    private var imagesSubView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            imageStatsGrid
+
+            imageFilterToolbar
+
+            imageTable
+        }
+    }
+
+    private var storageSubView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            storageStatsGrid
+
+            storageCleanPanel
+        }
+    }
+
+    // MARK: - Containers Components
+
+    private var containerStatsGrid: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
             STTStatCard(
                 title: "Running Containers",
@@ -1460,38 +1591,312 @@ struct DockerView: View {
                 accentColor: STT.cyan
             )
             STTStatCard(
-                title: "Reclaimable Junk",
-                value: Formatters.bytes(diskUsage.junkBytes),
-                symbol: "trash",
-                subtitle: diskUsage.junkBytes > 0 ? "Prune available" : "Clean disk",
-                accentColor: diskUsage.junkBytes > 0 ? STT.amber : STT.emerald
+                title: "Workloads Split",
+                value: "\(projectContainers.count) Apps • \(utilityContainers.count) Infra",
+                symbol: "square.grid.2x2.fill",
+                subtitle: "\(containers.count) total workloads",
+                accentColor: STT.emerald
             )
         }
     }
 
-    private var dockerJunkCard: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "internaldrive")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(diskUsage.junkBytes > 0 ? STT.amber : STT.zinc500)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(loadingDisk ? "Measuring Docker junk…" : "Reclaimable junk \(Formatters.bytes(diskUsage.junkBytes))")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(STT.zinc200)
-                Text("Unused images, stopped containers, and build cache. Named volumes are kept.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(STT.zinc500)
+    @ViewBuilder
+    private var containersContent: some View {
+        if containers.isEmpty && !loading {
+            emptyContainersCard
+        } else if filteredContainers.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 24))
+                    .foregroundStyle(STT.zinc600)
+                Text("No containers match “\(containerQuery)”")
+                    .font(STT.monoSm)
+                    .foregroundStyle(STT.zinc400)
             }
-            Spacer()
-            STTButton(title: "Clean", symbol: "trash", kind: diskUsage.junkBytes > 0 ? .outline : .ghost) {
-                showPrune = true
-                Task { await loadDisk() }
+            .frame(maxWidth: .infinity)
+            .padding(40)
+            .background(STT.card)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+        } else {
+            switch categoryFilter {
+            case .all:
+                if !projectContainers.isEmpty {
+                    appProjectsSection
+                }
+                if !utilityContainers.isEmpty {
+                    utilitiesSection
+                }
+            case .projects:
+                if projectContainers.isEmpty {
+                    emptyProjectsCard
+                } else {
+                    appProjectsSection
+                }
+            case .utilities:
+                if utilityContainers.isEmpty {
+                    emptyUtilitiesCard
+                } else {
+                    utilitiesSection
+                }
             }
         }
-        .padding(12)
+    }
+
+    private var emptyContainersCard: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "shippingbox")
+                .font(.system(size: 34))
+                .foregroundStyle(STT.zinc600)
+            Text("No Docker Containers Running")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(STT.zinc200)
+            Text("There are currently no active or stopped Docker containers on this server.")
+                .font(STT.monoSm)
+                .foregroundStyle(STT.zinc500)
+            HStack(spacing: 8) {
+                STTButton(title: "Run Container", symbol: "play.circle", kind: .primary) {
+                    runImage = ""
+                    showRun = true
+                }
+                STTButton(title: "Pull Image", symbol: "arrow.down.circle", kind: .outline) {
+                    showPull = true
+                }
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(40)
         .background(STT.card)
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.border, lineWidth: 1))
+    }
+
+    private var emptyProjectsCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "shippingbox")
+                .font(.system(size: 28))
+                .foregroundStyle(STT.zinc600)
+            Text("No App Project Containers")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(STT.zinc200)
+            Text("Containers created for your web apps and backend services will appear here with PM2-style lifecycle controls.")
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc500)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(32)
+        .background(STT.card)
         .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+    }
+
+    private var emptyUtilitiesCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "wrench.and.screwdriver")
+                .font(.system(size: 28))
+                .foregroundStyle(STT.zinc600)
+            Text("No Utility or Database Containers")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(STT.zinc200)
+            Text("Containers running Redis, MongoDB, PostgreSQL, Nginx, or other infrastructure services will appear here.")
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc500)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(32)
+        .background(STT.card)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+    }
+
+    // MARK: - Images Components
+
+    private var imageStatsGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
+            STTStatCard(
+                title: "Local Images",
+                value: "\(images.count)",
+                symbol: "square.stack.3d.up.fill",
+                subtitle: "\(images.filter { !$0.dangling }.count) tagged images",
+                accentColor: STT.cyan
+            )
+            STTStatCard(
+                title: "Untagged / Dangling",
+                value: "\(images.filter { $0.dangling }.count)",
+                symbol: "exclamationmark.triangle",
+                subtitle: images.filter { $0.dangling }.isEmpty ? "Clean image registry" : "Can be safely pruned",
+                accentColor: images.filter { $0.dangling }.isEmpty ? STT.emerald : STT.amber
+            )
+            STTStatCard(
+                title: "Active Workloads",
+                value: "\(containers.count)",
+                symbol: "shippingbox.fill",
+                subtitle: "Containers on host",
+                accentColor: STT.emerald
+            )
+        }
+    }
+
+    private var imageFilterToolbar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.zinc600)
+                TextField("Filter images by repository, tag, or ID…", text: $imageQuery)
+                    .textFieldStyle(.plain)
+                    .font(STT.monoSm)
+                    .foregroundStyle(STT.zinc200)
+                if !imageQuery.isEmpty {
+                    Button {
+                        imageQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(STT.zinc600)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(width: 280, height: 32)
+            .background(STT.card)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            Spacer()
+
+            if images.contains(where: { $0.dangling }) {
+                STTButton(title: "Prune Untagged", symbol: "trash", kind: .outline) {
+                    _ = dockerTasks.startPrune(session: app.session)
+                }
+            }
+
+            STTButton(title: "Pull Image", symbol: "arrow.down.circle", kind: .primary) {
+                showPull = true
+            }
+        }
+    }
+
+    // MARK: - Storage Components
+
+    private var storageStatsGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
+            STTStatCard(
+                title: "Reclaimable Junk",
+                value: Formatters.bytes(diskUsage.junkBytes),
+                symbol: "trash",
+                subtitle: diskUsage.junkBytes > 0 ? "Prune available to free disk" : "Storage is clean",
+                accentColor: diskUsage.junkBytes > 0 ? STT.amber : STT.emerald
+            )
+            STTStatCard(
+                title: "Named Volumes",
+                value: Formatters.bytes(diskUsage.volumeBytes),
+                symbol: "cylinder.split.1x2",
+                subtitle: "Persistent databases (never deleted)",
+                accentColor: STT.cyan
+            )
+            STTStatCard(
+                title: "Storage Categories",
+                value: "\(diskUsage.rows.count) Types",
+                symbol: "chart.pie.fill",
+                subtitle: "Images, containers, build cache",
+                accentColor: STT.emerald
+            )
+        }
+    }
+
+    private var storageCleanPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "externaldrive.badge.timemachine")
+                    .font(.system(size: 20))
+                    .foregroundStyle(diskUsage.junkBytes > 0 ? STT.amber : STT.emerald)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Docker Storage Optimization")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(STT.zinc100)
+                    Text("Reclaims space from stopped containers, untagged images, dangling layers, and build cache. Running containers and persistent named volumes are preserved safely.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(STT.zinc400)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                STTButton(
+                    title: diskUsage.junkBytes > 0 ? "Clean \(Formatters.bytes(diskUsage.junkBytes)) Junk" : "Prune System",
+                    symbol: "trash",
+                    kind: diskUsage.junkBytes > 0 ? .primary : .outline
+                ) {
+                    showPrune = true
+                    Task { await loadDisk() }
+                }
+            }
+
+            if !diskUsage.rows.isEmpty {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        Text("Type").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(width: 140, alignment: .leading)
+                        Text("Total Size").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(width: 120, alignment: .leading)
+                        Text("Reclaimable").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(width: 140, alignment: .leading)
+                        Text("Status").font(STT.monoXs).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 32)
+                    .background(STT.zinc900.opacity(0.6))
+                    .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+
+                    ForEach(diskUsage.rows) { row in
+                        HStack(spacing: 0) {
+                            Text(row.type).font(STT.monoSm).foregroundStyle(STT.zinc200).frame(width: 140, alignment: .leading)
+                            Text(row.size).font(STT.monoSm).foregroundStyle(STT.zinc400).frame(width: 120, alignment: .leading)
+                            Text(row.reclaimable).font(STT.monoSm).foregroundStyle(row.kept ? STT.zinc500 : STT.amber).frame(width: 140, alignment: .leading)
+                            HStack(spacing: 4) {
+                                if row.kept {
+                                    Badge(text: "Protected", kind: .outline)
+                                } else {
+                                    Badge(text: "Cleanable", kind: .warning)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(height: 38)
+                        .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+                    }
+                }
+                .background(STT.card)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            } else if loadingDisk {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Reading Docker disk usage breakdown…").font(STT.monoSm).foregroundStyle(STT.zinc400)
+                }
+                .padding(16)
+            }
+
+            if !diskUsage.raw.isEmpty {
+                DisclosureGroup("View Raw Docker Disk Usage Output") {
+                    Text(diskUsage.raw)
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(STT.zinc900)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .padding(.top, 8)
+                }
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc400)
+            }
+        }
+        .padding(16)
+        .background(STT.card)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.border, lineWidth: 1))
     }
 
     private func sectionLabel(_ title: String, count: Int) -> some View {
@@ -1782,7 +2187,7 @@ struct DockerView: View {
                                         .foregroundStyle(STT.zinc100)
                                         .lineLimit(1)
                                     Badge(text: c.utilityType, kind: .info)
-                                    if c.isMongo {
+                                    if c.isMongo && c.utilityType != "MongoDB" {
                                         Badge(text: "MongoDB", kind: .success)
                                     }
                                 }
@@ -1851,6 +2256,28 @@ struct DockerView: View {
                                     .help("Browse MongoDB collections and documents")
                                 }
 
+                                // If Valkey or Redis: Browse Data button
+                                if c.isValkey && c.status == "running" {
+                                    Button {
+                                        app.openValkey(containerID: c.id)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "bolt.horizontal.fill")
+                                                .font(.system(size: 10, weight: .semibold))
+                                            Text("Browse Data")
+                                                .font(.system(size: 11, weight: .medium))
+                                        }
+                                        .foregroundStyle(STT.red)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(STT.red.opacity(0.12))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.red.opacity(0.3), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Browse Valkey / Redis keys, types, and values")
+                                }
+
                                 // Interactive Database Shell
                                 iconBtn("terminal", false, help: "Interactive database shell") {
                                     app.openTerminal(initialCommand: utilityCliCommand(c))
@@ -1909,72 +2336,82 @@ struct DockerView: View {
 
     private var imageTable: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundStyle(STT.zinc600)
-                TextField("Filter images…", text: $imageQuery)
-                    .textFieldStyle(.plain)
-                    .font(STT.monoSm)
-                    .foregroundStyle(STT.zinc200)
-                if !imageQuery.isEmpty {
-                    Button {
-                        imageQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(STT.zinc600)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
-
             HStack(spacing: 0) {
-                ForEach(["Image", "Tag", "ID", "Size", "Created", "Actions"], id: \.self) { h in
-                    Text(h).font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                Text("Image Repository").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+                Text("Tag").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 90, alignment: .leading)
+                Text("ID").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 120, alignment: .leading)
+                Text("Size").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 100, alignment: .leading)
+                Text("Created").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 130, alignment: .leading)
+                Text("Actions").font(STT.monoXs).tracking(0.6).foregroundStyle(STT.zinc600).frame(width: 80, alignment: .trailing)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .frame(height: 32)
             .background(STT.zinc900.opacity(0.6))
+            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
             if !loading && images.isEmpty {
-                Text("No local images").font(STT.mono).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity).padding(28)
+                VStack(spacing: 10) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 26))
+                        .foregroundStyle(STT.zinc600)
+                    Text("No local Docker images")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc400)
+                    STTButton(title: "Pull Image", symbol: "arrow.down.circle", kind: .outline) {
+                        showPull = true
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(32)
             } else if !imageQuery.isEmpty && filteredImages.isEmpty {
-                Text("No images match “\(imageQuery)”").font(STT.mono).foregroundStyle(STT.zinc600).frame(maxWidth: .infinity).padding(28)
+                Text("No images match “\(imageQuery)”")
+                    .font(STT.monoSm)
+                    .foregroundStyle(STT.zinc500)
+                    .frame(maxWidth: .infinity)
+                    .padding(28)
             }
+
             ForEach(filteredImages) { img in
-                HStack(spacing: 8) {
-                    Text(img.repository.isEmpty ? img.ref : img.repository)
-                        .font(STT.monoSm).foregroundStyle(STT.zinc200).lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(img.tag.isEmpty ? "—" : img.tag)
-                        .font(STT.monoSm).foregroundStyle(STT.zinc400).lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.system(size: 11))
+                            .foregroundStyle(img.dangling ? STT.amber : STT.cyan)
+                        Text(img.repository.isEmpty ? img.ref : img.repository)
+                            .font(STT.monoSm)
+                            .foregroundStyle(img.dangling ? STT.zinc400 : STT.zinc100)
+                            .lineLimit(1)
+                    }
+                    .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
+
+                    Badge(text: img.tag.isEmpty ? "latest" : img.tag, kind: img.tag == "latest" ? .info : img.dangling ? .warning : .outline)
+                        .frame(width: 90, alignment: .leading)
+
                     Text(img.imageID)
-                        .font(STT.monoXs).foregroundStyle(STT.zinc600)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .font(STT.monoXs).foregroundStyle(STT.zinc500)
+                        .frame(width: 120, alignment: .leading)
+
                     Text(img.size)
-                        .font(STT.monoSm).foregroundStyle(STT.zinc300)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .font(STT.monoSm).foregroundStyle(STT.zinc200)
+                        .frame(width: 100, alignment: .leading)
+
                     Text(img.created)
                         .font(STT.monoSm).foregroundStyle(STT.zinc500).lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 4) {
-                        icon("play.fill", help: "Run this image") {
+                        .frame(width: 130, alignment: .leading)
+
+                    HStack(spacing: 6) {
+                        iconBtn("play.fill", false, help: "Run container from this image") {
                             runImage = img.ref
                             showRun = true
                         }
-                        icon("trash", help: "Remove image") {
+                        iconBtn("trash", false, help: "Remove image") {
                             Task { await removeImage(img) }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(width: 80, alignment: .trailing)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 40)
+                .padding(.horizontal, 14)
+                .frame(height: 42)
                 .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
             }
         }
@@ -2234,7 +2671,7 @@ echo "==> \(c.name) updated and restarted!"
             return "docker exec -it '\(c.id)' sh -c 'mongosh || mongo || sh'"
         }
         if hay.contains("redis") || hay.contains("valkey") {
-            return "docker exec -it '\(c.id)' sh -c 'redis-cli || sh'"
+            return "docker exec -it '\(c.id)' sh -c 'valkey-cli || redis-cli || sh'"
         }
         if hay.contains("postgres") {
             return "docker exec -it '\(c.id)' sh -c 'psql -U postgres || sh'"
@@ -2260,6 +2697,7 @@ echo "==> \(c.name) updated and restarted!"
             containers = try await app.session.fetchDocker()
             error = nil
             app.setMongoAvailable(from: containers)
+            app.setValkeyAvailable(from: containers)
         } catch {
             self.error = error.localizedDescription
         }
