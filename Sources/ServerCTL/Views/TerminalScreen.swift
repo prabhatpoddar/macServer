@@ -259,7 +259,7 @@ struct TerminalScreen: View {
                 let cmd = app.pendingTerminalCommand
                 app.pendingTerminalCommand = ""
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    runCommand(cmd)
+                    quickRunCommand(cmd)
                 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -271,7 +271,7 @@ struct TerminalScreen: View {
             let cmd = newCmd
             app.pendingTerminalCommand = ""
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                runCommand(cmd)
+                quickRunCommand(cmd)
             }
         }
         .onChange(of: input) { _, _ in
