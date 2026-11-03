@@ -8,18 +8,51 @@ extension SSHSession {
         os_name=$(cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | cut -d= -f2 | tr -d '"' || uname -s)
         kernel=$(uname -r 2>/dev/null || echo unknown)
         arch=$(uname -m 2>/dev/null || echo unknown)
-        public_ip=$(curl -s --connect-timeout 2 https://api.ipify.org 2>/dev/null || echo "—")
 
-        # CPU core count, model and frequency
-        cpu_cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || nproc --all 2>/dev/null || echo 1)
-        cpu_model=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed -e 's/^[ \t]*//' || uname -p 2>/dev/null || echo "—")
+        # Cache public IP in /tmp/.stt_ip to avoid repeated slow curl requests
+        if [ -s /tmp/.stt_ip ]; then
+          public_ip=$(cat /tmp/.stt_ip 2>/dev/null)
+        else
+          public_ip=$(curl -s --connect-timeout 1.5 https://api.ipify.org 2>/dev/null || echo "—")
+          if [ -n "$public_ip" ] && [ "$public_ip" != "—" ]; then
+            echo "$public_ip" > /tmp/.stt_ip 2>/dev/null || true
+          fi
+        fi
+
+        # Cache static hardware and cloud specs in /tmp/.stt_hw for fast 1-second ticks
+        if [ -s /tmp/.stt_hw ]; then
+          . /tmp/.stt_hw 2>/dev/null
+        else
+          cpu_cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || nproc --all 2>/dev/null || echo 1)
+          cpu_model=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed -e 's/^[ \t]*//' || uname -p 2>/dev/null || echo "—")
+          dmi_prod=$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo "")
+          dmi_vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo "")
+          virt=$(systemd-detect-virt 2>/dev/null || echo "")
+          if [ -z "$virt" ] || [ "$virt" = "none" ]; then
+            if [ -d /proc/xen ]; then virt="xen"; elif grep -qi "hypervisor" /proc/cpuinfo 2>/dev/null; then virt="hypervisor"; else virt="bare-metal"; fi
+          fi
+          cloud="Custom / Dedicated"
+          if echo "$dmi_vendor $dmi_prod" | grep -qi "amazon"; then cloud="Amazon Web Services (AWS)"
+          elif echo "$dmi_vendor $dmi_prod" | grep -qi "google"; then cloud="Google Cloud (GCP)"
+          elif echo "$dmi_vendor $dmi_prod" | grep -qi "digitalocean"; then cloud="DigitalOcean"
+          elif echo "$dmi_vendor $dmi_prod" | grep -qi "microsoft"; then cloud="Microsoft Azure"
+          elif echo "$dmi_vendor $dmi_prod" | grep -qi "hetzner"; then cloud="Hetzner Cloud"
+          elif echo "$dmi_vendor $dmi_prod" | grep -qi "linode\|akamai"; then cloud="Akamai / Linode"
+          elif echo "$dmi_vendor $dmi_prod" | grep -qi "ovh"; then cloud="OVHcloud"
+          elif echo "$dmi_vendor $dmi_prod" | grep -qi "oracle"; then cloud="Oracle Cloud (OCI)"; fi
+
+          printf 'cpu_cores="%s"\ncpu_model="%s"\ndmi_prod="%s"\ndmi_vendor="%s"\nvirt="%s"\ncloud="%s"\n' \
+            "$cpu_cores" "$cpu_model" "$dmi_prod" "$dmi_vendor" "$virt" "$cloud" > /tmp/.stt_hw 2>/dev/null || true
+        fi
+
         cpu_mhz=$(grep -m1 'cpu MHz' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed -e 's/^[ \t]*//' | cut -d. -f1 || echo "")
 
+        # Instant CPU calculation with 0.1s delta sample
         if [ -r /proc/stat ]; then
           read -r _ u1 n1 s1 i1 w1 irq1 sirq1 st1 rest1 < /proc/stat
           idle1=$((i1 + w1))
           tot1=$((u1 + n1 + s1 + i1 + w1 + irq1 + sirq1 + st1))
-          sleep 0.4
+          sleep 0.1
           read -r _ u2 n2 s2 i2 w2 irq2 sirq2 st2 rest2 < /proc/stat
           idle2=$((i2 + w2))
           tot2=$((u2 + n2 + s2 + i2 + w2 + irq2 + sirq2 + st2))
@@ -91,37 +124,15 @@ extension SSHSession {
           conn=${conn:-0}
         fi
 
-        # Server Type & Virtualization & Cloud Provider
-        dmi_prod=$(cat /sys/class/dmi/id/product_name 2>/dev/null || echo "")
-        dmi_vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo "")
-        virt=$(systemd-detect-virt 2>/dev/null || echo "")
-        if [ -z "$virt" ] || [ "$virt" = "none" ]; then
-          if [ -d /proc/xen ]; then virt="xen"; elif grep -qi "hypervisor" /proc/cpuinfo 2>/dev/null; then virt="hypervisor"; else virt="bare-metal"; fi
-        fi
-
-        cloud="Custom / Dedicated"
-        if echo "$dmi_vendor $dmi_prod" | grep -qi "amazon"; then
-          cloud="Amazon Web Services (AWS)"
-        elif echo "$dmi_vendor $dmi_prod" | grep -qi "google"; then
-          cloud="Google Cloud (GCP)"
-        elif echo "$dmi_vendor $dmi_prod" | grep -qi "digitalocean"; then
-          cloud="DigitalOcean"
-        elif echo "$dmi_vendor $dmi_prod" | grep -qi "microsoft"; then
-          cloud="Microsoft Azure"
-        elif echo "$dmi_vendor $dmi_prod" | grep -qi "hetzner"; then
-          cloud="Hetzner Cloud"
-        elif echo "$dmi_vendor $dmi_prod" | grep -qi "linode\|akamai"; then
-          cloud="Akamai / Linode"
-        elif echo "$dmi_vendor $dmi_prod" | grep -qi "ovh"; then
-          cloud="OVHcloud"
-        elif echo "$dmi_vendor $dmi_prod" | grep -qi "oracle"; then
-          cloud="Oracle Cloud (OCI)"
-        fi
-
-        # Listening ports
-        ports=$(ss -tulpn 2>/dev/null | awk 'NR>1 {print $5}' | sed -E 's/.*://' | sort -n -u | tr '\n' ',' | sed 's/,$//')
-        if [ -z "$ports" ]; then
-          ports=$(netstat -tulpn 2>/dev/null | awk 'NR>2 {print $4}' | sed -E 's/.*://' | sort -n -u | tr '\n' ',' | sed 's/,$//')
+        # Listening ports (cache for 10s to avoid repeated ss calls)
+        if [ -s /tmp/.stt_ports ] && [ $(($(date +%s) - $(stat -c %Y /tmp/.stt_ports 2>/dev/null || stat -f %m /tmp/.stt_ports 2>/dev/null || echo 0))) -lt 10 ]; then
+          ports=$(cat /tmp/.stt_ports 2>/dev/null)
+        else
+          ports=$(ss -tulpn 2>/dev/null | awk 'NR>1 {print $5}' | sed -E 's/.*://' | sort -n -u | tr '\n' ',' | sed 's/,$//')
+          if [ -z "$ports" ]; then
+            ports=$(netstat -tulpn 2>/dev/null | awk 'NR>2 {print $4}' | sed -E 's/.*://' | sort -n -u | tr '\n' ',' | sed 's/,$//')
+          fi
+          echo "$ports" > /tmp/.stt_ports 2>/dev/null || true
         fi
 
         # Daemon statuses

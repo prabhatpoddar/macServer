@@ -92,6 +92,37 @@ struct DashboardView: View {
                         .menuStyle(.borderlessButton)
                         .help("Clean and optimize Temp, RAM, Swap, and CPU")
 
+                        // Live Refresh Rate Selector Menu
+                        Menu {
+                            Button("1 second (Live)") { app.updateRefreshInterval(1) }
+                            Button("2 seconds") { app.updateRefreshInterval(2) }
+                            Button("5 seconds") { app.updateRefreshInterval(5) }
+                            Button("10 seconds") { app.updateRefreshInterval(10) }
+                            Divider()
+                            Button(app.refreshInterval > 0 ? "Pause Auto-Refresh" : "Resume (1s Live)") {
+                                app.updateRefreshInterval(app.refreshInterval > 0 ? 0 : 1)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(app.refreshInterval > 0 ? STT.emerald : STT.zinc500)
+                                    .frame(width: 6, height: 6)
+                                Text(app.refreshInterval == 0 ? "Paused" : (app.refreshInterval == 1 ? "Live · 1s" : "Live · \(app.refreshInterval)s"))
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(app.refreshInterval == 1 ? STT.emerald : STT.zinc200)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 7))
+                                    .foregroundStyle(STT.zinc500)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(STT.card)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(app.refreshInterval == 1 ? STT.emerald.opacity(0.35) : STT.border, lineWidth: 1))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .help("Live metric refresh rate (1s = real-time live like htop)")
+
                         // Manual Refresh Button
                         Button {
                             Task {
@@ -151,11 +182,19 @@ struct DashboardView: View {
         }
         .task { await refresh() }
         .task {
+            var tickCount = 0
             while !Task.isCancelled {
-                let interval = max(3, app.refreshInterval)
+                let interval = app.refreshInterval <= 0 ? 0 : max(1, app.refreshInterval)
+                if interval == 0 {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
                 try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
                 await refreshHealth()
-                await refreshTasks()
+                tickCount += 1
+                if interval > 1 || tickCount % 2 == 0 {
+                    await refreshTasks()
+                }
             }
         }
     }
@@ -732,8 +771,10 @@ struct DashboardView: View {
                         Badge(text: "Offline", kind: .error)
                     } else {
                         HStack(spacing: 4) {
-                            StatusDot(status: "running")
-                            Text("Live · \(app.refreshInterval)s").font(STT.monoXs).foregroundStyle(STT.emerald)
+                            StatusDot(status: app.refreshInterval > 0 ? "running" : "stopped")
+                            Text(app.refreshInterval == 0 ? "Paused" : (app.refreshInterval == 1 ? "Live · 1s" : "Live · \(app.refreshInterval)s"))
+                                .font(STT.monoXs)
+                                .foregroundStyle(app.refreshInterval > 0 ? STT.emerald : STT.zinc500)
                         }
                     }
                 }
@@ -770,6 +811,23 @@ struct DashboardView: View {
                             .buttonStyle(.plain)
                             .disabled(cleaningTarget != nil || actionBusy)
                             .help("Reap zombie and defunct process entries")
+
+                            Button {
+                                app.openTerminal(initialCommand: "htop")
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "terminal.fill").font(.system(size: 8))
+                                    Text("htop").font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                }
+                                .foregroundStyle(STT.emerald)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(STT.emerald.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 0.5))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Launch interactive htop live session in Terminal")
                         }
 
                         HStack {
@@ -1650,10 +1708,10 @@ struct DashboardView: View {
 
             // Record history sparklines in AppState
             app.dashboardCpuHistory.append(h.cpu)
-            if app.dashboardCpuHistory.count > 25 { app.dashboardCpuHistory.removeFirst() }
+            if app.dashboardCpuHistory.count > 45 { app.dashboardCpuHistory.removeFirst() }
 
             app.dashboardRamHistory.append(h.ram)
-            if app.dashboardRamHistory.count > 25 { app.dashboardRamHistory.removeFirst() }
+            if app.dashboardRamHistory.count > 45 { app.dashboardRamHistory.removeFirst() }
         } catch {
             healthError = error.localizedDescription
         }

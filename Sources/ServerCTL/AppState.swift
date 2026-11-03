@@ -110,7 +110,8 @@ final class AppState: ObservableObject {
     @Published var activity: [ActivityItem] = []
     @Published var projectsRoot = UserDefaults.standard.string(forKey: "stt.projectsRoot") ?? "/var/www"
     @Published var terminalFontSize: Double = UserDefaults.standard.double(forKey: "stt.terminalFontSize") == 0 ? 13.0 : UserDefaults.standard.double(forKey: "stt.terminalFontSize")
-    @Published var refreshInterval: Int = UserDefaults.standard.object(forKey: "stt.refreshInterval") == nil ? 5 : UserDefaults.standard.integer(forKey: "stt.refreshInterval")
+    @Published var refreshInterval: Int = UserDefaults.standard.object(forKey: "stt.refreshInterval") == nil ? 1 : UserDefaults.standard.integer(forKey: "stt.refreshInterval")
+    @Published var pendingTerminalCommand: String = ""
     @Published var defaultShell: String = UserDefaults.standard.string(forKey: "stt.defaultShell") ?? "/bin/bash"
     @Published var autoScrollTerminal: Bool = UserDefaults.standard.object(forKey: "stt.autoScrollTerminal") == nil ? true : UserDefaults.standard.bool(forKey: "stt.autoScrollTerminal")
 
@@ -278,6 +279,11 @@ final class AppState: ObservableObject {
     }
 
     init() {
+        if UserDefaults.standard.object(forKey: "stt.refreshInterval_v2") == nil {
+            refreshInterval = 1
+            UserDefaults.standard.set(1, forKey: "stt.refreshInterval")
+            UserDefaults.standard.set(true, forKey: "stt.refreshInterval_v2")
+        }
         NotificationManager.shared.requestAuthorization()
         let account = "\(username)@\(host):\(port)"
         if let saved = Keychain.password(account: account) {
@@ -466,6 +472,7 @@ final class AppState: ObservableObject {
     }
 
     func openTerminal(initialCommand: String = "") {
+        pendingTerminalCommand = initialCommand
         page = .terminal
     }
 

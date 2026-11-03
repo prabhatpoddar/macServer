@@ -1185,26 +1185,26 @@ struct SettingsView: View {
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(STT.zinc300)
                         Spacer()
-                        Text(app.refreshInterval == 0 ? "Manual / Off" : "Every \(app.refreshInterval)s")
+                        Text(app.refreshInterval == 0 ? "Manual / Off" : (app.refreshInterval == 1 ? "Live · Every 1s" : "Every \(app.refreshInterval)s"))
                             .font(STT.monoSm)
-                            .foregroundStyle(STT.cyan)
+                            .foregroundStyle(app.refreshInterval == 1 ? STT.emerald : STT.cyan)
                     }
 
                     HStack(spacing: 8) {
-                        ForEach([3, 5, 10, 30, 0], id: \.self) { sec in
+                        ForEach([1, 2, 3, 5, 10, 30, 0], id: \.self) { sec in
                             Button {
                                 app.updateRefreshInterval(sec)
                             } label: {
-                                Text(sec == 0 ? "Off" : "\(sec)s")
+                                Text(sec == 0 ? "Off" : (sec == 1 ? "1s (Live)" : "\(sec)s"))
                                     .font(STT.monoXs)
-                                    .foregroundStyle(app.refreshInterval == sec ? STT.cyan : STT.zinc400)
+                                    .foregroundStyle(app.refreshInterval == sec ? (sec == 1 ? STT.emerald : STT.cyan) : STT.zinc400)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 5)
-                                    .background(app.refreshInterval == sec ? STT.cyan.opacity(0.12) : STT.zinc900)
+                                    .background(app.refreshInterval == sec ? (sec == 1 ? STT.emerald.opacity(0.15) : STT.cyan.opacity(0.12)) : STT.zinc900)
                                     .clipShape(RoundedRectangle(cornerRadius: 4))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 4)
-                                            .stroke(app.refreshInterval == sec ? STT.cyan : STT.zinc800, lineWidth: 1)
+                                            .stroke(app.refreshInterval == sec ? (sec == 1 ? STT.emerald : STT.cyan) : STT.zinc800, lineWidth: 1)
                                     )
                             }
                             .buttonStyle(.plain)

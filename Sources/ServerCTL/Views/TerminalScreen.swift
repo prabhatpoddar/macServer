@@ -255,8 +255,23 @@ struct TerminalScreen: View {
             if tabs.isEmpty {
                 addNewTab(workingDir: workingDirectory, title: workingDirectory != nil ? "Session 1 (\(workingDirectory!))" : "Session 1")
             }
+            if !app.pendingTerminalCommand.isEmpty {
+                let cmd = app.pendingTerminalCommand
+                app.pendingTerminalCommand = ""
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    runCommand(cmd)
+                }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 inputFocused = true
+            }
+        }
+        .onChange(of: app.pendingTerminalCommand) { _, newCmd in
+            guard !newCmd.isEmpty else { return }
+            let cmd = newCmd
+            app.pendingTerminalCommand = ""
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                runCommand(cmd)
             }
         }
         .onChange(of: input) { _, _ in
