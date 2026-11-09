@@ -56,6 +56,8 @@ struct MainShell: View {
                         projectPath: job.projectPath,
                         projectName: job.project,
                         pm2Target: job.pm2Target,
+                        jobKind: job.kind,
+                        initialCommand: job.command,
                         onCancel: {
                             terminalJobs.cancel(job)
                         },

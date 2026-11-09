@@ -3152,7 +3152,7 @@ PY
     }
 
     /// GitHub PAT as a one-shot pull/push URL (same as the web dashboard). Never written into origin.
-    private static func gitPrelude(token: String?) -> String {
+    static func gitPrelude(token: String?) -> String {
         let tokenSafe = (token ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "'", with: "'\\''")

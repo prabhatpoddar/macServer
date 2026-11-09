@@ -151,10 +151,10 @@ struct ProjectsView: View {
 
             if showToken {
                 STTModal(
-                    title: "GitHub token",
-                    subtitle: "Saved in Keychain and used for git pull, push, and deploy",
-                    width: 480,
-                    height: 320,
+                    title: "Git Tokens",
+                    subtitle: "Personal access tokens for git pull, push, and deploy",
+                    width: 540,
+                    height: 480,
                     onClose: { showToken = false }
                 ) {
                     GitHubTokenEditor()
@@ -280,7 +280,7 @@ struct ProjectsView: View {
                 actions: AnyView(
                     HStack(spacing: 8) {
                         STTButton(
-                            title: app.hasGitHubToken ? "Token \(app.githubTokenMasked)" : "Add GitHub token",
+                            title: app.hasGitHubToken ? (app.gitTokens.count > 1 ? "\(app.defaultGitToken?.name ?? "Token") (\(app.gitTokens.count))" : "\(app.defaultGitToken?.name ?? "Token")") : "Add Git token",
                             symbol: "key.fill",
                             kind: .outline
                         ) {

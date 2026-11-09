@@ -1707,11 +1707,7 @@ struct DashboardView: View {
             healthError = nil
 
             // Record history sparklines in AppState
-            app.dashboardCpuHistory.append(h.cpu)
-            if app.dashboardCpuHistory.count > 45 { app.dashboardCpuHistory.removeFirst() }
-
-            app.dashboardRamHistory.append(h.ram)
-            if app.dashboardRamHistory.count > 45 { app.dashboardRamHistory.removeFirst() }
+            app.recordHealthHistory(cpu: h.cpu, ram: h.ram)
         } catch {
             healthError = error.localizedDescription
         }

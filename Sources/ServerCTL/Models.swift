@@ -883,6 +883,10 @@ struct ProjectEntry: Identifiable, Hashable {
         }
     }
 
+    var isGit: Bool {
+        branch != nil || (remote != nil && !remote!.isEmpty)
+    }
+
     var isGitHub: Bool {
         (remote ?? "").localizedCaseInsensitiveContains("github.com")
     }
@@ -999,6 +1003,40 @@ struct ProjectShellScript: Identifiable, Hashable, Codable {
     }
 }
 
+struct GitToken: Identifiable, Codable, Equatable, Hashable {
+    var id: String
+    var name: String
+    var token: String
+    var isDefault: Bool
+    var createdAt: Date
+
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        token: String,
+        isDefault: Bool = false,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.token = token
+        self.isDefault = isDefault
+        self.createdAt = createdAt
+    }
+
+    var masked: String {
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count > 8 else { return "••••••••" }
+        return "\(t.prefix(4))…\(t.suffix(4))"
+    }
+}
+
+struct GitTokenMeta: Codable, Equatable {
+    var id: String
+    var name: String
+    var isDefault: Bool
+    var createdAt: Date
+}
 
 struct GitCommitItem: Identifiable, Hashable {
     var id: String { hash }

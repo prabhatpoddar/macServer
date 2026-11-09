@@ -675,6 +675,8 @@ struct JobTerminalPane: View {
     var projectPath: String? = nil
     var projectName: String? = nil
     var pm2Target: String? = nil
+    var jobKind: String? = nil
+    var initialCommand: String? = nil
     var onCancel: () -> Void
     var onDismiss: (() -> Void)? = nil
     var onMinimize: (() -> Void)? = nil
@@ -693,6 +695,14 @@ struct JobTerminalPane: View {
     @State private var aiError: String? = nil
     @State private var inlineApiKeyInput = ""
     @State private var hasExecutedManual = false
+
+    // Git Token Retry State
+    @State private var retryTokenId: String = ""
+    @State private var showCustomRetryToken = false
+    @State private var retryCustomToken = ""
+    @State private var retryCustomName = ""
+    @State private var retrySetAsDefault = false
+    @State private var isRetryingToken = false
 
     // PM2 Logs streaming state
     @StateObject private var pm2LogsController = LogStreamController()
@@ -851,6 +861,10 @@ struct JobTerminalPane: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
+            if isGitFailure {
+                gitTokenRetryBanner
+            }
+
             // Footer Bar
             HStack(spacing: 12) {
                 // Left: Status details & summary
@@ -925,6 +939,13 @@ struct JobTerminalPane: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
         .onAppear {
+            if retryTokenId.isEmpty {
+                if app.gitTokens.count > 1, let def = app.defaultGitToken {
+                    retryTokenId = app.gitTokens.first(where: { $0.id != def.id })?.id ?? def.id
+                } else if let def = app.defaultGitToken {
+                    retryTokenId = def.id
+                }
+            }
             if let code = controller.exitCode {
                 if code != 0 {
                     resolutionMode = .ai
@@ -1334,6 +1355,153 @@ struct JobTerminalPane: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             withAnimation(.easeInOut(duration: 0.15)) { copyFeedbackTerminal = false }
         }
+    }
+
+    private var isGitFailure: Bool {
+        guard let code = controller.exitCode, code != 0 else { return false }
+        let kind = (jobKind ?? "").lowercased()
+        let isGitKind = kind == "pull" || kind == "push" || kind == "deploy" || kind == "create"
+        let full = controller.lines.map(\.text).joined(separator: "\n").lowercased()
+        let hasGitErr = full.contains("git pull failed") ||
+                        full.contains("git push failed") ||
+                        full.contains("authentication failed") ||
+                        full.contains("invalid username or token") ||
+                        full.contains("bad credentials") ||
+                        full.contains("private repo") ||
+                        full.contains("fatal: repository") ||
+                        full.contains("permission to") ||
+                        full.contains("could not read username") ||
+                        full.contains("403") ||
+                        full.contains("401")
+        return isGitKind || hasGitErr
+    }
+
+    private var gitTokenRetryBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(STT.amber)
+
+                Text("Git Operation Failed · Retry with Alternate Token?")
+                    .font(STT.monoSm)
+                    .fontWeight(.bold)
+                    .foregroundStyle(STT.zinc100)
+
+                Spacer()
+
+                Badge(text: "Auth / Token", kind: .warning)
+            }
+
+            Text("Attempted with default token (\(app.defaultGitToken?.name ?? "Default")). If this repository requires different permissions or access, select another token or add one below to retry.")
+                .font(.system(size: 11))
+                .foregroundStyle(STT.zinc400)
+
+            HStack(spacing: 10) {
+                if !app.gitTokens.isEmpty && !showCustomRetryToken {
+                    Picker("", selection: $retryTokenId) {
+                        ForEach(app.gitTokens) { tok in
+                            Text("\(tok.name) (\(tok.masked))\(tok.isDefault ? " [Default]" : "")")
+                                .tag(tok.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 260)
+
+                    Button("+ New Token") {
+                        showCustomRetryToken = true
+                    }
+                    .buttonStyle(.plain)
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.cyan)
+                } else {
+                    HStack(spacing: 6) {
+                        STTField(label: "", text: $retryCustomName, placeholder: "Label (e.g. Work Org)")
+                            .frame(width: 130)
+                        STTField(label: "", text: $retryCustomToken, placeholder: "ghp_… or github_pat_…", secure: true)
+                            .frame(width: 200)
+                        if !app.gitTokens.isEmpty {
+                            Button("Cancel") {
+                                showCustomRetryToken = false
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        }
+                    }
+                }
+
+                Toggle("Set as default", isOn: $retrySetAsDefault)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.zinc300)
+
+                STTButton(
+                    title: isRetryingToken ? "Retrying…" : "Retry with Token",
+                    symbol: "arrow.clockwise",
+                    kind: .primary,
+                    loading: isRetryingToken
+                ) {
+                    retryWithSelectedToken()
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(red: 45 / 255, green: 25 / 255, blue: 5 / 255).opacity(0.85))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.4), lineWidth: 1))
+        .padding(.horizontal, 14)
+        .padding(.top, 4)
+    }
+
+    private func retryWithSelectedToken() {
+        let chosenTokenString: String
+
+        if showCustomRetryToken || app.gitTokens.isEmpty {
+            let custom = retryCustomToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !custom.isEmpty else { return }
+            let name = retryCustomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Token \(app.gitTokens.count + 1)" : retryCustomName
+            app.addGitToken(name: name, token: custom, setAsDefault: retrySetAsDefault)
+            chosenTokenString = custom
+            showCustomRetryToken = false
+            retryCustomToken = ""
+            retryCustomName = ""
+        } else {
+            let targetId = retryTokenId.isEmpty ? (app.defaultGitToken?.id ?? "") : retryTokenId
+            guard let selected = app.gitTokens.first(where: { $0.id == targetId }) ?? app.gitTokens.first else { return }
+            chosenTokenString = selected.token
+            if retrySetAsDefault {
+                app.setDefaultGitToken(id: selected.id)
+            }
+        }
+
+        let targetPath = projectPath ?? app.projectsRoot
+        let targetPm2 = resolvedPm2Target ?? pm2Target
+        let kind = (jobKind ?? "").lowercased()
+
+        let cmd: String
+        if kind == "pull" {
+            cmd = app.session.gitPullCommand(path: targetPath, githubToken: chosenTokenString)
+        } else if kind == "push" {
+            cmd = app.session.gitPushCommand(path: targetPath, githubToken: chosenTokenString)
+        } else if kind == "deploy" {
+            cmd = app.session.deployCommand(path: targetPath, stack: "node", pm2Target: targetPm2, githubToken: chosenTokenString)
+        } else if let initCmd = initialCommand, !initCmd.isEmpty {
+            if initCmd.contains("export GH_TOKEN=") {
+                let safe = chosenTokenString.replacingOccurrences(of: "'", with: "'\\''")
+                cmd = initCmd.replacingOccurrences(of: #"export GH_TOKEN='[^']*'"#, with: "export GH_TOKEN='\(safe)'", options: .regularExpression)
+            } else {
+                cmd = "\(SSHSession.gitPrelude(token: chosenTokenString))\n\(initCmd)"
+            }
+        } else {
+            cmd = app.session.gitPullCommand(path: targetPath, githubToken: chosenTokenString)
+        }
+
+        hasExecutedManual = true
+        resolutionMode = .manual
+        aiSuggestion = nil
+        controller.exitCode = nil
+        controller.appendAndExecute(session: app.session, workingDirectory: targetPath, command: cmd)
     }
 }
 

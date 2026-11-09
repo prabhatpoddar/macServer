@@ -592,34 +592,237 @@ struct STTModal<Content: View>: View {
 struct GitHubTokenEditor: View {
     @EnvironmentObject var app: AppState
 
+    @State private var newTokenName = ""
+    @State private var newTokenValue = ""
+    @State private var newSetAsDefault = false
+    @State private var showAddForm = false
+    @State private var testingTokenId: String? = nil
+    @State private var tokenTestResults: [String: (valid: Bool, message: String)] = [:]
+    @State private var testingNewToken = false
+    @State private var newTokenTestResult: (valid: Bool, message: String)? = nil
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            STTField(
-                label: "Personal access token",
-                text: $app.githubToken,
-                placeholder: "ghp_… or github_pat_…",
-                secure: true
-            )
-            HStack(spacing: 8) {
-                STTButton(
-                    title: app.githubTokenSaved ? "Update token" : "Save token",
-                    symbol: "checkmark",
-                    kind: .primary,
-                    enabled: !app.githubToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || app.githubTokenSaved
-                ) {
-                    app.saveGitHubToken()
-                }
-                if app.githubTokenSaved {
-                    STTButton(title: "Remove", symbol: "trash", kind: .destructive) {
-                        app.clearGitHubToken()
-                    }
-                    Badge(text: "Keychain", kind: .success)
+        VStack(alignment: .leading, spacing: 14) {
+            // Header info
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GIT TOKENS")
+                        .font(STT.monoXs)
+                        .tracking(1)
+                        .foregroundStyle(STT.zinc400)
+                    Text("OpsDeck always tries your default token first. If it fails, you can retry with another token.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(STT.zinc500)
                 }
                 Spacer()
+                if !showAddForm {
+                    STTButton(title: "Add token", symbol: "plus", kind: .outline) {
+                        showAddForm = true
+                    }
+                }
             }
-            Text("Needs repo access. Stored only on this Mac in Keychain — not written into remotes on the server.")
-                .font(.system(size: 11))
-                .foregroundStyle(STT.zinc500)
+
+            // Saved Tokens List
+            if !app.gitTokens.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(app.gitTokens) { token in
+                        tokenRow(token)
+                    }
+                }
+            } else if !showAddForm {
+                VStack(spacing: 8) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(STT.zinc600)
+                    Text("No Git tokens configured yet")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc400)
+                    STTButton(title: "Add your first token", symbol: "plus", kind: .primary) {
+                        showAddForm = true
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(STT.card)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+            }
+
+            // Add Token Form
+            if showAddForm || app.gitTokens.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(app.gitTokens.isEmpty ? "ADD FIRST GIT TOKEN" : "ADD NEW GIT TOKEN")
+                            .font(STT.monoXs)
+                            .tracking(1)
+                            .foregroundStyle(STT.cyan)
+                        Spacer()
+                        if !app.gitTokens.isEmpty {
+                            Button {
+                                showAddForm = false
+                                newTokenName = ""
+                                newTokenValue = ""
+                                newTokenTestResult = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(STT.zinc400)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        STTField(
+                            label: "Token label / name",
+                            text: $newTokenName,
+                            placeholder: "e.g. Work, Personal, Ops"
+                        )
+                        .frame(maxWidth: .infinity)
+
+                        Toggle("Set as default", isOn: $newSetAsDefault)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc300)
+                            .padding(.top, 14)
+                    }
+
+                    STTField(
+                        label: "Personal access token",
+                        text: $newTokenValue,
+                        placeholder: "ghp_… or github_pat_…",
+                        secure: true
+                    )
+
+                    HStack(spacing: 8) {
+                        STTButton(
+                            title: "Save token",
+                            symbol: "checkmark",
+                            kind: .primary,
+                            enabled: !newTokenValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ) {
+                            app.addGitToken(name: newTokenName, token: newTokenValue, setAsDefault: newSetAsDefault)
+                            newTokenName = ""
+                            newTokenValue = ""
+                            newTokenTestResult = nil
+                            if !app.gitTokens.isEmpty {
+                                showAddForm = false
+                            }
+                        }
+
+                        STTButton(
+                            title: testingNewToken ? "Testing…" : "Test via API",
+                            symbol: "paperplane",
+                            kind: .outline,
+                            enabled: !newTokenValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                            loading: testingNewToken
+                        ) {
+                            testNewToken()
+                        }
+
+                        Spacer()
+                    }
+
+                    if let res = newTokenTestResult {
+                        HStack(spacing: 6) {
+                            Image(systemName: res.valid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(res.valid ? STT.emerald : STT.red)
+                            Text(res.message)
+                                .font(STT.monoXs)
+                                .foregroundStyle(res.valid ? STT.emerald : STT.red)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(12)
+                .background(STT.zinc900)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.cyan.opacity(0.3), lineWidth: 1))
+            }
+        }
+    }
+
+    private func tokenRow(_ token: GitToken) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(token.isDefault ? STT.emerald : STT.zinc400)
+
+                Text(token.name)
+                    .font(STT.monoSm)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(STT.zinc100)
+
+                Text(token.masked)
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc500)
+
+                if token.isDefault {
+                    Badge(text: "Default", kind: .success)
+                }
+
+                Spacer()
+
+                if !token.isDefault {
+                    STTButton(title: "Set default", symbol: "star", kind: .ghost) {
+                        app.setDefaultGitToken(id: token.id)
+                    }
+                }
+
+                STTButton(
+                    title: testingTokenId == token.id ? "Testing…" : "Test",
+                    symbol: "paperplane",
+                    kind: .ghost,
+                    loading: testingTokenId == token.id
+                ) {
+                    testExistingToken(token)
+                }
+
+                STTButton(title: "", symbol: "trash", kind: .destructive) {
+                    app.removeGitToken(id: token.id)
+                }
+            }
+
+            if let result = tokenTestResults[token.id] {
+                HStack(spacing: 5) {
+                    Image(systemName: result.valid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(result.valid ? STT.emerald : STT.red)
+                    Text(result.message)
+                        .font(STT.monoXs)
+                        .foregroundStyle(result.valid ? STT.emerald : STT.red)
+                }
+                .padding(.leading, 20)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(token.isDefault ? STT.zinc800.opacity(0.7) : STT.card)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(token.isDefault ? STT.emerald.opacity(0.3) : STT.border, lineWidth: 1))
+    }
+
+    private func testExistingToken(_ token: GitToken) {
+        testingTokenId = token.id
+        Task {
+            let res = await app.testGitToken(token.token)
+            await MainActor.run {
+                tokenTestResults[token.id] = res
+                testingTokenId = nil
+            }
+        }
+    }
+
+    private func testNewToken() {
+        testingNewToken = true
+        newTokenTestResult = nil
+        Task {
+            let res = await app.testGitToken(newTokenValue)
+            await MainActor.run {
+                newTokenTestResult = res
+                testingNewToken = false
+            }
         }
     }
 }

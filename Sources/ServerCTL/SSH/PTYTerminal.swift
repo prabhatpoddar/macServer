@@ -5,7 +5,6 @@ import Darwin
 final class PTYTerminalController: NSObject, ObservableObject {
     @Published var connected = false
     @Published var error: String?
-    @Published var output = ""
 
     var onRawData: ((Data) -> Void)?
     var onTerminated: (() -> Void)?
@@ -19,6 +18,18 @@ final class PTYTerminalController: NSObject, ObservableObject {
     private let maxChars = 50_000
     private let readQueue = DispatchQueue(label: "com.spacetotech.pty.read", qos: .userInitiated)
 
+    // Thread-safe output buffer without @Published overhead
+    private let outputLock = NSLock()
+    private var _output = ""
+    private var pendingOutputBuffer = ""
+    private var isFlushPending = false
+
+    var output: String {
+        outputLock.lock()
+        defer { outputLock.unlock() }
+        return _output + pendingOutputBuffer
+    }
+
     func start(arguments: [String], sudoPassword: String? = nil, initialCols: Int? = nil, initialRows: Int? = nil) {
         stop()
         error = nil
@@ -28,9 +39,9 @@ final class PTYTerminalController: NSObject, ObservableObject {
         currentRows = rows
 
         if output.isEmpty {
-            output = "Connecting interactive shell…\r\n"
+            appendOutput("Connecting interactive shell…\r\n")
         } else {
-            output += "\r\n— reconnecting —\r\n"
+            appendOutput("\r\n— reconnecting —\r\n")
         }
 
         var mFd: Int32 = -1
@@ -137,19 +148,40 @@ final class PTYTerminalController: NSObject, ObservableObject {
     }
 
     func clear() {
-        DispatchQueue.main.async { [weak self] in
-            self?.output = ""
-        }
+        outputLock.lock()
+        _output = ""
+        pendingOutputBuffer = ""
+        isFlushPending = false
+        outputLock.unlock()
     }
 
     func appendOutput(_ text: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.output += text
-            if self.output.count > self.maxChars {
-                self.output = String(self.output.suffix(self.maxChars - 10_000))
+        outputLock.lock()
+        pendingOutputBuffer += text
+        let shouldSchedule = !isFlushPending
+        if shouldSchedule { isFlushPending = true }
+        outputLock.unlock()
+
+        if shouldSchedule {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.flushOutputBuffer()
             }
         }
+    }
+
+    private func flushOutputBuffer() {
+        outputLock.lock()
+        guard isFlushPending else {
+            outputLock.unlock()
+            return
+        }
+        isFlushPending = false
+        _output += pendingOutputBuffer
+        pendingOutputBuffer = ""
+        if _output.count > maxChars {
+            _output = String(_output.suffix(maxChars - 10_000))
+        }
+        outputLock.unlock()
     }
 
     func stop() {
@@ -186,10 +218,10 @@ final class PTYTerminalController: NSObject, ObservableObject {
             } else {
                 let data = Data(buffer[..<readBytes])
                 
-                // Pass raw binary data to xterm delegate
+                // Pass raw binary data directly to xterm delegate
                 self.onRawData?(data)
 
-                // Maintain raw text log in background for export/copy
+                // Maintain raw text log for export/copy without choking CPU
                 if let str = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
                     let cleaned = Self.stripANSI(str)
                     if !cleaned.isEmpty {
@@ -208,13 +240,28 @@ final class PTYTerminalController: NSObject, ObservableObject {
         source.resume()
     }
 
+    private static let ansiRegex1 = try? NSRegularExpression(pattern: "\\x1B\\[[0-9;?=]*[A-Za-z]")
+    private static let ansiRegex2 = try? NSRegularExpression(pattern: "\\x1B\\][^\u{0007}]*\u{0007}")
+    private static let ansiRegex3 = try? NSRegularExpression(pattern: "\\x1B[()].")
+
     static func stripANSI(_ input: String) -> String {
+        guard !input.isEmpty else { return "" }
+        guard input.contains("\u{001B}") || input.contains("\r") else { return input }
+
         var s = input
-            .replacingOccurrences(of: "\u{001B}\\[[0-9;?=]*[A-Za-z]", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "\u{001B}\\][^\u{0007}]*\u{0007}", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "\u{001B}[()].", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "\r\n", with: "\n")
-        s = s.replacingOccurrences(of: "\r", with: "\n")
-        return s
+        let fullRange = NSRange(location: 0, length: (s as NSString).length)
+        if let r1 = ansiRegex1 {
+            s = r1.stringByReplacingMatches(in: s, options: [], range: fullRange, withTemplate: "")
+        }
+        let range2 = NSRange(location: 0, length: (s as NSString).length)
+        if let r2 = ansiRegex2 {
+            s = r2.stringByReplacingMatches(in: s, options: [], range: range2, withTemplate: "")
+        }
+        let range3 = NSRange(location: 0, length: (s as NSString).length)
+        if let r3 = ansiRegex3 {
+            s = r3.stringByReplacingMatches(in: s, options: [], range: range3, withTemplate: "")
+        }
+        s = s.replacingOccurrences(of: "\r\n", with: "\n")
+        return s.replacingOccurrences(of: "\r", with: "\n")
     }
 }

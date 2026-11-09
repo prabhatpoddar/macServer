@@ -38,6 +38,8 @@ struct AddProjectWizard: View {
     @State private var gitURL = ""
     @State private var folder = ""
     @State private var token = ""
+    @State private var selectedTokenId = ""
+    @State private var useCustomToken = false
     @State private var envText = ""
     @State private var runtime: AddProjectPlan.Runtime = .pm2
     @State private var pm2Name = ""
@@ -83,7 +85,12 @@ struct AddProjectWizard: View {
             .overlay(alignment: .top) { STT.border.frame(height: 1) }
         }
         .onAppear {
-            if token.isEmpty { token = app.githubToken }
+            if let def = app.defaultGitToken {
+                selectedTokenId = def.id
+                token = def.token
+            } else if !app.githubToken.isEmpty {
+                token = app.githubToken
+            }
         }
     }
 
@@ -105,18 +112,65 @@ struct AddProjectWizard: View {
 
     private var tokenStep: some View {
         VStack(alignment: .leading, spacing: 12) {
-            STTField(
-                label: "Personal access token",
-                text: $token,
-                placeholder: "ghp_… or github_pat_…",
-                secure: true,
-                hint: "Needed for private GitHub repos. Stored on this Mac in Keychain — not written into remotes."
-            )
-            HStack(spacing: 8) {
-                if app.githubTokenSaved || !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Badge(text: app.githubTokenSaved ? "Keychain" : "Will save", kind: .success)
+            if !app.gitTokens.isEmpty && !useCustomToken {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Select saved token")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(STT.zinc400)
+
+                    Picker("", selection: $selectedTokenId) {
+                        ForEach(app.gitTokens) { tok in
+                            Text("\(tok.name) (\(tok.masked))\(tok.isDefault ? " [Default]" : "")")
+                                .tag(tok.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .onChange(of: selectedTokenId) { _, newId in
+                        if let found = app.gitTokens.first(where: { $0.id == newId }) {
+                            token = found.token
+                        }
+                    }
+
+                    HStack {
+                        Badge(text: "Keychain Secured", kind: .success)
+                        Spacer()
+                        Button("+ Enter a different token") {
+                            useCustomToken = true
+                            token = ""
+                        }
+                        .buttonStyle(.plain)
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.cyan)
+                    }
                 }
-                Spacer()
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    STTField(
+                        label: "Personal access token",
+                        text: $token,
+                        placeholder: "ghp_… or github_pat_…",
+                        secure: true,
+                        hint: "Needed for private GitHub repos. Stored on this Mac in Keychain — not written into remotes."
+                    )
+                    HStack(spacing: 8) {
+                        if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Badge(text: "Will save", kind: .success)
+                        }
+                        Spacer()
+                        if !app.gitTokens.isEmpty {
+                            Button("Use saved token instead") {
+                                useCustomToken = false
+                                if let def = app.defaultGitToken {
+                                    selectedTokenId = def.id
+                                    token = def.token
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
+                        }
+                    }
+                }
             }
             Text("Leave blank for public repos.")
                 .font(.system(size: 11))
@@ -220,9 +274,8 @@ struct AddProjectWizard: View {
         if step != .runtime, let next = Step(rawValue: step.rawValue + 1) {
             if step == .token {
                 let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty, t != app.githubToken {
-                    app.githubToken = t
-                    app.saveGitHubToken()
+                if useCustomToken && !t.isEmpty {
+                    app.addGitToken(name: "Token for \(resolvedFolder)", token: t, setAsDefault: app.gitTokens.isEmpty)
                 }
             }
             step = next
@@ -236,9 +289,8 @@ struct AddProjectWizard: View {
 
     private func submit() {
         let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !t.isEmpty {
-            app.githubToken = t
-            app.saveGitHubToken()
+        if useCustomToken && !t.isEmpty {
+            app.addGitToken(name: "Token for \(resolvedFolder)", token: t, setAsDefault: app.gitTokens.isEmpty)
         }
         let name = pm2Name.trimmingCharacters(in: .whitespacesAndNewlines)
         let rel: String

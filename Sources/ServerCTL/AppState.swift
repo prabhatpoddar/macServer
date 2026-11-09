@@ -161,6 +161,7 @@ final class AppState: ObservableObject {
     @Published var benchmarkTarget = ""
     @Published var benchmarkSnapshots: [BenchmarkSnapshot] = []
     @Published var sloTargets: SLOTargets = SLOTargets()
+    @Published var gitTokens: [GitToken] = []
     @Published var githubToken = ""
     @Published var githubTokenSaved = false
 
@@ -235,17 +236,27 @@ final class AppState: ObservableObject {
         sudoActive ? STT.rootAccent : STT.cyan
     }
 
+    var defaultGitToken: GitToken? {
+        gitTokens.first(where: { $0.isDefault }) ?? gitTokens.first
+    }
+
     var hasGitHubToken: Bool {
-        githubTokenSaved || !githubToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !gitTokens.isEmpty || githubTokenSaved || !githubToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var githubTokenMasked: String {
+        if let def = defaultGitToken {
+            let t = def.token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard t.count > 8 else { return "\(def.name) (Saved)" }
+            return "\(def.name) (\(t.prefix(4))…\(t.suffix(4)))"
+        }
         let t = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count > 8 else { return githubTokenSaved ? "Saved in Keychain" : "Not set" }
         return "\(t.prefix(4))…\(t.suffix(4))"
     }
 
     static let githubKeychainAccount = "github-pat"
+    static let gitTokensMetaKey = "stt.git_tokens_meta_v1"
 
     var hasGeminiApiKey: Bool {
         geminiApiKeySaved || !geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -292,10 +303,7 @@ final class AppState: ObservableObject {
         if let saved = Keychain.password(account: "sudo:\(account)") {
             sudoPassword = saved
         }
-        if let token = Keychain.password(account: Self.githubKeychainAccount), !token.isEmpty {
-            githubToken = token
-            githubTokenSaved = true
-        }
+        loadGitTokens()
         if let key = Keychain.password(account: Self.geminiKeychainAccount), !key.isEmpty {
             geminiApiKey = key
             geminiApiKeySaved = true
@@ -431,25 +439,136 @@ final class AppState: ObservableObject {
         }
     }
 
-    func saveGitHubToken() {
-        let token = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        githubToken = token
-        if token.isEmpty {
-            Keychain.delete(account: Self.githubKeychainAccount)
+    func loadGitTokens() {
+        var loaded: [GitToken] = []
+        if let data = UserDefaults.standard.data(forKey: Self.gitTokensMetaKey),
+           let metas = try? JSONDecoder().decode([GitTokenMeta].self, from: data) {
+            for meta in metas {
+                if let secret = Keychain.password(account: "github-token-\(meta.id)"), !secret.isEmpty {
+                    loaded.append(GitToken(id: meta.id, name: meta.name, token: secret, isDefault: meta.isDefault, createdAt: meta.createdAt))
+                }
+            }
+        }
+
+        // Migration from legacy single token
+        if loaded.isEmpty {
+            if let legacy = Keychain.password(account: Self.githubKeychainAccount), !legacy.isEmpty {
+                let initial = GitToken(name: "Default Token", token: legacy, isDefault: true)
+                loaded.append(initial)
+                Keychain.save(password: legacy, account: "github-token-\(initial.id)")
+                if let data = try? JSONEncoder().encode([GitTokenMeta(id: initial.id, name: initial.name, isDefault: true, createdAt: initial.createdAt)]) {
+                    UserDefaults.standard.set(data, forKey: Self.gitTokensMetaKey)
+                }
+            }
+        }
+
+        // Ensure at least one is default if list is not empty
+        if !loaded.isEmpty {
+            if !loaded.contains(where: { $0.isDefault }) {
+                loaded[0].isDefault = true
+            }
+        }
+
+        self.gitTokens = loaded
+        syncDefaultTokenState()
+    }
+
+    private func syncDefaultTokenState() {
+        if let def = defaultGitToken {
+            githubToken = def.token
+            githubTokenSaved = true
+            Keychain.save(password: def.token, account: Self.githubKeychainAccount)
+        } else {
+            githubToken = ""
             githubTokenSaved = false
-            showToast("GitHub token removed")
+            Keychain.delete(account: Self.githubKeychainAccount)
+        }
+    }
+
+    func saveGitTokens() {
+        if !gitTokens.isEmpty && !gitTokens.contains(where: { $0.isDefault }) {
+            gitTokens[0].isDefault = true
+        }
+
+        let metas = gitTokens.map { GitTokenMeta(id: $0.id, name: $0.name, isDefault: $0.isDefault, createdAt: $0.createdAt) }
+        if let data = try? JSONEncoder().encode(metas) {
+            UserDefaults.standard.set(data, forKey: Self.gitTokensMetaKey)
+        }
+
+        for token in gitTokens {
+            Keychain.save(password: token.token, account: "github-token-\(token.id)")
+        }
+
+        syncDefaultTokenState()
+    }
+
+    func addGitToken(name: String, token: String, setAsDefault: Bool = false) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            showToast("Token cannot be empty", isError: true)
             return
         }
-        Keychain.save(password: token, account: Self.githubKeychainAccount)
-        githubTokenSaved = true
-        showToast("GitHub token saved in Keychain")
+        let finalName = trimmedName.isEmpty ? "Token \(gitTokens.count + 1)" : trimmedName
+        let isFirst = gitTokens.isEmpty
+        let makeDefault = setAsDefault || isFirst
+
+        if makeDefault {
+            for i in gitTokens.indices { gitTokens[i].isDefault = false }
+        }
+
+        let newToken = GitToken(name: finalName, token: trimmedToken, isDefault: makeDefault)
+        gitTokens.append(newToken)
+        saveGitTokens()
+        showToast(makeDefault ? "Added '\(finalName)' as default token" : "Added token '\(finalName)'")
+    }
+
+    func setDefaultGitToken(id: String) {
+        guard let idx = gitTokens.firstIndex(where: { $0.id == id }) else { return }
+        for i in gitTokens.indices {
+            gitTokens[i].isDefault = (gitTokens[i].id == id)
+        }
+        saveGitTokens()
+        showToast("Set '\(gitTokens[idx].name)' as default token")
+    }
+
+    func removeGitToken(id: String) {
+        guard let idx = gitTokens.firstIndex(where: { $0.id == id }) else { return }
+        let removed = gitTokens.remove(at: idx)
+        Keychain.delete(account: "github-token-\(removed.id)")
+        if removed.isDefault && !gitTokens.isEmpty {
+            gitTokens[0].isDefault = true
+        }
+        saveGitTokens()
+        showToast("Removed token '\(removed.name)'")
+    }
+
+    func saveGitHubToken() {
+        let token = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if token.isEmpty {
+            if let def = defaultGitToken {
+                removeGitToken(id: def.id)
+            }
+            return
+        }
+        if let def = defaultGitToken, let idx = gitTokens.firstIndex(where: { $0.id == def.id }) {
+            gitTokens[idx].token = token
+            saveGitTokens()
+            showToast("Updated default token in Keychain")
+        } else {
+            addGitToken(name: "Default Token", token: token, setAsDefault: true)
+        }
     }
 
     func clearGitHubToken() {
-        githubToken = ""
-        githubTokenSaved = false
-        Keychain.delete(account: Self.githubKeychainAccount)
-        showToast("GitHub token removed")
+        if let def = defaultGitToken {
+            removeGitToken(id: def.id)
+        } else {
+            githubToken = ""
+            githubTokenSaved = false
+            Keychain.delete(account: Self.githubKeychainAccount)
+            showToast("GitHub token removed")
+        }
     }
 
     func openMongo(containerID: String) {
@@ -507,6 +626,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyMongoAvailable(_ running: Bool) {
+        guard mongoAvailable != running else { return }
         mongoAvailable = running
         if !running {
             if page == .mongo { page = .dashboard }
@@ -528,6 +648,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyValkeyAvailable(_ running: Bool) {
+        guard valkeyAvailable != running else { return }
         valkeyAvailable = running
         if !running {
             if page == .valkey { page = .dashboard }
@@ -627,6 +748,7 @@ final class AppState: ObservableObject {
     private func startHeartbeat() {
         heartbeat?.cancel()
         heartbeat = Task { [weak self] in
+            var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 12_000_000_000)
                 guard let self, self.isConnected else { return }
@@ -646,8 +768,11 @@ final class AppState: ObservableObject {
                     }
                     return
                 }
-                await self.refreshMongoAvailability()
-                await self.refreshValkeyAvailability()
+                tick += 1
+                if tick % 5 == 0 {
+                    await self.refreshMongoAvailability()
+                    await self.refreshValkeyAvailability()
+                }
                 await self.checkUptimeTargets()
                 await self.pollBackgroundAlertsAndLogins()
             }
@@ -754,8 +879,8 @@ final class AppState: ObservableObject {
         }
     }
 
-    func testGitHubToken() async -> (valid: Bool, message: String) {
-        let token = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    func testGitToken(_ tokenString: String) async -> (valid: Bool, message: String) {
+        let token = tokenString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return (false, "No GitHub token configured") }
         do {
             let cmd = "curl -s -H 'Authorization: token \(token)' https://api.github.com/user"
@@ -773,11 +898,17 @@ final class AppState: ObservableObject {
             } else if output.contains("Bad credentials") {
                 return (false, "Bad credentials — token invalid or expired")
             } else {
-                return (false, "Unexpected response from GitHub API")
+                let clean = output.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                return (false, "Validation response: \(clean.prefix(60))…")
             }
         } catch {
             return (false, "Connection error: \(error.localizedDescription)")
         }
+    }
+
+    func testGitHubToken() async -> (valid: Bool, message: String) {
+        let token = defaultGitToken?.token ?? githubToken
+        return await testGitToken(token)
     }
 
     func clearSavedCredentials() {
@@ -1693,57 +1824,69 @@ final class AppState: ObservableObject {
                 }
             }
         }
-        self.uptimeTargets = updated
+        if !updated.isEmpty {
+            self.uptimeTargets = updated
+        }
+    }
+
+    func recordHealthHistory(cpu: Double, ram: Double) {
+        dashboardCpuHistory.append(cpu)
+        if dashboardCpuHistory.count > 45 { dashboardCpuHistory.removeFirst() }
+        dashboardRamHistory.append(ram)
+        if dashboardRamHistory.count > 45 { dashboardRamHistory.removeFirst() }
     }
 
     func evaluateHealthTelemetry(cpu: Double, ram: Double, disk: Double) {
-        if let cpuRule = healthAlertRules.first(where: { $0.metricName == "CPU Usage" }), cpuRule.isEnabled {
-            if cpu > cpuRule.thresholdPercent {
-                if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "CPU Usage" }) {
+        if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "CPU Usage" }), healthAlertRules[idx].isEnabled {
+            let threshold = healthAlertRules[idx].thresholdPercent
+            if cpu > threshold {
+                if !healthAlertRules[idx].isTriggered {
                     healthAlertRules[idx].isTriggered = true
                     healthAlertRules[idx].lastTriggeredAt = Date()
                 }
                 NotificationManager.shared.sendNotification(
                     title: "🔥 High CPU Usage Alert",
-                    body: String(format: "Server CPU load is at %.1f%% (threshold: %.0f%%)", cpu, cpuRule.thresholdPercent),
+                    body: String(format: "Server CPU load is at %.1f%% (threshold: %.0f%%)", cpu, threshold),
                     identifierKey: "alert_cpu_high",
                     cooldownSeconds: 300
                 )
-            } else if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "CPU Usage" }) {
+            } else if healthAlertRules[idx].isTriggered {
                 healthAlertRules[idx].isTriggered = false
             }
         }
 
-        if let ramRule = healthAlertRules.first(where: { $0.metricName == "Memory Usage" }), ramRule.isEnabled {
-            if ram > ramRule.thresholdPercent {
-                if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Memory Usage" }) {
+        if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Memory Usage" }), healthAlertRules[idx].isEnabled {
+            let threshold = healthAlertRules[idx].thresholdPercent
+            if ram > threshold {
+                if !healthAlertRules[idx].isTriggered {
                     healthAlertRules[idx].isTriggered = true
                     healthAlertRules[idx].lastTriggeredAt = Date()
                 }
                 NotificationManager.shared.sendNotification(
                     title: "🧠 High Memory Usage Alert",
-                    body: String(format: "Server RAM usage is at %.1f%% (threshold: %.0f%%)", ram, ramRule.thresholdPercent),
+                    body: String(format: "Server RAM usage is at %.1f%% (threshold: %.0f%%)", ram, threshold),
                     identifierKey: "alert_ram_high",
                     cooldownSeconds: 300
                 )
-            } else if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Memory Usage" }) {
+            } else if healthAlertRules[idx].isTriggered {
                 healthAlertRules[idx].isTriggered = false
             }
         }
 
-        if let diskRule = healthAlertRules.first(where: { $0.metricName == "Disk Usage" }), diskRule.isEnabled {
-            if disk > diskRule.thresholdPercent {
-                if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Disk Usage" }) {
+        if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Disk Usage" }), healthAlertRules[idx].isEnabled {
+            let threshold = healthAlertRules[idx].thresholdPercent
+            if disk > threshold {
+                if !healthAlertRules[idx].isTriggered {
                     healthAlertRules[idx].isTriggered = true
                     healthAlertRules[idx].lastTriggeredAt = Date()
                 }
                 NotificationManager.shared.sendNotification(
                     title: "💾 Storage Warning: Disk Full",
-                    body: String(format: "Server disk usage is at %.1f%% (threshold: %.0f%%)", disk, diskRule.thresholdPercent),
+                    body: String(format: "Server disk usage is at %.1f%% (threshold: %.0f%%)", disk, threshold),
                     identifierKey: "alert_disk_high",
                     cooldownSeconds: 300
                 )
-            } else if let idx = healthAlertRules.firstIndex(where: { $0.metricName == "Disk Usage" }) {
+            } else if healthAlertRules[idx].isTriggered {
                 healthAlertRules[idx].isTriggered = false
             }
         }
@@ -1801,7 +1944,9 @@ final class AppState: ObservableObject {
         }
 
         knownSessionKeys = currentKeys
-        activeSessions = currentSessions
+        if activeSessions != currentSessions {
+            activeSessions = currentSessions
+        }
     }
 
     func refreshActiveSessions() async {

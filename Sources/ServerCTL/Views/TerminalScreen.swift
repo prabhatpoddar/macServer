@@ -115,22 +115,13 @@ struct TerminalScreen: View {
         return nil
     }
 
-    private var displayedOutputText: String {
-        guard let raw = activeTab?.terminal.output else { return "" }
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isFilterMode && !q.isEmpty {
-            let lines = raw.components(separatedBy: .newlines)
-            let filtered = lines.filter { $0.localizedCaseInsensitiveContains(q) }
-            return filtered.joined(separator: "\n")
-        }
-        return raw.isEmpty ? " " : raw
-    }
-
     private var matchCountInfo: String {
         guard let raw = activeTab?.terminal.output, !searchQuery.isEmpty else { return "" }
         let q = searchQuery.lowercased()
-        let lines = raw.components(separatedBy: .newlines)
-        let count = lines.filter { $0.lowercased().contains(q) }.count
+        var count = 0
+        raw.enumerateLines { line, _ in
+            if line.lowercased().contains(q) { count += 1 }
+        }
         return "\(count) line\(count == 1 ? "" : "s") matched"
     }
 

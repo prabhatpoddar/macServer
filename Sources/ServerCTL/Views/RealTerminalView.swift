@@ -3,7 +3,7 @@ import WebKit
 import Combine
 
 struct RealTerminalView: NSViewRepresentable {
-    @ObservedObject var terminalController: PTYTerminalController
+    var terminalController: PTYTerminalController
     var fontSize: Double = 13.0
     var onCommandSubmitted: ((String) -> Void)?
 
@@ -11,11 +11,14 @@ struct RealTerminalView: NSViewRepresentable {
         var parent: RealTerminalView
         weak var webView: WKWebView?
         var isReady = false
+        var lastFontSize: Double = 13.0
         var pendingData: [Data] = []
+        private var isFlushQueued = false
         private var commandAccumulator = ""
 
         init(_ parent: RealTerminalView) {
             self.parent = parent
+            self.lastFontSize = parent.fontSize
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -68,26 +71,36 @@ struct RealTerminalView: NSViewRepresentable {
         }
 
         func writeData(_ data: Data) {
-            guard isReady, let webView = webView else {
+            guard isReady, let _ = webView else {
                 pendingData.append(data)
                 return
             }
-            let base64 = data.base64EncodedString()
+            pendingData.append(data)
+            if !isFlushQueued {
+                isFlushQueued = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.flushPendingData()
+                }
+            }
+        }
+
+        func flushPendingData() {
+            isFlushQueued = false
+            guard isReady, let webView = webView, !pendingData.isEmpty else { return }
+            var combined = Data()
+            for chunk in pendingData {
+                combined.append(chunk)
+            }
+            pendingData.removeAll(keepingCapacity: true)
+
+            guard !combined.isEmpty else { return }
+            let base64 = combined.base64EncodedString()
             let js = "if (window.termWriteBase64) window.termWriteBase64('\(base64)');"
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
 
-        func flushPendingData() {
-            guard isReady, let webView = webView else { return }
-            for data in pendingData {
-                let base64 = data.base64EncodedString()
-                let js = "if (window.termWriteBase64) window.termWriteBase64('\(base64)');"
-                webView.evaluateJavaScript(js, completionHandler: nil)
-            }
-            pendingData.removeAll()
-        }
-
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            lastFontSize = parent.fontSize
             let js = """
             if (window.updateFontSize) window.updateFontSize(\(parent.fontSize));
             if (window.fitTerminal) window.fitTerminal();
@@ -117,9 +130,7 @@ struct RealTerminalView: NSViewRepresentable {
 
         // Wire raw PTY data callback from Swift controller to coordinator
         terminalController.onRawData = { [weak coordinator = context.coordinator] data in
-            DispatchQueue.main.async {
-                coordinator?.writeData(data)
-            }
+            coordinator?.writeData(data)
         }
 
         let html = TerminalHTMLProvider.html(fontSize: fontSize)
@@ -133,16 +144,14 @@ struct RealTerminalView: NSViewRepresentable {
         context.coordinator.webView = nsView
 
         terminalController.onRawData = { [weak coordinator = context.coordinator] data in
-            DispatchQueue.main.async {
-                coordinator?.writeData(data)
-            }
+            coordinator?.writeData(data)
         }
 
-        let js = """
-        if (window.updateFontSize) window.updateFontSize(\(fontSize));
-        if (window.fitTerminal) window.fitTerminal();
-        """
-        nsView.evaluateJavaScript(js, completionHandler: nil)
+        if context.coordinator.lastFontSize != fontSize {
+            context.coordinator.lastFontSize = fontSize
+            let js = "if (window.updateFontSize) window.updateFontSize(\(fontSize));"
+            nsView.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 }
 

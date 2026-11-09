@@ -22,6 +22,8 @@ struct ProjectDetailView: View {
     @State private var envError: String?
     @State private var envBusy = false
     @State private var files: [RemoteFile] = []
+    @State private var currentFilesPath: String = ""
+    @State private var showTokenSheet: Bool = false
     @State private var fileError: String?
     @State private var fileSearchQuery = ""
     @State private var editing: RemoteFile?
@@ -72,6 +74,22 @@ struct ProjectDetailView: View {
         return files.filter { file in
             (!file.name.hasPrefix(".") || file.name == ".env") && file.name.lowercased().contains(q)
         }
+    }
+
+    private var fileBreadcrumbs: [(name: String, path: String)] {
+        let root = project.path
+        let curr = currentFilesPath.isEmpty ? root : currentFilesPath
+        guard curr != root else { return [(name: project.name, path: root)] }
+
+        var crumbs: [(name: String, path: String)] = [(name: project.name, path: root)]
+        let rel = curr.hasPrefix(root) ? String(curr.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")) : curr
+        let parts = rel.split(separator: "/").map(String.init)
+        var acc = root
+        for part in parts {
+            acc += "/" + part
+            crumbs.append((name: part, path: acc))
+        }
+        return crumbs
     }
 
     var body: some View {
@@ -147,6 +165,18 @@ struct ProjectDetailView: View {
                 type: project.dockerName != nil ? "docker" : "pm2"
             ) {
                 pm2("restart")
+            }
+        }
+        .sheet(isPresented: $showTokenSheet) {
+            STTModal(
+                title: "Git Tokens",
+                subtitle: "Manage personal access tokens for git pull, push, and deploy",
+                width: 540,
+                height: 480,
+                onClose: { showTokenSheet = false }
+            ) {
+                GitHubTokenEditor()
+                    .padding(20)
             }
         }
     }
@@ -260,6 +290,47 @@ struct ProjectDetailView: View {
                         }
                         .menuStyle(.borderlessButton)
                     }
+                }
+                if project.isGit {
+                    Menu {
+                        Section("Default Git Token") {
+                            ForEach(app.gitTokens) { tok in
+                                Button {
+                                    app.setDefaultGitToken(id: tok.id)
+                                } label: {
+                                    HStack {
+                                        Text("\(tok.name) (\(tok.masked))")
+                                        if tok.isDefault {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("Manage Git Tokens…") {
+                            showTokenSheet = true
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "key.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(app.hasGitHubToken ? STT.emerald : STT.amber)
+                            Text(app.defaultGitToken?.name ?? (app.hasGitHubToken ? "Git Token" : "No Token"))
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc300)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8))
+                                .foregroundStyle(STT.zinc500)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(STT.zinc800)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("Git Token used for pull, push and deploy")
                 }
                 STTButton(title: "Terminal", symbol: "terminal", kind: .ghost) {
                     tab = .terminal
@@ -672,60 +743,149 @@ struct ProjectDetailView: View {
 
     private var filesPane: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                STTSearchField(text: $fileSearchQuery, placeholder: "Search files…", width: 240)
+            HStack(spacing: 12) {
+                STTSearchField(text: $fileSearchQuery, placeholder: "Search files in folder…", width: 240)
                 Spacer()
-                STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost) { Task { await loadFiles() } }
+                STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .ghost) {
+                    Task { await loadFiles() }
+                }
             }
+
+            // Breadcrumb Navigation Bar & Up Button
+            HStack(spacing: 8) {
+                if !currentFilesPath.isEmpty && currentFilesPath != project.path {
+                    Button {
+                        let parent = (currentFilesPath as NSString).deletingLastPathComponent
+                        let target = parent.count >= project.path.count ? parent : project.path
+                        Task { await loadFiles(path: target) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Up")
+                                .font(STT.monoXs)
+                        }
+                        .foregroundStyle(STT.zinc300)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(STT.zinc800)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Go to parent directory")
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(fileBreadcrumbs.enumerated()), id: \.offset) { i, crumb in
+                            let isLast = i == fileBreadcrumbs.count - 1
+                            Button {
+                                if !isLast {
+                                    Task { await loadFiles(path: crumb.path) }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if i == 0 {
+                                        Image(systemName: "folder.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(STT.amber)
+                                    }
+                                    Text(crumb.name)
+                                        .font(STT.monoSm)
+                                        .foregroundStyle(isLast ? STT.cyan : STT.zinc400)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isLast)
+
+                            if !isLast {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8))
+                                    .foregroundStyle(STT.zinc600)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(STT.zinc900.opacity(0.6))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
 
             if let fileError { ErrorBanner(text: fileError) }
 
             ScrollView {
                 VStack(spacing: 0) {
-                    ForEach(filteredFiles) { file in
-                        Button {
-                            if !file.isDirectory { Task { await openFile(file) } }
-                        } label: {
-                            HStack {
-                                Image(systemName: fileIcon(file.name, isDir: file.isDirectory))
-                                    .foregroundStyle(file.isDirectory ? STT.amber : STT.cyan)
-                                    .frame(width: 18)
-                                Text(file.name)
-                                    .font(STT.monoSm)
-                                    .foregroundStyle(STT.zinc200)
-                                Spacer()
-                                if !file.isDirectory {
-                                    if file.name.hasSuffix(".sh") {
-                                        Button {
-                                            runShellFile(file)
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: "play.fill")
-                                                    .font(.system(size: 8))
-                                                Text("Run")
-                                                    .font(STT.monoXs)
-                                            }
-                                            .foregroundStyle(STT.emerald)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(STT.emerald.opacity(0.12))
-                                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Run \(file.name)")
-                                    }
-                                    Text(Formatters.bytes(file.size))
-                                        .font(STT.monoXs)
-                                        .foregroundStyle(STT.zinc600)
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(height: 34)
-                            .contentShape(Rectangle())
+                    if filteredFiles.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 28))
+                                .foregroundStyle(STT.zinc600)
+                            Text("No files or folders here")
+                                .font(STT.monoSm)
+                                .foregroundStyle(STT.zinc500)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(file.isDirectory)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
+                    } else {
+                        ForEach(filteredFiles) { file in
+                            Button {
+                                if file.isDirectory {
+                                    Task { await loadFiles(path: file.path) }
+                                } else {
+                                    Task { await openFile(file) }
+                                }
+                            } label: {
+                                HStack {
+                                    Image(systemName: fileIcon(file.name, isDir: file.isDirectory))
+                                        .foregroundStyle(file.isDirectory ? STT.amber : STT.cyan)
+                                        .frame(width: 18)
+                                    Text(file.name)
+                                        .font(STT.monoSm)
+                                        .foregroundStyle(STT.zinc200)
+                                    Spacer()
+                                    if file.isDirectory {
+                                        HStack(spacing: 4) {
+                                            Text("Folder")
+                                                .font(STT.monoXs)
+                                                .foregroundStyle(STT.zinc600)
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(STT.zinc500)
+                                        }
+                                    } else {
+                                        if file.name.hasSuffix(".sh") {
+                                            Button {
+                                                runShellFile(file)
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Image(systemName: "play.fill")
+                                                        .font(.system(size: 8))
+                                                    Text("Run")
+                                                        .font(STT.monoXs)
+                                                }
+                                                .foregroundStyle(STT.emerald)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3)
+                                                .background(STT.emerald.opacity(0.12))
+                                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.emerald.opacity(0.3), lineWidth: 1))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Run \(file.name)")
+                                        }
+                                        Text(Formatters.bytes(file.size))
+                                            .font(STT.monoXs)
+                                            .foregroundStyle(STT.zinc600)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 34)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
                 .background(STT.card)
@@ -1015,6 +1175,7 @@ struct ProjectDetailView: View {
         onSelectProject?(newProject)
 
         // Reset project-specific caches
+        currentFilesPath = newProject.path
         envText = ""
         envSaved = ""
         envError = nil
@@ -1041,6 +1202,9 @@ struct ProjectDetailView: View {
     }
 
     private func bootstrap() async {
+        if currentFilesPath.isEmpty || !currentFilesPath.hasPrefix(project.path) {
+            currentFilesPath = project.path
+        }
         do {
             var pm2: [PM2Process] = []
             var docker: [DockerContainer] = []
@@ -1169,11 +1333,15 @@ struct ProjectDetailView: View {
         }
     }
 
-    private func loadFiles() async {
+    private func loadFiles(path: String? = nil) async {
+        let target = path ?? (currentFilesPath.isEmpty ? project.path : currentFilesPath)
+        currentFilesPath = target
         do {
-            files = try await app.session.listFiles(path: project.path)
+            files = try await app.session.listFiles(path: target)
             fileError = nil
-            self.shellScripts = await app.session.fetchProjectShellScripts(path: project.path)
+            if target == project.path {
+                self.shellScripts = await app.session.fetchProjectShellScripts(path: project.path)
+            }
         } catch {
             fileError = error.localizedDescription
         }
