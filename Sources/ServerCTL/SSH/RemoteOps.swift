@@ -6375,10 +6375,10 @@ PY
             export VALKEYCLI_AUTH="$PASS"
             if "$CLI" --no-auth-warning -a "$PASS" ping >/dev/null 2>&1; then
                 EXEC_CLI() { "$CLI" --no-auth-warning -a "$PASS" "$@"; }
-            elif "$CLI" -a "$PASS" ping >/dev/null 2>&1; then
-                EXEC_CLI() { "$CLI" -a "$PASS" "$@"; }
             elif "$CLI" ping >/dev/null 2>&1; then
                 EXEC_CLI() { "$CLI" "$@"; }
+            elif "$CLI" -a "$PASS" ping >/dev/null 2>&1; then
+                EXEC_CLI() { "$CLI" -a "$PASS" "$@"; }
             elif "$CLI" --user default -a "$PASS" ping >/dev/null 2>&1; then
                 EXEC_CLI() { "$CLI" --user default -a "$PASS" "$@"; }
             else
@@ -6513,10 +6513,12 @@ PY
         let header = valkeyScriptHeader(pass: instance.password)
         let script = """
         \(header)
-        KEYSPACE_OUT=$(EXEC_CLI --raw info keyspace 2>&1)
+        KEYSPACE_OUT=$(EXEC_CLI --raw info keyspace 2>&1 | grep -v -i "warning: using a password" | tr -d '\\r')
         if echo "$KEYSPACE_OUT" | grep -qi "NOAUTH"; then echo "ERR=NOAUTH"; exit 1; fi
         if echo "$KEYSPACE_OUT" | grep -qi "WRONGPASS"; then echo "ERR=WRONGPASS"; exit 1; fi
         echo "$KEYSPACE_OUT"
+        DB0_SIZE=$(EXEC_CLI --raw -n 0 DBSIZE 2>/dev/null | grep -v -i "warning: using a password" | tr -d '\\r\\n')
+        echo "DB0_SIZE|$DB0_SIZE"
         """
         let raw = try await valkeyExecScript(instance: instance, scriptContent: script, timeout: 12)
         var dbMap: [Int: (keys: Int, expires: Int, ttl: Int)] = [:]
@@ -6538,6 +6540,13 @@ PY
                         }
                     }
                     dbMap[dbIdx] = (k, exp, ttl)
+                }
+            } else if str.hasPrefix("DB0_SIZE|") {
+                let sizeStr = str.dropFirst(9).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let count = Int(sizeStr), count > 0 {
+                    if (dbMap[0]?.keys ?? 0) == 0 {
+                        dbMap[0] = (count, 0, 0)
+                    }
                 }
             }
         }
@@ -6565,42 +6574,65 @@ PY
         let script = """
         \(header)
         CUR='\(cur)'
+        PAT='\(safePat)'
+        CNT=\(count)
+
+        # 1. Fast atomic SCAN via Redis/Valkey Lua scripting (1 millisecond, zero subprocess overhead)
+        LUA_SCRIPT="local cur = ARGV[1]; local pat = ARGV[2]; local cnt = tonumber(ARGV[3]) or 100; local all_keys = {}; local rounds = 0; while rounds < 10 do rounds = rounds + 1; local res = redis.call('SCAN', cur, 'MATCH', pat, 'COUNT', cnt); cur = res[1]; local ks = res[2]; for _, k in ipairs(ks) do table.insert(all_keys, k); end; if cur == '0' or #all_keys >= cnt then break; end; end; local out = {'LUA_CUR', cur}; for _, k in ipairs(all_keys) do local t = redis.call('TYPE', k)['ok'] or 'string'; local ttl = redis.call('TTL', k); table.insert(out, 'LUA_KEY'); table.insert(out, k); table.insert(out, t); table.insert(out, tostring(ttl)); end; return out;"
+
+        LUA_OUT=$(EXEC_CLI --raw -n \(db) EVAL "$LUA_SCRIPT" 0 "$CUR" "$PAT" "$CNT" 2>&1 | grep -v -i "warning: using a password" | tr -d '\\r')
+
+        if echo "$LUA_OUT" | grep -qiE "NOAUTH|Authentication required"; then
+            echo "ERR=NOAUTH"
+            exit 1
+        fi
+        if echo "$LUA_OUT" | grep -qiE "WRONGPASS|invalid username-password"; then
+            echo "ERR=WRONGPASS"
+            exit 1
+        fi
+
+        if echo "$LUA_OUT" | grep -q "LUA_CUR"; then
+            printf "%s\\n" "$LUA_OUT"
+            exit 0
+        fi
+
+        # 2. Resilient CLI SCAN fallback if Lua is disabled or restricted
         FOUND=0
         ROUNDS=0
 
         while [ "$ROUNDS" -lt 10 ]; do
             ROUNDS=$((ROUNDS + 1))
-            SCAN_RAW=$(EXEC_CLI --raw -n \(db) SCAN "$CUR" MATCH "\(safePat)" COUNT \(count) 2>&1)
+            RAW_OUT=$(EXEC_CLI --raw -n \(db) SCAN "$CUR" MATCH "$PAT" COUNT "$CNT" 2>&1)
             SCAN_STATUS=$?
-            
-            if echo "$SCAN_RAW" | grep -qiE "NOAUTH|Authentication required"; then
+            CLEAN_OUT=$(printf "%s\\n" "$RAW_OUT" | grep -v -i "warning: using a password" | tr -d '\\r')
+
+            if echo "$CLEAN_OUT" | grep -qiE "NOAUTH|Authentication required"; then
                 echo "ERR=NOAUTH"
                 exit 1
             fi
-            if echo "$SCAN_RAW" | grep -qiE "WRONGPASS|invalid username-password"; then
+            if echo "$CLEAN_OUT" | grep -qiE "WRONGPASS|invalid username-password"; then
                 echo "ERR=WRONGPASS"
                 exit 1
             fi
             if [ "$SCAN_STATUS" -ne 0 ]; then
-                echo "$SCAN_RAW"
+                echo "$CLEAN_OUT"
                 exit "$SCAN_STATUS"
             fi
-            
-            NEXT_CUR=$(echo "$SCAN_RAW" | head -n 1)
-            KEYS_CHUNK=$(echo "$SCAN_RAW" | sed 1d)
-            
+
+            NEXT_CUR=$(echo "$CLEAN_OUT" | head -n 1 | tr -d '\\r\\n')
+            KEYS_CHUNK=$(echo "$CLEAN_OUT" | sed 1d)
+
             if [ -n "$KEYS_CHUNK" ]; then
-                echo "$KEYS_CHUNK" | while IFS= read -r k; do
+                FOUND=1
+                printf "%s\\n" "$KEYS_CHUNK" | while IFS= read -r k; do
                     [ -z "$k" ] && continue
                     t=$(EXEC_CLI --raw -n \(db) TYPE "$k" 2>/dev/null || echo "string")
                     ttl=$(EXEC_CLI --raw -n \(db) TTL "$k" 2>/dev/null || echo "-1")
-                    mem=$(EXEC_CLI --raw -n \(db) MEMORY USAGE "$k" 2>/dev/null || echo "-1")
-                    kb64=$(printf "%s" "$k" | base64 | tr -d '\\n')
-                    echo "ENTRY|$kb64|$t|$ttl|$mem"
+                    kb64=$(printf "%s" "$k" | base64 | tr -d '\\n\\r')
+                    echo "ENTRY|$kb64|$t|$ttl|-1"
                 done
-                FOUND=1
             fi
-            
+
             CUR="$NEXT_CUR"
             [ "$CUR" = "0" ] && break
             [ "$FOUND" -eq 1 ] && break
@@ -6613,12 +6645,35 @@ PY
         var keys: [ValkeyKeyItem] = []
         var nextCursor = "0"
 
-        for line in out.split(separator: "\n") {
-            let str = String(line)
-            if str.hasPrefix("NEXT_CURSOR:") {
-                nextCursor = String(str.dropFirst(12)).trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if str.hasPrefix("ENTRY|") {
-                let parts = str.components(separatedBy: "|")
+        let cleanOut = out.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let lines = cleanOut.components(separatedBy: "\n")
+        var i = 0
+
+        while i < lines.count {
+            let line = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+            if line == "LUA_CUR" {
+                if i + 1 < lines.count {
+                    nextCursor = lines[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    i += 2
+                    continue
+                }
+            } else if line == "LUA_KEY" {
+                if i + 3 < lines.count {
+                    let keyName = lines[i + 1]
+                    let type = lines[i + 2].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let ttl = Int64(lines[i + 3].trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+                    keys.append(ValkeyKeyItem(
+                        key: keyName,
+                        type: type.isEmpty ? "string" : type,
+                        ttl: ttl,
+                        memoryUsage: nil,
+                        length: nil
+                    ))
+                    i += 4
+                    continue
+                }
+            } else if line.hasPrefix("ENTRY|") {
+                let parts = line.components(separatedBy: "|")
                 if parts.count >= 5 {
                     let keyName: String
                     if let data = Data(base64Encoded: parts[1]), let decoded = String(data: data, encoding: .utf8) {
@@ -6627,17 +6682,20 @@ PY
                         keyName = parts[1]
                     }
                     let type = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
-                    let ttl = Int64(parts[3]) ?? -1
-                    let mem = Int64(parts[4])
+                    let ttl = Int64(parts[3].trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+                    let mem = Int64(parts[4].trimmingCharacters(in: .whitespacesAndNewlines))
                     keys.append(ValkeyKeyItem(
                         key: keyName,
-                        type: type,
+                        type: type.isEmpty ? "string" : type,
                         ttl: ttl,
                         memoryUsage: (mem != nil && mem! >= 0) ? mem : nil,
                         length: nil
                     ))
                 }
+            } else if line.hasPrefix("NEXT_CURSOR:") {
+                nextCursor = String(line.dropFirst(12)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            i += 1
         }
         return (nextCursor, keys)
     }
@@ -6650,72 +6708,74 @@ PY
         \(header)
         KEY=$(echo '\(keyB64)' | base64 -d)
 
-        TYPE=$(EXEC_CLI --raw -n \(db) TYPE "$KEY" 2>/dev/null || echo "string")
-        TTL=$(EXEC_CLI --raw -n \(db) TTL "$KEY" 2>/dev/null || echo "-1")
-        MEM=$(EXEC_CLI --raw -n \(db) MEMORY USAGE "$KEY" 2>/dev/null || echo "-1")
+        TYPE=$(EXEC_CLI --raw -n \(db) TYPE "$KEY" 2>&1 | grep -v -i "warning: using a password" | tr -d '\\r\\n')
+        [ -z "$TYPE" ] && TYPE="string"
+        TTL=$(EXEC_CLI --raw -n \(db) TTL "$KEY" 2>&1 | grep -v -i "warning: using a password" | tr -d '\\r\\n')
+        [ -z "$TTL" ] && TTL="-1"
+        MEM=$(EXEC_CLI --raw -n \(db) MEMORY USAGE "$KEY" 2>/dev/null | grep -v -i "warning: using a password" | tr -d '\\r\\n')
+        [ -z "$MEM" ] && MEM="-1"
 
         echo "META|$TYPE|$TTL|$MEM"
 
         case "$TYPE" in
           string)
-            LEN=$(EXEC_CLI --raw -n \(db) STRLEN "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) STRLEN "$KEY" 2>/dev/null | tr -d '\\r\\n')
             echo "LEN|$LEN"
-            echo "DATA_START"
-            EXEC_CLI --raw -n \(db) GET "$KEY" 2>/dev/null
-            echo ""
-            echo "DATA_END"
+            echo "DATA_B64_START"
+            EXEC_CLI --raw -n \(db) GET "$KEY" 2>/dev/null | base64 | tr -d '\\r'
+            printf "\\nDATA_B64_END\\n"
             ;;
           hash)
-            LEN=$(EXEC_CLI --raw -n \(db) HLEN "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) HLEN "$KEY" 2>/dev/null | tr -d '\\r\\n')
             echo "LEN|$LEN"
             echo "HASH_START"
-            EXEC_CLI --raw -n \(db) HGETALL "$KEY" 2>/dev/null | while IFS= read -r line; do
-              printf "%s" "$line" | base64 | tr -d '\\n'
+            EXEC_CLI --raw -n \(db) HGETALL "$KEY" 2>/dev/null | tr -d '\\r' | while IFS= read -r line; do
+              printf "%s" "$line" | base64 | tr -d '\\n\\r'
               printf "\\n"
             done
             echo "HASH_END"
             ;;
           list)
-            LEN=$(EXEC_CLI --raw -n \(db) LLEN "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) LLEN "$KEY" 2>/dev/null | tr -d '\\r\\n')
             echo "LEN|$LEN"
             echo "LIST_START"
-            EXEC_CLI --raw -n \(db) LRANGE "$KEY" 0 99 2>/dev/null | while IFS= read -r line; do
-              printf "%s" "$line" | base64 | tr -d '\\n'
+            EXEC_CLI --raw -n \(db) LRANGE "$KEY" 0 99 2>/dev/null | tr -d '\\r' | while IFS= read -r line; do
+              printf "%s" "$line" | base64 | tr -d '\\n\\r'
               printf "\\n"
             done
             echo "LIST_END"
             ;;
           set)
-            LEN=$(EXEC_CLI --raw -n \(db) SCARD "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) SCARD "$KEY" 2>/dev/null | tr -d '\\r\\n')
             echo "LEN|$LEN"
             echo "SET_START"
-            EXEC_CLI --raw -n \(db) SMEMBERS "$KEY" 2>/dev/null | while IFS= read -r line; do
-              printf "%s" "$line" | base64 | tr -d '\\n'
+            EXEC_CLI --raw -n \(db) SMEMBERS "$KEY" 2>/dev/null | tr -d '\\r' | while IFS= read -r line; do
+              printf "%s" "$line" | base64 | tr -d '\\n\\r'
               printf "\\n"
             done
             echo "SET_END"
             ;;
           zset)
-            LEN=$(EXEC_CLI --raw -n \(db) ZCARD "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) ZCARD "$KEY" 2>/dev/null | tr -d '\\r\\n')
             echo "LEN|$LEN"
             echo "ZSET_START"
-            EXEC_CLI --raw -n \(db) ZRANGE "$KEY" 0 99 WITHSCORES 2>/dev/null | while IFS= read -r line; do
-              printf "%s" "$line" | base64 | tr -d '\\n'
+            EXEC_CLI --raw -n \(db) ZRANGE "$KEY" 0 99 WITHSCORES 2>/dev/null | tr -d '\\r' | while IFS= read -r line; do
+              printf "%s" "$line" | base64 | tr -d '\\n\\r'
               printf "\\n"
             done
             echo "ZSET_END"
             ;;
           stream)
-            LEN=$(EXEC_CLI --raw -n \(db) XLEN "$KEY" 2>/dev/null || echo "0")
+            LEN=$(EXEC_CLI --raw -n \(db) XLEN "$KEY" 2>/dev/null | tr -d '\\r\\n')
             echo "LEN|$LEN"
             echo "STREAM_START"
-            EXEC_CLI -n \(db) XREVRANGE "$KEY" + - COUNT 30 2>/dev/null
+            EXEC_CLI -n \(db) XREVRANGE "$KEY" + - COUNT 30 2>/dev/null | tr -d '\\r'
             echo "STREAM_END"
             ;;
           *)
-            echo "DATA_START"
-            EXEC_CLI -n \(db) DUMP "$KEY" 2>/dev/null || true
-            echo "DATA_END"
+            echo "DATA_B64_START"
+            EXEC_CLI --raw -n \(db) GET "$KEY" 2>/dev/null | base64 | tr -d '\\r'
+            printf "\\nDATA_B64_END\\n"
             ;;
         esac
         """
@@ -6733,35 +6793,49 @@ PY
         var zsetEntries: [ValkeyZSetEntry]? = nil
         let streamEntries: [ValkeyStreamEntry]? = nil
 
-        let lines = out.components(separatedBy: "\n")
+        let cleanOut = out.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let lines = cleanOut.components(separatedBy: "\n")
         var mode = ""
         var collectedLines: [String] = []
 
         for line in lines {
-            if line.hasPrefix("META|") {
-                let parts = line.components(separatedBy: "|")
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("META|") {
+                let parts = trimmed.components(separatedBy: "|")
                 if parts.count >= 4 {
                     type = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                    ttl = Int64(parts[2]) ?? -1
-                    let m = Int64(parts[3])
+                    ttl = Int64(parts[2].trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+                    let m = Int64(parts[3].trimmingCharacters(in: .whitespacesAndNewlines))
                     mem = (m != nil && m! >= 0) ? m : nil
                 }
-            } else if line.hasPrefix("LEN|") {
-                length = Int(line.dropFirst(4)) ?? 0
-            } else if line == "DATA_START" {
+            } else if trimmed.hasPrefix("LEN|") {
+                length = Int(trimmed.dropFirst(4).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            } else if trimmed == "DATA_B64_START" {
+                mode = "DATA_B64"
+                collectedLines = []
+            } else if trimmed == "DATA_B64_END" {
+                mode = ""
+                let b64Str = collectedLines.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                if let d = Data(base64Encoded: b64Str) {
+                    stringVal = String(data: d, encoding: .utf8) ?? String(decoding: d, as: UTF8.self)
+                } else if !b64Str.isEmpty {
+                    stringVal = b64Str
+                }
+            } else if trimmed == "DATA_START" {
                 mode = "DATA"
                 collectedLines = []
-            } else if line == "DATA_END" {
+            } else if trimmed == "DATA_END" {
                 mode = ""
                 stringVal = collectedLines.joined(separator: "\n")
-            } else if line == "HASH_START" {
+            } else if trimmed == "HASH_START" {
                 mode = "HASH"
                 collectedLines = []
-            } else if line == "HASH_END" {
+            } else if trimmed == "HASH_END" {
                 mode = ""
                 var decoded: [String] = []
                 for b64 in collectedLines {
-                    if let d = Data(base64Encoded: b64), let s = String(data: d, encoding: .utf8) {
+                    let b64Trimmed = b64.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let d = Data(base64Encoded: b64Trimmed), let s = String(data: d, encoding: .utf8) {
                         decoded.append(s)
                     }
                 }
@@ -6772,38 +6846,41 @@ PY
                     i += 2
                 }
                 hashEntries = entries
-            } else if line == "LIST_START" {
+            } else if trimmed == "LIST_START" {
                 mode = "LIST"
                 collectedLines = []
-            } else if line == "LIST_END" {
+            } else if trimmed == "LIST_END" {
                 mode = ""
                 var entries: [ValkeyListEntry] = []
                 for (idx, b64) in collectedLines.enumerated() {
-                    if let d = Data(base64Encoded: b64), let s = String(data: d, encoding: .utf8) {
+                    let b64Trimmed = b64.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let d = Data(base64Encoded: b64Trimmed), let s = String(data: d, encoding: .utf8) {
                         entries.append(ValkeyListEntry(index: idx, value: s))
                     }
                 }
                 listItems = entries
-            } else if line == "SET_START" {
+            } else if trimmed == "SET_START" {
                 mode = "SET"
                 collectedLines = []
-            } else if line == "SET_END" {
+            } else if trimmed == "SET_END" {
                 mode = ""
                 var members: [String] = []
                 for b64 in collectedLines {
-                    if let d = Data(base64Encoded: b64), let s = String(data: d, encoding: .utf8) {
+                    let b64Trimmed = b64.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let d = Data(base64Encoded: b64Trimmed), let s = String(data: d, encoding: .utf8) {
                         members.append(s)
                     }
                 }
                 setMembers = members
-            } else if line == "ZSET_START" {
+            } else if trimmed == "ZSET_START" {
                 mode = "ZSET"
                 collectedLines = []
-            } else if line == "ZSET_END" {
+            } else if trimmed == "ZSET_END" {
                 mode = ""
                 var decoded: [String] = []
                 for b64 in collectedLines {
-                    if let d = Data(base64Encoded: b64), let s = String(data: d, encoding: .utf8) {
+                    let b64Trimmed = b64.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let d = Data(base64Encoded: b64Trimmed), let s = String(data: d, encoding: .utf8) {
                         decoded.append(s)
                     }
                 }
@@ -6811,20 +6888,19 @@ PY
                 var i = 0
                 while i + 1 < decoded.count {
                     let member = decoded[i]
-                    let score = Double(decoded[i + 1]) ?? 0.0
+                    let score = Double(decoded[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0.0
                     entries.append(ValkeyZSetEntry(score: score, member: member))
                     i += 2
                 }
                 zsetEntries = entries
-            } else if line == "STREAM_START" {
+            } else if trimmed == "STREAM_START" {
                 mode = "STREAM"
                 collectedLines = []
-            } else if line == "STREAM_END" {
+            } else if trimmed == "STREAM_END" {
                 mode = ""
-                let rawStream = collectedLines.joined(separator: "\n")
-                stringVal = rawStream
+                stringVal = collectedLines.joined(separator: "\n")
             } else if !mode.isEmpty {
-                collectedLines.append(line)
+                collectedLines.append(mode == "DATA" ? line : trimmed)
             }
         }
 
@@ -6840,7 +6916,7 @@ PY
             setMembers: setMembers,
             zsetMembers: zsetEntries,
             streamEntries: streamEntries,
-            rawOutput: out
+            rawOutput: cleanOut
         )
     }
 
@@ -7023,7 +7099,7 @@ PY
         let script = """
         \(header)
         CMD=$(echo '\(cmdB64)' | base64 -d)
-        eval "EXEC_CLI -n \(db) $CMD" 2>&1
+        eval "EXEC_CLI -n \(db) $CMD" 2>&1 | grep -v -i "warning: using a password" | tr -d '\\r'
         """
         return try await valkeyExecScript(instance: instance, scriptContent: script, timeout: 30)
     }

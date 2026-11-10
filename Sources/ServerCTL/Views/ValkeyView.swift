@@ -490,6 +490,22 @@ struct ValkeyView: View {
                             }
                             .padding(.top, 4)
                         } else {
+                            if let otherDB = databases.first(where: { $0.keysCount > 0 && $0.index != selectedDB }) {
+                                Button {
+                                    selectedDB = otherDB.index
+                                    Task { await loadKeysForDB(db: otherDB.index, resetCursor: true) }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "arrow.right.circle.fill")
+                                        Text("Switch to db\(otherDB.index) (\(otherDB.keysCount) keys)")
+                                    }
+                                }
+                                .font(STT.monoXs)
+                                .buttonStyle(.borderedProminent)
+                                .tint(STT.cyan)
+                                .padding(.top, 4)
+                            }
+
                             Button("+ Add Key") {
                                 newKeyName = ""
                                 newKeyType = "string"
@@ -499,6 +515,7 @@ struct ValkeyView: View {
                             }
                             .font(STT.monoXs)
                             .buttonStyle(.link)
+                            .padding(.top, 2)
                         }
                     }
                     Spacer()
@@ -777,7 +794,7 @@ struct ValkeyView: View {
 
     private func keyDetailBody(_ detail: ValkeyKeyDetail) -> some View {
         VStack(spacing: 0) {
-            switch detail.type.lowercased() {
+            switch detail.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             case "string":
                 stringEditorView(detail)
             case "hash":
@@ -797,7 +814,7 @@ struct ValkeyView: View {
     // MARK: - String Editor
 
     private func stringEditorView(_ detail: ValkeyKeyDetail) -> some View {
-        let raw = detail.stringValue ?? ""
+        let raw = detail.stringValue ?? detail.rawOutput ?? ""
         let (isJSON, pretty) = formatIfJSON(raw)
 
         return VStack(spacing: 0) {
@@ -842,6 +859,20 @@ struct ValkeyView: View {
                     .padding(10)
                     .scrollContentBackground(.hidden)
                     .background(STT.bg)
+            } else if raw.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 24))
+                        .foregroundStyle(STT.zinc700)
+                    Text("(empty string)")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc500)
+                        .italic()
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(STT.bg)
             } else {
                 ScrollView {
                     Text(showJsonFormatted && isJSON ? pretty : raw)
@@ -883,55 +914,70 @@ struct ValkeyView: View {
             .background(STT.zinc950)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-            ScrollView {
-                LazyVStack(spacing: 1) {
-                    HStack {
-                        Text("FIELD").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(width: 180, alignment: .leading)
-                        Text("VALUE").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(maxWidth: .infinity, alignment: .leading)
-                        Text("ACTIONS").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(width: 60, alignment: .trailing)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(STT.zinc900.opacity(0.4))
-
-                    ForEach(filtered) { entry in
-                        HStack(alignment: .top, spacing: 8) {
-                            Text(entry.field)
-                                .font(STT.monoSmBold)
-                                .foregroundStyle(STT.violet)
-                                .frame(width: 180, alignment: .leading)
-                                .lineLimit(2)
-                                .textSelection(.enabled)
-
-                            Text(entry.value)
-                                .font(STT.monoSm)
-                                .foregroundStyle(STT.zinc200)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-
-                            HStack(spacing: 6) {
-                                Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(entry.value, forType: .string)
-                                    app.showToast("Copied value to clipboard")
-                                } label: {
-                                    Image(systemName: "doc.on.doc").font(.system(size: 10)).foregroundStyle(STT.zinc500)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    Task { await deleteHashField(entry.field) }
-                                } label: {
-                                    Image(systemName: "trash").font(.system(size: 10)).foregroundStyle(STT.zinc500)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .frame(width: 60, alignment: .trailing)
+            if entries.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 24))
+                        .foregroundStyle(STT.zinc700)
+                    Text("No fields in this hash")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc500)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(STT.bg)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 1) {
+                        HStack {
+                            Text("FIELD").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(width: 180, alignment: .leading)
+                            Text("VALUE").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(maxWidth: .infinity, alignment: .leading)
+                            Text("ACTIONS").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(width: 60, alignment: .trailing)
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(STT.bg)
-                        .overlay(alignment: .bottom) { STT.border.opacity(0.5).frame(height: 1) }
+                        .padding(.vertical, 6)
+                        .background(STT.zinc900.opacity(0.4))
+
+                        ForEach(filtered) { entry in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(entry.field)
+                                    .font(STT.monoSmBold)
+                                    .foregroundStyle(STT.violet)
+                                    .frame(width: 180, alignment: .leading)
+                                    .lineLimit(2)
+                                    .textSelection(.enabled)
+
+                                Text(entry.value)
+                                    .font(STT.monoSm)
+                                    .foregroundStyle(STT.zinc200)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+
+                                HStack(spacing: 6) {
+                                    Button {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(entry.value, forType: .string)
+                                        app.showToast("Copied value to clipboard")
+                                    } label: {
+                                        Image(systemName: "doc.on.doc").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        Task { await deleteHashField(entry.field) }
+                                    } label: {
+                                        Image(systemName: "trash").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .frame(width: 60, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(STT.bg)
+                            .overlay(alignment: .bottom) { STT.border.opacity(0.5).frame(height: 1) }
+                        }
                     }
                 }
             }
@@ -956,34 +1002,49 @@ struct ValkeyView: View {
             .background(STT.zinc950)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-            ScrollView {
-                LazyVStack(spacing: 1) {
-                    ForEach(items) { item in
-                        HStack(alignment: .top, spacing: 10) {
-                            Text("[\(item.index)]")
-                                .font(STT.monoXs)
-                                .foregroundStyle(STT.sky)
-                                .frame(width: 44, alignment: .leading)
+            if items.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 24))
+                        .foregroundStyle(STT.zinc700)
+                    Text("No elements in this list")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc500)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(STT.bg)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 1) {
+                        ForEach(items) { item in
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("[\(item.index)]")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.sky)
+                                    .frame(width: 44, alignment: .leading)
 
-                            Text(item.value)
-                                .font(STT.monoSm)
-                                .foregroundStyle(STT.zinc200)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+                                Text(item.value)
+                                    .font(STT.monoSm)
+                                    .foregroundStyle(STT.zinc200)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
 
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(item.value, forType: .string)
-                                app.showToast("Copied element to clipboard")
-                            } label: {
-                                Image(systemName: "doc.on.doc").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(item.value, forType: .string)
+                                    app.showToast("Copied element to clipboard")
+                                } label: {
+                                    Image(systemName: "doc.on.doc").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(STT.bg)
+                            .overlay(alignment: .bottom) { STT.border.opacity(0.5).frame(height: 1) }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(STT.bg)
-                        .overlay(alignment: .bottom) { STT.border.opacity(0.5).frame(height: 1) }
                     }
                 }
             }
@@ -1008,36 +1069,51 @@ struct ValkeyView: View {
             .background(STT.zinc950)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-            ScrollView {
-                LazyVStack(spacing: 1) {
-                    ForEach(members, id: \.self) { member in
-                        HStack(spacing: 10) {
-                            Text(member)
-                                .font(STT.monoSm)
-                                .foregroundStyle(STT.zinc200)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+            if members.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "circle.grid.2x1.left.filled")
+                        .font(.system(size: 24))
+                        .foregroundStyle(STT.zinc700)
+                    Text("No members in this set")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc500)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(STT.bg)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 1) {
+                        ForEach(members, id: \.self) { member in
+                            HStack(spacing: 10) {
+                                Text(member)
+                                    .font(STT.monoSm)
+                                    .foregroundStyle(STT.zinc200)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
 
-                            Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(member, forType: .string)
-                                app.showToast("Copied member to clipboard")
-                            } label: {
-                                Image(systemName: "doc.on.doc").font(.system(size: 10)).foregroundStyle(STT.zinc500)
-                            }
-                            .buttonStyle(.plain)
+                                Button {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(member, forType: .string)
+                                    app.showToast("Copied member to clipboard")
+                                } label: {
+                                    Image(systemName: "doc.on.doc").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                }
+                                .buttonStyle(.plain)
 
-                            Button {
-                                Task { await removeSetMember(member) }
-                            } label: {
-                                Image(systemName: "trash").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                Button {
+                                    Task { await removeSetMember(member) }
+                                } label: {
+                                    Image(systemName: "trash").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(STT.bg)
+                            .overlay(alignment: .bottom) { STT.border.opacity(0.5).frame(height: 1) }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(STT.bg)
-                        .overlay(alignment: .bottom) { STT.border.opacity(0.5).frame(height: 1) }
                     }
                 }
             }
@@ -1063,53 +1139,68 @@ struct ValkeyView: View {
             .background(STT.zinc950)
             .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-            ScrollView {
-                LazyVStack(spacing: 1) {
-                    HStack {
-                        Text("SCORE").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(width: 90, alignment: .leading)
-                        Text("MEMBER").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(maxWidth: .infinity, alignment: .leading)
-                        Text("ACTIONS").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(width: 60, alignment: .trailing)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(STT.zinc900.opacity(0.4))
-
-                    ForEach(entries) { entry in
-                        HStack(spacing: 8) {
-                            Text(String(format: "%.2f", entry.score))
-                                .font(STT.monoSmBold)
-                                .foregroundStyle(STT.emerald)
-                                .frame(width: 90, alignment: .leading)
-
-                            Text(entry.member)
-                                .font(STT.monoSm)
-                                .foregroundStyle(STT.zinc200)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-
-                            HStack(spacing: 6) {
-                                Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(entry.member, forType: .string)
-                                    app.showToast("Copied member to clipboard")
-                                } label: {
-                                    Image(systemName: "doc.on.doc").font(.system(size: 10)).foregroundStyle(STT.zinc500)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    Task { await removeZSetMember(entry.member) }
-                                } label: {
-                                    Image(systemName: "trash").font(.system(size: 10)).foregroundStyle(STT.zinc500)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .frame(width: 60, alignment: .trailing)
+            if entries.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "arrow.up.and.down.circle")
+                        .font(.system(size: 24))
+                        .foregroundStyle(STT.zinc700)
+                    Text("No members in this sorted set")
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc500)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(STT.bg)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 1) {
+                        HStack {
+                            Text("SCORE").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(width: 90, alignment: .leading)
+                            Text("MEMBER").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(maxWidth: .infinity, alignment: .leading)
+                            Text("ACTIONS").font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(STT.zinc500).frame(width: 60, alignment: .trailing)
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(STT.bg)
-                        .overlay(alignment: .bottom) { STT.border.opacity(0.5).frame(height: 1) }
+                        .padding(.vertical, 6)
+                        .background(STT.zinc900.opacity(0.4))
+
+                        ForEach(entries) { entry in
+                            HStack(spacing: 8) {
+                                Text(String(format: "%.2f", entry.score))
+                                    .font(STT.monoSmBold)
+                                    .foregroundStyle(STT.emerald)
+                                    .frame(width: 90, alignment: .leading)
+
+                                Text(entry.member)
+                                    .font(STT.monoSm)
+                                    .foregroundStyle(STT.zinc200)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+
+                                HStack(spacing: 6) {
+                                    Button {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(entry.member, forType: .string)
+                                        app.showToast("Copied member to clipboard")
+                                    } label: {
+                                        Image(systemName: "doc.on.doc").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        Task { await removeZSetMember(entry.member) }
+                                    } label: {
+                                        Image(systemName: "trash").font(.system(size: 10)).foregroundStyle(STT.zinc500)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .frame(width: 60, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(STT.bg)
+                            .overlay(alignment: .bottom) { STT.border.opacity(0.5).frame(height: 1) }
+                        }
                     }
                 }
             }
@@ -1610,13 +1701,15 @@ struct ValkeyView: View {
             }
 
             // Auto-select first database that contains keys if currently selected DB has 0 keys
+            var targetDB = selectedDB
             if let current = databases.first(where: { $0.index == selectedDB }), current.keysCount == 0 {
                 if let firstWithKeys = databases.first(where: { $0.keysCount > 0 }) {
+                    targetDB = firstWithKeys.index
                     selectedDB = firstWithKeys.index
                 }
             }
 
-            await loadKeysForDB(resetCursor: true)
+            await loadKeysForDB(db: targetDB, resetCursor: true)
         } catch {
             isConnected = false
             databases = []
@@ -1627,19 +1720,20 @@ struct ValkeyView: View {
         }
     }
 
-    private func loadKeysForDB(resetCursor: Bool = false) async {
+    private func loadKeysForDB(db: Int? = nil, resetCursor: Bool = false) async {
         guard let inst = selectedInstance else { return }
         var currentInst = inst
         currentInst.password = parseRedisPassword(from: password)
         loadingKeys = true
         defer { loadingKeys = false }
 
+        let activeDB = db ?? selectedDB
         let cur = resetCursor ? "0" : nextCursor
         do {
             let pat = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
             let result = try await app.session.valkeyScanKeys(
                 instance: currentInst,
-                db: selectedDB,
+                db: activeDB,
                 match: pat.isEmpty ? "*" : pat,
                 count: 150,
                 cursor: cur
@@ -1649,7 +1743,7 @@ struct ValkeyView: View {
                 keys = result.keys
                 selectedKeyName = keys.first?.key
                 if let firstKey = selectedKeyName {
-                    await loadKeyDetail(firstKey)
+                    await loadKeyDetail(firstKey, db: activeDB)
                 } else {
                     keyDetail = nil
                 }
@@ -1670,10 +1764,10 @@ struct ValkeyView: View {
         guard nextCursor != "0" else { return }
         loadingMore = true
         defer { loadingMore = false }
-        await loadKeysForDB(resetCursor: false)
+        await loadKeysForDB(db: selectedDB, resetCursor: false)
     }
 
-    private func loadKeyDetail(_ key: String) async {
+    private func loadKeyDetail(_ key: String, db: Int? = nil) async {
         guard let inst = selectedInstance else { return }
         var currentInst = inst
         currentInst.password = password
@@ -1681,10 +1775,11 @@ struct ValkeyView: View {
         defer { loadingDetail = false }
         isEditingString = false
 
+        let activeDB = db ?? selectedDB
         do {
             let detail = try await app.session.valkeyGetKeyDetail(
                 instance: currentInst,
-                db: selectedDB,
+                db: activeDB,
                 key: key
             )
             keyDetail = detail
