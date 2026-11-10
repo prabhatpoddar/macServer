@@ -56,7 +56,7 @@ struct MongoView: View {
     @State private var loadingBackups = false
     @State private var creatingBackup = false
     @State private var restoringBackup = false
-    @State private var selectedBackupTargetDB = ""
+    @State private var selectedBackupTargetDB = "__all__"
     @State private var backupStatusMessage: String?
 
     // Performance State
@@ -1986,7 +1986,7 @@ struct MongoView: View {
                     Spacer()
 
                     Picker("Target DB", selection: $selectedBackupTargetDB) {
-                        Text("All Databases").tag("")
+                        Text("All Databases").tag("__all__")
                         ForEach(visibleDatabases) { db in
                             Text(db.name).tag(db.name)
                         }
@@ -2425,7 +2425,7 @@ struct MongoView: View {
         creatingBackup = true
         backupStatusMessage = "Creating backup..."
         do {
-            let targetDB = selectedBackupTargetDB.isEmpty ? (selectedDB ?? "") : selectedBackupTargetDB
+            let targetDB = (selectedBackupTargetDB == "__all__" || selectedBackupTargetDB.isEmpty) ? "" : selectedBackupTargetDB
             let path = try await app.session.backupMongoDatabase(containerID: selectedID, dbName: targetDB, username: username, password: password, authDB: authDB)
             backupStatusMessage = "Backup saved to \(path)"
             await loadBackups()

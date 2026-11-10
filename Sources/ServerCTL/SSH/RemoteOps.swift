@@ -3975,66 +3975,99 @@ PY
         let pass = password.replacingOccurrences(of: "'", with: "'\\''")
         let auth = (authDB.isEmpty ? "admin" : authDB).replacingOccurrences(of: "'", with: "'\\''")
 
-        let dbLabel = (db.isEmpty || db == "All Databases") ? "all" : db
-        let dbFlag = (db.isEmpty || db == "All Databases") ? "" : "--db '\(db)'"
+        let dbLabel = (db.isEmpty || db == "All Databases" || db == "all") ? "all" : db.replacingOccurrences(of: " ", with: "_")
+        let cleanLabel = dbLabel.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+        let safeLabel = cleanLabel.isEmpty ? "all" : cleanLabel
 
         let script = """
         set +e
-        mkdir -p /var/www/serverLogs/mongo_backups
-        TS=$(date +%Y%m%d_%H%M%S)
-        FILE="dump_\(dbLabel)_${TS}.tar.gz"
-        OUTPATH="/var/www/serverLogs/mongo_backups/$FILE"
-        LOGFILE="/tmp/sctl_mongodump_$$.log"
-
-        if ! docker exec '\(cid)' sh -c 'command -v mongodump' >/dev/null 2>&1; then
-            echo "ERR=mongodump is not installed inside the container '\(cid)'. Please install mongodb-database-tools."
-            exit 1
+        DIR="/var/www/serverLogs/mongo_backups"
+        mkdir -p "$DIR" 2>/dev/null || sudo -n mkdir -p "$DIR" 2>/dev/null || true
+        chmod 777 "$DIR" 2>/dev/null || sudo -n chmod 777 "$DIR" 2>/dev/null || true
+        if [ ! -d "$DIR" ] || [ ! -w "$DIR" ]; then
+            DIR="$HOME/mongo_backups"
+            mkdir -p "$DIR" 2>/dev/null
+        fi
+        if [ ! -d "$DIR" ]; then
+            echo "ERR=Backup directory could not be created or is not writable."
+            exit 0
         fi
 
-        echo "Creating MongoDB backup..."
-        docker exec -i \
+        TS=$(date +%Y%m%d_%H%M%S)
+        FILE="dump_\(safeLabel)_${TS}.tar.gz"
+        OUTPATH="$DIR/$FILE"
+        LOGFILE="/tmp/sctl_mongodump_$$.log"
+
+        if ! docker exec '\(cid)' sh -c 'command -v mongodump' < /dev/null >/dev/null 2>&1; then
+            echo "ERR=mongodump is not installed inside container '\(cid)'. Please install mongodb-database-tools."
+            exit 0
+        fi
+
+        docker exec \
           -e SCTL_MONGO_USER='\(user)' \
           -e SCTL_MONGO_PASS='\(pass)' \
           -e SCTL_MONGO_AUTH='\(auth)' \
+          -e SCTL_MONGO_DB='\(db)' \
           '\(cid)' sh -c '
-            AUTH=""
-            if [ -n "$SCTL_MONGO_USER" ]; then
-              AUTH="-u \"$SCTL_MONGO_USER\" -p \"$SCTL_MONGO_PASS\" --authenticationDatabase \"$SCTL_MONGO_AUTH\""
+            DB_ARG=""
+            if [ -n "$SCTL_MONGO_DB" ] && [ "$SCTL_MONGO_DB" != "All Databases" ] && [ "$SCTL_MONGO_DB" != "all" ]; then
+              DB_ARG="--db $SCTL_MONGO_DB"
             fi
-            mongodump $AUTH \(dbFlag) --archive
-        ' 2>"$LOGFILE" | gzip > "$OUTPATH"
-        ST=${PIPESTATUS[0]}
+            if [ -n "$SCTL_MONGO_USER" ]; then
+              exec mongodump -u "$SCTL_MONGO_USER" -p "$SCTL_MONGO_PASS" --authenticationDatabase "$SCTL_MONGO_AUTH" $DB_ARG --archive --gzip
+            else
+              exec mongodump $DB_ARG --archive --gzip
+            fi
+        ' < /dev/null > "$OUTPATH" 2> "$LOGFILE"
+        ST=$?
 
         SZ=$(stat -c%s "$OUTPATH" 2>/dev/null || stat -f%z "$OUTPATH" 2>/dev/null || echo 0)
 
-        # A 20-byte file is an empty gzip stream (no data dumped).
+        # A valid gzip stream with an archive header is typically > 100 bytes.
         if [ $ST -ne 0 ] || [ "$SZ" -le 100 ]; then
-            ERRMSG=$(cat "$LOGFILE" 2>/dev/null | grep -E "error|Failed|exception|requires authentication" | tail -n 2 | tr '\n' ' ')
+            ERRMSG=$(grep -Ei "error|failed|exception|requires authentication|unauthorized|AuthenticationFailed" "$LOGFILE" 2>/dev/null | tail -n 2 | tr '\\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
             if [ -z "$ERRMSG" ]; then
-                ERRMSG=$(cat "$LOGFILE" 2>/dev/null | tail -n 3 | tr '\n' ' ')
+                ERRMSG=$(cat "$LOGFILE" 2>/dev/null | tail -n 3 | tr '\\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
             fi
             rm -f "$OUTPATH" "$LOGFILE" 2>/dev/null
             if [ -z "$ERRMSG" ]; then
                 ERRMSG="mongodump exited with code $ST and produced an empty archive"
             fi
             echo "ERR=$ERRMSG"
-            exit 1
+            exit 0
         fi
 
         rm -f "$LOGFILE" 2>/dev/null
         echo "BACKUP_SUCCESS=$OUTPATH"
         """
 
-        let res = try await exec(script, timeout: 180)
-        if res.contains("BACKUP_SUCCESS=") {
-            let path = res.components(separatedBy: "BACKUP_SUCCESS=").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return path
+        let res = await execAllowFail(script, timeout: 180)
+        let combined = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if combined.contains("BACKUP_SUCCESS=") {
+            let path = combined.components(separatedBy: "BACKUP_SUCCESS=").last?
+                .components(separatedBy: "\n").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !path.isEmpty {
+                return path
+            }
         }
-        if res.contains("ERR=") {
-            let err = res.components(separatedBy: "ERR=").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? res
-            throw RemoteError.failed(err)
+
+        if combined.contains("ERR=") {
+            let err = combined.components(separatedBy: "ERR=").last?
+                .components(separatedBy: "\n").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !err.isEmpty {
+                throw RemoteError.failed(err)
+            }
         }
-        throw RemoteError.failed("Backup failed: \(res)")
+
+        if res.status != 0 {
+            let msg = res.stderr.isEmpty ? res.stdout : res.stderr
+            throw RemoteError.failed(msg.isEmpty ? "Backup failed with exit code \(res.status)" : msg)
+        }
+
+        throw RemoteError.failed("Backup failed: \(combined)")
     }
 
     func restoreMongoDatabase(containerID: String, backupPath: String, targetDB: String, username: String, password: String, authDB: String) async throws -> String {
@@ -4045,88 +4078,120 @@ PY
         let pass = password.replacingOccurrences(of: "'", with: "'\\''")
         let auth = (authDB.isEmpty ? "admin" : authDB).replacingOccurrences(of: "'", with: "'\\''")
 
-        let nsMap = (db.isEmpty || db == "All Databases" || db == "all") ? "" : "--nsInclude='*.*'"
-
         let script = """
         set +e
         if [ ! -f '\(path)' ]; then
             echo "ERR=Backup file not found at \(path)"
-            exit 1
+            exit 0
         fi
 
         SZ=$(stat -c%s '\(path)' 2>/dev/null || stat -f%z '\(path)' 2>/dev/null || echo 0)
         if [ "$SZ" -le 100 ]; then
             echo "ERR=Cannot restore: backup file is empty ($SZ bytes). Please delete this backup and create a valid one."
-            exit 1
+            exit 0
         fi
 
         LOGFILE="/tmp/sctl_mongorestore_$$.log"
 
-        if ! docker exec '\(cid)' sh -c 'command -v mongorestore' >/dev/null 2>&1; then
+        if ! docker exec '\(cid)' sh -c 'command -v mongorestore' < /dev/null >/dev/null 2>&1; then
             echo "ERR=mongorestore is not installed inside container '\(cid)'. Please install mongodb-database-tools."
-            exit 1
+            exit 0
         fi
 
-        echo "Restoring database from backup archive..."
-        gunzip -c '\(path)' | docker exec -i \
+        docker exec -i \
           -e SCTL_MONGO_USER='\(user)' \
           -e SCTL_MONGO_PASS='\(pass)' \
           -e SCTL_MONGO_AUTH='\(auth)' \
+          -e SCTL_MONGO_TARGET_DB='\(db)' \
           '\(cid)' sh -c '
-            AUTH=""
-            if [ -n "$SCTL_MONGO_USER" ]; then
-              AUTH="-u \"$SCTL_MONGO_USER\" -p \"$SCTL_MONGO_PASS\" --authenticationDatabase \"$SCTL_MONGO_AUTH\""
+            NS_ARG=""
+            if [ -n "$SCTL_MONGO_TARGET_DB" ] && [ "$SCTL_MONGO_TARGET_DB" != "All Databases" ] && [ "$SCTL_MONGO_TARGET_DB" != "all" ]; then
+              NS_ARG="--nsInclude=$SCTL_MONGO_TARGET_DB.*"
             fi
-            mongorestore $AUTH \(nsMap) --archive --drop
-        ' > "$LOGFILE" 2>&1
+            if [ -n "$SCTL_MONGO_USER" ]; then
+              exec mongorestore -u "$SCTL_MONGO_USER" -p "$SCTL_MONGO_PASS" --authenticationDatabase "$SCTL_MONGO_AUTH" $NS_ARG --archive --gzip --drop
+            else
+              exec mongorestore $NS_ARG --archive --gzip --drop
+            fi
+        ' < '\(path)' > "$LOGFILE" 2>&1
         ST=$?
+
+        # Fallback: if archive was uncompressed, retry without --gzip
+        if [ $ST -ne 0 ] && grep -Ei "gzip|header" "$LOGFILE" >/dev/null 2>&1; then
+            docker exec -i \
+              -e SCTL_MONGO_USER='\(user)' \
+              -e SCTL_MONGO_PASS='\(pass)' \
+              -e SCTL_MONGO_AUTH='\(auth)' \
+              -e SCTL_MONGO_TARGET_DB='\(db)' \
+              '\(cid)' sh -c '
+                NS_ARG=""
+                if [ -n "$SCTL_MONGO_TARGET_DB" ] && [ "$SCTL_MONGO_TARGET_DB" != "All Databases" ] && [ "$SCTL_MONGO_TARGET_DB" != "all" ]; then
+                  NS_ARG="--nsInclude=$SCTL_MONGO_TARGET_DB.*"
+                fi
+                if [ -n "$SCTL_MONGO_USER" ]; then
+                  exec mongorestore -u "$SCTL_MONGO_USER" -p "$SCTL_MONGO_PASS" --authenticationDatabase "$SCTL_MONGO_AUTH" $NS_ARG --archive --drop
+                else
+                  exec mongorestore $NS_ARG --archive --drop
+                fi
+            ' < '\(path)' > "$LOGFILE" 2>&1
+            ST=$?
+        fi
 
         if [ $ST -eq 0 ]; then
             rm -f "$LOGFILE" 2>/dev/null
             echo "RESTORE_SUCCESS"
         else
-            ERRMSG=$(cat "$LOGFILE" 2>/dev/null | grep -E "error|Failed|exception|requires authentication" | tail -n 2 | tr '\n' ' ')
+            ERRMSG=$(grep -Ei "error|failed|exception|requires authentication|unauthorized|AuthenticationFailed" "$LOGFILE" 2>/dev/null | tail -n 2 | tr '\\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
             if [ -z "$ERRMSG" ]; then
-                ERRMSG=$(cat "$LOGFILE" 2>/dev/null | tail -n 3 | tr '\n' ' ')
+                ERRMSG=$(cat "$LOGFILE" 2>/dev/null | tail -n 3 | tr '\\n' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
             fi
             rm -f "$LOGFILE" 2>/dev/null
             echo "ERR=Restoration failed (code $ST): $ERRMSG"
-            exit 1
         fi
         """
 
-        let res = try await exec(script, timeout: 180)
-        if res.contains("RESTORE_SUCCESS") {
+        let res = await execAllowFail(script, timeout: 180)
+        let combined = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if combined.contains("RESTORE_SUCCESS") {
             return "Database restoration complete."
         }
-        if res.contains("ERR=") {
-            let err = res.components(separatedBy: "ERR=").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? res
-            throw RemoteError.failed(err)
+        if combined.contains("ERR=") {
+            let err = combined.components(separatedBy: "ERR=").last?
+                .components(separatedBy: "\n").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !err.isEmpty {
+                throw RemoteError.failed(err)
+            }
         }
-        throw RemoteError.failed("Restoration failed: \(res)")
+        if res.status != 0 {
+            let msg = res.stderr.isEmpty ? res.stdout : res.stderr
+            throw RemoteError.failed(msg.isEmpty ? "Restoration failed with exit code \(res.status)" : msg)
+        }
+        throw RemoteError.failed("Restoration failed: \(combined)")
     }
 
     func listMongoBackups() async throws -> [MongoBackupItem] {
         let script = """
         set +e
-        DIR="/var/www/serverLogs/mongo_backups"
-        if [ ! -d "$DIR" ]; then
-            echo "===BACKUPS==="
-            exit 0
-        fi
+        DIRS="/var/www/serverLogs/mongo_backups $HOME/mongo_backups"
         echo "===BACKUPS==="
-        for f in "$DIR"/*.tar.gz "$DIR"/*.gz; do
-            [ -e "$f" ] || continue
-            sz=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f" 2>/dev/null || echo 0)
-            mtime=$(stat -c%y "$f" 2>/dev/null || stat -f"%Sm" -t "%Y-%m-%d %H:%M:%S" "$f" 2>/dev/null || echo "")
-            fname=$(basename "$f")
-            echo "$fname|$sz|$mtime|$f"
+        for d in $DIRS; do
+            [ -d "$d" ] || continue
+            for f in "$d"/*.tar.gz "$d"/*.gz "$d"/*.dump; do
+                [ -e "$f" ] || continue
+                fname=$(basename "$f")
+                sz=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f" 2>/dev/null || echo 0)
+                mtime=$(date -r "$f" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || stat -c "%y" "$f" 2>/dev/null | cut -d'.' -f1 || echo "")
+                echo "$fname|$sz|$mtime|$f"
+            done
         done
         """
 
         let out = try await exec(script, timeout: 15)
         var backups: [MongoBackupItem] = []
         var inSection = false
+        var seenPaths = Set<String>()
         for line in out.split(separator: "\n") {
             let str = String(line).trimmingCharacters(in: .whitespaces)
             if str == "===BACKUPS===" { inSection = true; continue }
@@ -4137,6 +4202,9 @@ PY
                     let sz = Int64(parts[1]) ?? 0
                     let mtime = parts[2]
                     let fullPath = parts[3]
+                    if seenPaths.contains(fullPath) { continue }
+                    seenPaths.insert(fullPath)
+
                     var dbName = "All Databases"
                     if fname.hasPrefix("dump_") {
                         let sub = fname.dropFirst(5)
@@ -4154,7 +4222,7 @@ PY
 
     func deleteMongoBackup(filePath: String) async throws {
         let path = filePath.replacingOccurrences(of: "'", with: "'\\''")
-        let script = "rm -f '\(path)' 2>&1"
+        let script = "rm -f '\(path)' 2>/dev/null || sudo -n rm -f '\(path)' 2>&1"
         _ = try await exec(script, timeout: 10)
     }
 
