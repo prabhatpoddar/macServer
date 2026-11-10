@@ -117,6 +117,17 @@ struct MongoView: View {
     @State private var logsFilter = ""
     @State private var logsSeverity = "ALL"
 
+    // User Management State
+    @State private var mongoUsers: [MongoUser] = []
+    @State private var loadingUsers = false
+    @State private var showAddUserSheet = false
+    @State private var editingUser: MongoUser? = nil
+    @State private var deletingUser: MongoUser? = nil
+    @State private var viewingLogsUser: MongoUser? = nil
+    @State private var userLogs: [MongoLogItem] = []
+    @State private var loadingUserLogs = false
+    @State private var connectionModalUser: MongoUser? = nil
+
     private enum CollectionTab: String, CaseIterable, Identifiable {
         case documents = "Documents"
         case explain = "Explain & Advisor"
@@ -133,7 +144,7 @@ struct MongoView: View {
     }
 
     private enum Pane: String, CaseIterable, Identifiable {
-        case browse, shell, saved, backup, performance
+        case browse, shell, saved, backup, performance, users
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -142,6 +153,7 @@ struct MongoView: View {
             case .saved: return "Saved"
             case .backup: return "Backup & Restore"
             case .performance: return "Performance"
+            case .users: return "Users & Access"
             }
         }
     }
@@ -268,6 +280,22 @@ struct MongoView: View {
                         backupPane
                     case .performance:
                         performancePane
+                    case .users:
+                        MongoUsersPane(
+                            instance: selected,
+                            databases: databases,
+                            users: mongoUsers,
+                            loading: loadingUsers,
+                            onRefresh: { Task { await reloadUsers() } },
+                            onAddUser: { showAddUserSheet = true },
+                            onEditUser: { u in editingUser = u },
+                            onDeleteUser: { u in deletingUser = u },
+                            onViewLogs: { u in
+                                viewingLogsUser = u
+                                Task { await loadUserLogs(for: u.user) }
+                            },
+                            onShowConnection: { u in connectionModalUser = u }
+                        )
                     }
                 }
                 .padding(16)
@@ -282,6 +310,32 @@ struct MongoView: View {
             if editingDoc != nil { editDocModal }
             if showCreateIndex { createIndexModal }
             if let q = slowQueryForAdvisor { slowQueryAdvisorModal(q) }
+
+            if showAddUserSheet {
+                MongoAddUserSheet(databases: databases) { user, pwd, authDB, roles, custom in
+                    Task { await createUser(user: user, pwd: pwd, authDB: authDB, roles: roles, custom: custom) }
+                }
+            }
+
+            if let u = editingUser {
+                MongoEditUserSheet(user: u, databases: databases) { newPass, roles, custom in
+                    Task { await updateUser(user: u.user, newPass: newPass, authDB: u.db, roles: roles, custom: custom) }
+                }
+            }
+
+            if let u = connectionModalUser {
+                MongoConnectionStringsModal(user: u, instance: selected, databases: databases)
+            }
+
+            if let u = viewingLogsUser {
+                MongoUserLogsSheet(user: u, logs: userLogs, loading: loadingUserLogs) {
+                    Task { await loadUserLogs(for: u.user) }
+                }
+            }
+
+            if let u = deletingUser {
+                deleteUserConfirmation(u)
+            }
         }
         .task { await bootstrap() }
         .onAppear { loadStores() }
@@ -292,6 +346,8 @@ struct MongoView: View {
         .onChange(of: pane) { _, new in
             if new == .shell {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { shellFocused = true }
+            } else if new == .users {
+                Task { await reloadUsers() }
             }
         }
     }
@@ -3571,6 +3627,128 @@ struct MongoView: View {
     private var filteredLogs: [MongoLogItem] {
         if logsSeverity == "ALL" { return mongoLogs }
         return mongoLogs.filter { $0.severity == logsSeverity }
+    }
+
+    // MARK: - User Management Actions
+
+    private func reloadUsers() async {
+        guard !selectedID.isEmpty else { return }
+        loadingUsers = true
+        defer { loadingUsers = false }
+        do {
+            mongoUsers = try await app.session.mongoListUsers(
+                container: selectedID,
+                username: username,
+                password: password,
+                authDB: authDB
+            )
+        } catch {
+            app.showToast("Failed to fetch users: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func createUser(user: String, pwd: String, authDB: String, roles: [MongoUserRole], custom: [String: String]) async {
+        guard !selectedID.isEmpty else { return }
+        do {
+            try await app.session.mongoCreateUser(
+                container: selectedID,
+                user: user,
+                userPassword: pwd,
+                authDB: authDB,
+                roles: roles,
+                customData: custom,
+                adminUser: username,
+                adminPassword: password,
+                adminAuthDB: self.authDB
+            )
+            app.showToast("Created MongoDB user '\(user)' successfully!")
+            showAddUserSheet = false
+            await reloadUsers()
+        } catch {
+            app.showToast("Failed to create user: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func updateUser(user: String, newPass: String?, authDB: String, roles: [MongoUserRole], custom: [String: String]) async {
+        guard !selectedID.isEmpty else { return }
+        do {
+            try await app.session.mongoUpdateUser(
+                container: selectedID,
+                user: user,
+                newPassword: newPass,
+                authDB: authDB,
+                roles: roles,
+                customData: custom,
+                adminUser: username,
+                adminPassword: password,
+                adminAuthDB: self.authDB
+            )
+            app.showToast("Updated user '\(user)' successfully!")
+            editingUser = nil
+            await reloadUsers()
+        } catch {
+            app.showToast("Failed to update user: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func deleteUser(_ user: MongoUser) async {
+        guard !selectedID.isEmpty else { return }
+        do {
+            try await app.session.mongoDropUser(
+                container: selectedID,
+                user: user.user,
+                authDB: user.db,
+                adminUser: username,
+                adminPassword: password,
+                adminAuthDB: authDB
+            )
+            app.showToast("Deleted user '\(user.user)'")
+            deletingUser = nil
+            await reloadUsers()
+        } catch {
+            app.showToast("Failed to delete user: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func loadUserLogs(for user: String) async {
+        guard !selectedID.isEmpty else { return }
+        loadingUserLogs = true
+        defer { loadingUserLogs = false }
+        do {
+            userLogs = try await app.session.mongoFetchLogs(containerID: selectedID, lines: 300, filter: user)
+        } catch {
+            userLogs = []
+        }
+    }
+
+    private func deleteUserConfirmation(_ user: MongoUser) -> some View {
+        STTModal(
+            title: "Delete User",
+            subtitle: "Confirm removal of database user",
+            width: 440,
+            height: 220,
+            onClose: { deletingUser = nil }
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Are you sure you want to drop MongoDB user '\(user.user)' from authentication database '\(user.db)'?")
+                    .font(.system(size: 13))
+                    .foregroundStyle(STT.zinc200)
+
+                Text("Any application using this credential will immediately fail authentication.")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.red)
+
+                Spacer()
+
+                HStack {
+                    Spacer()
+                    STTButton(title: "Cancel", kind: .ghost) { deletingUser = nil }
+                    STTButton(title: "Delete User", symbol: "trash", kind: .destructive) {
+                        Task { await deleteUser(user) }
+                    }
+                }
+            }
+        }
     }
 }
 

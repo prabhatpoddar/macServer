@@ -4879,6 +4879,206 @@ PY
         return items
     }
 
+    func mongoListUsers(
+        container: String,
+        username: String,
+        password: String,
+        authDB: String
+    ) async throws -> [MongoUser] {
+        let js = """
+        \(Self.mongoDumpJS)
+        let usersList = [];
+        try {
+          let res = db.adminCommand({ usersInfo: { forAllDBs: true } });
+          if (res && res.users) { usersList = res.users; }
+        } catch(e1) {
+          try {
+            let res = db.getSiblingDB("admin").runCommand({ usersInfo: 1 });
+            if (res && res.users) { usersList = res.users; }
+          } catch(e2) {
+            try {
+              usersList = db.getSiblingDB("admin").getCollection("system.users").find({}).toArray();
+            } catch(e3) {
+              usersList = [];
+            }
+          }
+        }
+
+        let activeOps = [];
+        try {
+          let cur = db.adminCommand({ currentOp: 1, "$all": true });
+          if (cur && cur.inprog) {
+            activeOps = cur.inprog.map(function(op) {
+              let eff = [];
+              if (op.effectiveUsers && Array.isArray(op.effectiveUsers)) {
+                eff = op.effectiveUsers.map(function(u) { return u.user || ""; });
+              } else if (op.user) {
+                eff = [String(op.user)];
+              }
+              return {
+                opid: String(op.opid || Math.random()),
+                client: String(op.client || op.client_s || ""),
+                appName: String((op.appName || (op.clientMetadata && op.clientMetadata.application && op.clientMetadata.application.name)) || ""),
+                active: Boolean(op.active),
+                secs_running: Number(op.secs_running || 0),
+                op: String(op.op || ""),
+                ns: String(op.ns || ""),
+                users: eff
+              };
+            });
+          }
+        } catch(e) {}
+
+        dump({ users: usersList, inprog: activeOps });
+        """
+
+        let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
+        guard let map = obj as? [String: Any],
+              let rawUsers = map["users"] as? [[String: Any]] else {
+            return []
+        }
+
+        let rawInprog = map["inprog"] as? [[String: Any]] ?? []
+
+        return rawUsers.compactMap { row in
+            guard let userName = row["user"] as? String, !userName.isEmpty else { return nil }
+            let userDB = row["db"] as? String ?? "admin"
+            let rawRoles = row["roles"] as? [[String: Any]] ?? []
+            let roles: [MongoUserRole] = rawRoles.compactMap { r in
+                guard let role = r["role"] as? String else { return nil }
+                let db = r["db"] as? String ?? userDB
+                return MongoUserRole(role: role, db: db)
+            }
+
+            var customData: [String: String] = [:]
+            if let cd = row["customData"] as? [String: Any] {
+                for (k, v) in cd {
+                    customData[k] = "\(v)"
+                }
+            }
+
+            let matchingOps = rawInprog.filter { op in
+                let opUsers = op["users"] as? [String] ?? []
+                return opUsers.contains(userName)
+            }
+
+            let activeConns: [MongoActiveConnection] = matchingOps.map { op in
+                MongoActiveConnection(
+                    id: op["opid"] as? String ?? UUID().uuidString,
+                    client: op["client"] as? String ?? "—",
+                    appName: op["appName"] as? String ?? "—",
+                    active: op["active"] as? Bool ?? false,
+                    secsRunning: op["secs_running"] as? Double ?? 0,
+                    currentOp: op["op"] as? String ?? "—",
+                    ns: op["ns"] as? String ?? "—"
+                )
+            }
+
+            return MongoUser(
+                user: userName,
+                db: userDB,
+                roles: roles,
+                customData: customData,
+                activeConnections: activeConns
+            )
+        }.sorted { $0.user < $1.user }
+    }
+
+    func mongoCreateUser(
+        container: String,
+        user: String,
+        userPassword: String,
+        authDB: String,
+        roles: [MongoUserRole],
+        customData: [String: String],
+        adminUser: String,
+        adminPassword: String,
+        adminAuthDB: String
+    ) async throws {
+        let uStr = Self.jsString(user)
+        let pStr = Self.jsString(userPassword)
+        let aDB = Self.jsString(authDB.isEmpty ? "admin" : authDB)
+
+        let rolesDict = roles.map { ["role": $0.role, "db": $0.db] }
+        let rolesData = (try? JSONSerialization.data(withJSONObject: rolesDict)) ?? Data("[]".utf8)
+        let rolesJSON = String(decoding: rolesData, as: UTF8.self)
+
+        let customDataObj = (try? JSONSerialization.data(withJSONObject: customData)) ?? Data("{}".utf8)
+        let customJSON = String(decoding: customDataObj, as: UTF8.self)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const target = db.getSiblingDB("\(aDB)");
+        const res = target.createUser({
+          user: "\(uStr)",
+          pwd: "\(pStr)",
+          roles: \(rolesJSON),
+          customData: \(customJSON)
+        });
+        dump(res);
+        """
+        _ = try await mongoEval(container: container, javascript: js, username: adminUser, password: adminPassword, authDB: adminAuthDB)
+    }
+
+    func mongoUpdateUser(
+        container: String,
+        user: String,
+        newPassword: String?,
+        authDB: String,
+        roles: [MongoUserRole],
+        customData: [String: String],
+        adminUser: String,
+        adminPassword: String,
+        adminAuthDB: String
+    ) async throws {
+        let uStr = Self.jsString(user)
+        let aDB = Self.jsString(authDB.isEmpty ? "admin" : authDB)
+
+        let rolesDict = roles.map { ["role": $0.role, "db": $0.db] }
+        let rolesData = (try? JSONSerialization.data(withJSONObject: rolesDict)) ?? Data("[]".utf8)
+        let rolesJSON = String(decoding: rolesData, as: UTF8.self)
+
+        let customDataObj = (try? JSONSerialization.data(withJSONObject: customData)) ?? Data("{}".utf8)
+        let customJSON = String(decoding: customDataObj, as: UTF8.self)
+
+        var js = """
+        \(Self.mongoDumpJS)
+        const target = db.getSiblingDB("\(aDB)");
+        """
+        if let np = newPassword?.trimmingCharacters(in: .whitespacesAndNewlines), !np.isEmpty {
+            let passStr = Self.jsString(np)
+            js += "\ntarget.changeUserPassword(\"\(uStr)\", \"\(passStr)\");\n"
+        }
+        js += """
+        const res = target.updateUser("\(uStr)", {
+          roles: \(rolesJSON),
+          customData: \(customJSON)
+        });
+        dump(res);
+        """
+        _ = try await mongoEval(container: container, javascript: js, username: adminUser, password: adminPassword, authDB: adminAuthDB)
+    }
+
+    func mongoDropUser(
+        container: String,
+        user: String,
+        authDB: String,
+        adminUser: String,
+        adminPassword: String,
+        adminAuthDB: String
+    ) async throws {
+        let uStr = Self.jsString(user)
+        let aDB = Self.jsString(authDB.isEmpty ? "admin" : authDB)
+
+        let js = """
+        \(Self.mongoDumpJS)
+        const target = db.getSiblingDB("\(aDB)");
+        const res = target.dropUser("\(uStr)");
+        dump(res);
+        """
+        _ = try await mongoEval(container: container, javascript: js, username: adminUser, password: adminPassword, authDB: adminAuthDB)
+    }
+
     func fetchCronJobs() async throws -> [CronJob] {
         let script = "crontab -l 2>/dev/null || true"
         let out = try await exec(script, timeout: 15)

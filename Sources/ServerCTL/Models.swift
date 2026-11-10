@@ -661,6 +661,50 @@ struct MongoHistoryItem: Codable, Identifiable, Hashable {
     }
 }
 
+struct MongoUserRole: Identifiable, Hashable, Codable {
+    var id: String { "\(role)@\(db)" }
+    var role: String
+    var db: String
+}
+
+struct MongoActiveConnection: Identifiable, Hashable {
+    var id: String
+    var client: String
+    var appName: String
+    var active: Bool
+    var secsRunning: Double
+    var currentOp: String
+    var ns: String
+}
+
+struct MongoUser: Identifiable, Hashable {
+    var id: String { "\(db).\(user)" }
+    var user: String
+    var db: String // authSource
+    var roles: [MongoUserRole] = []
+    var customData: [String: String] = [:]
+    var activeConnections: [MongoActiveConnection] = []
+
+    var isSystem: Bool {
+        user.hasPrefix("__system") || user == "system"
+    }
+
+    var isActive: Bool {
+        !activeConnections.isEmpty
+    }
+
+    var assignedDatabasesSummary: String {
+        let dbs = Array(Set(roles.map { $0.db })).sorted()
+        if dbs.isEmpty { return "None" }
+        return dbs.joined(separator: ", ")
+    }
+
+    var rolesSummary: String {
+        if roles.isEmpty { return "No roles" }
+        return roles.map { "\($0.role) (\($0.db))" }.joined(separator: ", ")
+    }
+}
+
 struct MongoSavedCommand: Codable, Identifiable, Hashable {
     var id: String
     var title: String
