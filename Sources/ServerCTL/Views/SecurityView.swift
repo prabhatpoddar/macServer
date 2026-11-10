@@ -139,6 +139,9 @@ struct ListeningPortsSection: View {
                                 .font(STT.monoXs)
                                 .foregroundStyle(STT.zinc200)
                             Spacer()
+                            STTButton(title: "Tunnel to PC", symbol: "arrow.triangle.swap", kind: .ghost) {
+                                app.openTunnelForPort(portInfo.port, name: "\(portInfo.processName) (:\(portInfo.port))")
+                            }
                         }
                         .padding(10)
                         .background(STT.bg)

@@ -38,7 +38,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case dashboard, files, projects, pm2, benchmark, docker, mongo, valkey, nginx, terminal, sessions, settings
+    case dashboard, files, projects, pm2, benchmark, docker, mongo, valkey, nginx, terminal, sessions, tunnels, settings
     var id: String { rawValue }
 
     var title: String {
@@ -54,6 +54,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .nginx: return "Nginx"
         case .terminal: return "Terminal"
         case .sessions: return "Sessions"
+        case .tunnels: return "SSH Tunnels"
         case .settings: return "Settings"
         }
     }
@@ -71,6 +72,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .nginx: return "Web server & reverse proxy"
         case .terminal: return "Interactive SSH shell"
         case .sessions: return "Live users, SSH logins & session control"
+        case .tunnels: return "Port forwarding between server and PC"
         case .settings: return "Connection & paths"
         }
     }
@@ -88,6 +90,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .nginx: return "globe"
         case .terminal: return "chevron.left.forwardslash.chevron.right"
         case .sessions: return "person.2.fill"
+        case .tunnels: return "arrow.triangle.swap"
         case .settings: return "gearshape"
         }
     }
@@ -199,6 +202,7 @@ final class AppState: ObservableObject {
     let session = SSHSession()
     let dockerTasks = DockerTaskCenter()
     let terminalJobs = TerminalJobCenter()
+    let tunnelManager = SSHTunnelManager()
     private var cancellables = Set<AnyCancellable>()
     private var toastTask: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
@@ -404,6 +408,7 @@ final class AppState: ObservableObject {
             startHeartbeat()
             await refreshMongoAvailability()
             await refreshValkeyAvailability()
+            await tunnelManager.autoConnectTunnels(forServerKey: currentServerKey, session: session)
         } catch {
             connectError = error.localizedDescription
             isConnected = false
@@ -415,6 +420,7 @@ final class AppState: ObservableObject {
         heartbeat = nil
         dockerTasks.clear()
         terminalJobs.clear()
+        tunnelManager.markAllStopped()
         session.disconnect()
         isConnected = false
         sudoActive = false
@@ -436,6 +442,37 @@ final class AppState: ObservableObject {
                 title: "⚠️ SSH Disconnected",
                 body: "SSH session ended."
             )
+        }
+    }
+
+    func openTunnelForPort(_ port: Int, name: String? = nil, type: SSHTunnelType = .local) {
+        if let existing = tunnelManager.tunnels.first(where: { $0.remotePort == port && $0.type == type }) {
+            page = .tunnels
+            if !tunnelManager.status(for: existing.id).isActive && isConnected {
+                Task {
+                    try? await tunnelManager.startTunnel(existing, session: session)
+                }
+            }
+        } else {
+            let label = name ?? (port == 27017 ? "MongoDB Compass" : (port == 6379 ? "Redis / Valkey" : "Port :\(port)"))
+            let newTunnel = SSHTunnel(
+                name: label,
+                type: type,
+                localHost: "127.0.0.1",
+                localPort: port,
+                remoteHost: "localhost",
+                remotePort: port,
+                autoConnect: false,
+                serverId: currentServerKey,
+                notes: "Created from listening ports"
+            )
+            tunnelManager.addOrUpdateTunnel(newTunnel)
+            page = .tunnels
+            if isConnected {
+                Task {
+                    try? await tunnelManager.startTunnel(newTunnel, session: session)
+                }
+            }
         }
     }
 

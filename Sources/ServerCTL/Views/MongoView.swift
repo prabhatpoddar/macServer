@@ -231,6 +231,9 @@ struct MongoView: View {
                     subtitle: selected.map { "\($0.name) · \($0.image)" } ?? "Browse data in Docker MongoDB",
                     actions: AnyView(
                         HStack(spacing: 8) {
+                            STTButton(title: "SSH Tunnel", symbol: "arrow.triangle.swap", kind: .outline) {
+                                app.openTunnelForPort(27017, name: "MongoDB Compass")
+                            }
                             STTButton(title: "History", symbol: "clock.arrow.circlepath", kind: .outline) {
                                 showHistory = true
                             }

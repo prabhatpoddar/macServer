@@ -182,6 +182,9 @@ struct ValkeyView: View {
                             .stroke(isConnected ? STT.emerald.opacity(0.35) : (isConnecting ? STT.amber.opacity(0.35) : STT.border), lineWidth: 1)
                     )
 
+                    STTButton(title: "SSH Tunnel", symbol: "arrow.triangle.swap", kind: .outline) {
+                        app.openTunnelForPort(6379, name: "Redis / Valkey")
+                    }
                     STTButton(title: "CLI", symbol: "terminal", kind: pane == .cli ? .primary : .outline) {
                         pane = .cli
                     }

@@ -238,6 +238,40 @@ final class SSHSession: @unchecked Sendable {
         )
     }
 
+    func forwardPort(argFlag: String, spec: String) async throws {
+        let (path, host, port, user) = connection()
+        guard let path else { throw SSHError.notConnected }
+        let args = [
+            "-o", "ControlPath=\(path)",
+            "-O", "forward",
+            argFlag, spec,
+            "-p", "\(port)",
+            "\(user)@\(host)"
+        ]
+        let result = try await ProcessRunner.run("/usr/bin/ssh", arguments: args, timeout: 10)
+        if result.status != 0 {
+            let msg = [result.stderr, result.stdout].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            throw SSHError.commandFailed(msg.isEmpty ? "Failed to forward port" : msg, result.status)
+        }
+    }
+
+    func cancelForwardPort(argFlag: String, spec: String) async throws {
+        let (path, host, port, user) = connection()
+        guard let path else { throw SSHError.notConnected }
+        let args = [
+            "-o", "ControlPath=\(path)",
+            "-O", "cancel",
+            argFlag, spec,
+            "-p", "\(port)",
+            "\(user)@\(host)"
+        ]
+        let result = try await ProcessRunner.run("/usr/bin/ssh", arguments: args, timeout: 10)
+        if result.status != 0 {
+            let msg = [result.stderr, result.stdout].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            throw SSHError.commandFailed(msg.isEmpty ? "Failed to cancel forwarded port" : msg, result.status)
+        }
+    }
+
     func sshArgumentsForShell(workingDirectory: String? = nil) throws -> [String] {
         let (path, host, port, user) = connection()
         guard let path else { throw SSHError.notConnected }
