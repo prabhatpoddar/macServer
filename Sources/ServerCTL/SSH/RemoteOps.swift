@@ -1346,19 +1346,83 @@ PY
         var instances: [MongoInstance] = []
         for c in containers where c.isMongo && c.status == "running" {
             let env = await inspectContainerEnv(id: c.id)
-            let user = env["MONGO_INITDB_ROOT_USERNAME"]
+            var user = env["MONGO_INITDB_ROOT_USERNAME"]
                 ?? env["MONGODB_ROOT_USER"]
                 ?? env["MONGO_INITDB_ROOT_USER"]
+                ?? env["MONGO_ROOT_USER"]
+                ?? env["MONGO_ROOT_USERNAME"]
+                ?? env["MONGODB_ROOT_USERNAME"]
                 ?? env["MONGO_USERNAME"]
                 ?? env["MONGODB_USERNAME"]
                 ?? env["MONGO_USER"]
+                ?? env["MONGODB_USER"]
+                ?? env["ME_CONFIG_MONGODB_ADMINUSERNAME"]
+                ?? env["DATABASE_USER"]
+                ?? env["DB_USER"]
                 ?? ""
-            let pass = env["MONGO_INITDB_ROOT_PASSWORD"]
+            var pass = env["MONGO_INITDB_ROOT_PASSWORD"]
                 ?? env["MONGODB_ROOT_PASSWORD"]
+                ?? env["MONGO_INITDB_ROOT_PASS"]
+                ?? env["MONGO_ROOT_PASSWORD"]
+                ?? env["MONGO_ROOT_PASS"]
+                ?? env["MONGODB_ROOT_PASS"]
                 ?? env["MONGO_PASSWORD"]
                 ?? env["MONGODB_PASSWORD"]
                 ?? env["MONGO_PASS"]
+                ?? env["MONGODB_PASS"]
+                ?? env["ME_CONFIG_MONGODB_ADMINPASSWORD"]
+                ?? env["DATABASE_PASSWORD"]
+                ?? env["DB_PASS"]
                 ?? ""
+            let adb = env["MONGO_AUTH_SOURCE"]
+                ?? env["MONGO_INITDB_DATABASE"]
+                ?? env["MONGODB_DATABASE"]
+                ?? env["MONGO_AUTH_DB"]
+                ?? env["MONGO_DATABASE"]
+                ?? "admin"
+
+            // If credentials not found in container inspect, check compose working dir .env
+            if user.isEmpty || pass.isEmpty {
+                let wd = c.labels["com.docker.compose.project.working_dir"] ?? c.projectPath ?? ""
+                if !wd.isEmpty {
+                    let safeWd = wd.replacingOccurrences(of: "'", with: "'\\''")
+                    let res = await execAllowFail("cat '\(safeWd)/.env' 2>/dev/null", timeout: 4)
+                    if res.status == 0 && !res.stdout.isEmpty {
+                        var envMap: [String: String] = [:]
+                        for line in res.stdout.split(separator: "\n") {
+                            let trimmed = line.trimmingCharacters(in: .whitespaces)
+                            if trimmed.hasPrefix("#") { continue }
+                            let parts = trimmed.split(separator: "=", maxSplits: 1)
+                            if parts.count == 2 {
+                                let k = String(parts[0]).trimmingCharacters(in: .whitespaces)
+                                let v = String(parts[1]).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                                envMap[k] = v
+                            }
+                        }
+                        if user.isEmpty {
+                            user = envMap["MONGO_INITDB_ROOT_USERNAME"]
+                                ?? envMap["MONGODB_ROOT_USER"]
+                                ?? envMap["MONGO_INITDB_ROOT_USER"]
+                                ?? envMap["MONGO_ROOT_USERNAME"]
+                                ?? envMap["MONGO_USERNAME"]
+                                ?? envMap["MONGO_USER"]
+                                ?? envMap["MONGODB_USER"]
+                                ?? ""
+                        }
+                        if pass.isEmpty {
+                            pass = envMap["MONGO_INITDB_ROOT_PASSWORD"]
+                                ?? envMap["MONGODB_ROOT_PASSWORD"]
+                                ?? envMap["MONGO_INITDB_ROOT_PASS"]
+                                ?? envMap["MONGO_ROOT_PASSWORD"]
+                                ?? envMap["MONGO_PASSWORD"]
+                                ?? envMap["MONGO_PASS"]
+                                ?? envMap["MONGODB_PASS"]
+                                ?? ""
+                        }
+                    }
+                }
+            }
+
             instances.append(MongoInstance(
                 id: c.id,
                 name: c.name,
@@ -1367,7 +1431,7 @@ PY
                 ports: c.ports,
                 username: user,
                 password: pass,
-                authDB: "admin"
+                authDB: adb
             ))
         }
         return instances
@@ -1643,20 +1707,22 @@ PY
         let script = """
         set +e
         echo \(jsB64) | docker exec -i -e SCTL_MONGO_USER='\(user)' -e SCTL_MONGO_PASS='\(pass)' -e SCTL_MONGO_AUTH='\(adb)' '\(cid)' sh -c '
-          base64 -d > /tmp/sctl-mongo.js || exit 1
+          JS_FILE="/tmp/sctl-mongo-$$.js"
+          base64 -d > "$JS_FILE" || exit 1
           CLIENT=$(command -v mongosh || command -v mongo)
           if [ -z "$CLIENT" ]; then
             echo "ERR=No mongosh or mongo client inside this container"
+            rm -f "$JS_FILE"
             exit 1
           fi
           if echo "$CLIENT" | grep -q mongosh; then EXTRA="--quiet --norc"; else EXTRA="--quiet"; fi
           if [ -n "$SCTL_MONGO_USER" ]; then
-            "$CLIENT" $EXTRA -u "$SCTL_MONGO_USER" -p "$SCTL_MONGO_PASS" --authenticationDatabase "$SCTL_MONGO_AUTH" --file /tmp/sctl-mongo.js
+            "$CLIENT" $EXTRA -u "$SCTL_MONGO_USER" -p "$SCTL_MONGO_PASS" --authenticationDatabase "$SCTL_MONGO_AUTH" --file "$JS_FILE"
           else
-            "$CLIENT" $EXTRA --file /tmp/sctl-mongo.js
+            "$CLIENT" $EXTRA --file "$JS_FILE"
           fi
           STATUS=$?
-          rm -f /tmp/sctl-mongo.js
+          rm -f "$JS_FILE"
           exit $STATUS
         '
         """
@@ -1665,8 +1731,17 @@ PY
         if result.status != 0 {
             let errLine = combined.split(separator: "\n").first(where: { $0.hasPrefix("ERR=") }).map { String($0.dropFirst(4)) }
             var msg = errLine ?? combined
+            if let serverErr = combined.split(separator: "\n").first(where: {
+                $0.contains("MongoServerError:") || $0.contains("MongoError:") || $0.hasPrefix("Error:")
+            }) {
+                msg = String(serverErr).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             if msg.localizedCaseInsensitiveContains("authentication failed") {
                 msg = "Authentication failed — check username, password, and auth database"
+            } else if msg.localizedCaseInsensitiveContains("requires authentication") {
+                if username.isEmpty {
+                    msg = "MongoServerError: Command requires authentication. Please provide database credentials."
+                }
             } else if msg.localizedCaseInsensitiveContains("No mongosh") {
                 msg = "No mongosh or mongo client inside this container"
             } else if msg.isEmpty {
@@ -3898,45 +3973,66 @@ PY
         let db = dbName.replacingOccurrences(of: "'", with: "'\\''")
         let user = username.replacingOccurrences(of: "'", with: "'\\''")
         let pass = password.replacingOccurrences(of: "'", with: "'\\''")
-        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
+        let auth = (authDB.isEmpty ? "admin" : authDB).replacingOccurrences(of: "'", with: "'\\''")
+
+        let dbLabel = (db.isEmpty || db == "All Databases") ? "all" : db
+        let dbFlag = (db.isEmpty || db == "All Databases") ? "" : "--db '\(db)'"
 
         let script = """
         set +e
         mkdir -p /var/www/serverLogs/mongo_backups
         TS=$(date +%Y%m%d_%H%M%S)
-        FILE="dump_${DB:-\(db)}_${TS}.tar.gz"
+        FILE="dump_\(dbLabel)_${TS}.tar.gz"
         OUTPATH="/var/www/serverLogs/mongo_backups/$FILE"
-        AUTH=""
-        if [ -n "\(user)" ] && [ -n "\(pass)" ]; then
-            AUTH="-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
-        fi
-        
-        DBFLAG=""
-        if [ -n "\(db)" ]; then
-            DBFLAG="--db '\(db)'"
+        LOGFILE="/tmp/sctl_mongodump_$$.log"
+
+        if ! docker exec '\(cid)' sh -c 'command -v mongodump' >/dev/null 2>&1; then
+            echo "ERR=mongodump is not installed inside the container '\(cid)'. Please install mongodb-database-tools."
+            exit 1
         fi
 
         echo "Creating MongoDB backup..."
-        docker exec '\(cid)' bash -c "mongodump $AUTH $DBFLAG --archive" | gzip > "$OUTPATH"
+        docker exec -i \
+          -e SCTL_MONGO_USER='\(user)' \
+          -e SCTL_MONGO_PASS='\(pass)' \
+          -e SCTL_MONGO_AUTH='\(auth)' \
+          '\(cid)' sh -c '
+            AUTH=""
+            if [ -n "$SCTL_MONGO_USER" ]; then
+              AUTH="-u \"$SCTL_MONGO_USER\" -p \"$SCTL_MONGO_PASS\" --authenticationDatabase \"$SCTL_MONGO_AUTH\""
+            fi
+            mongodump $AUTH \(dbFlag) --archive
+        ' 2>"$LOGFILE" | gzip > "$OUTPATH"
         ST=${PIPESTATUS[0]}
-        if [ $ST -ne 0 ]; then
-            docker exec '\(cid)' mongodump $AUTH $DBFLAG --archive | gzip > "$OUTPATH"
-            ST=$?
-        fi
 
-        if [ $ST -eq 0 ] && [ -s "$OUTPATH" ]; then
-            echo "BACKUP_SUCCESS=$OUTPATH"
-        else
-            rm -f "$OUTPATH" 2>/dev/null
-            echo "BACKUP_FAILED"
+        SZ=$(stat -c%s "$OUTPATH" 2>/dev/null || stat -f%z "$OUTPATH" 2>/dev/null || echo 0)
+
+        # A 20-byte file is an empty gzip stream (no data dumped).
+        if [ $ST -ne 0 ] || [ "$SZ" -le 100 ]; then
+            ERRMSG=$(cat "$LOGFILE" 2>/dev/null | grep -E "error|Failed|exception|requires authentication" | tail -n 2 | tr '\n' ' ')
+            if [ -z "$ERRMSG" ]; then
+                ERRMSG=$(cat "$LOGFILE" 2>/dev/null | tail -n 3 | tr '\n' ' ')
+            fi
+            rm -f "$OUTPATH" "$LOGFILE" 2>/dev/null
+            if [ -z "$ERRMSG" ]; then
+                ERRMSG="mongodump exited with code $ST and produced an empty archive"
+            fi
+            echo "ERR=$ERRMSG"
             exit 1
         fi
+
+        rm -f "$LOGFILE" 2>/dev/null
+        echo "BACKUP_SUCCESS=$OUTPATH"
         """
 
-        let res = try await exec(script, timeout: 120)
+        let res = try await exec(script, timeout: 180)
         if res.contains("BACKUP_SUCCESS=") {
             let path = res.components(separatedBy: "BACKUP_SUCCESS=").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return path
+        }
+        if res.contains("ERR=") {
+            let err = res.components(separatedBy: "ERR=").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? res
+            throw RemoteError.failed(err)
         }
         throw RemoteError.failed("Backup failed: \(res)")
     }
@@ -3947,32 +4043,54 @@ PY
         let db = targetDB.replacingOccurrences(of: "'", with: "'\\''")
         let user = username.replacingOccurrences(of: "'", with: "'\\''")
         let pass = password.replacingOccurrences(of: "'", with: "'\\''")
-        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
+        let auth = (authDB.isEmpty ? "admin" : authDB).replacingOccurrences(of: "'", with: "'\\''")
+
+        let nsMap = (db.isEmpty || db == "All Databases" || db == "all") ? "" : "--nsInclude='*.*'"
 
         let script = """
         set +e
         if [ ! -f '\(path)' ]; then
-            echo "Backup file not found at \(path)"
+            echo "ERR=Backup file not found at \(path)"
             exit 1
         fi
 
-        AUTH=""
-        if [ -n "\(user)" ] && [ -n "\(pass)" ]; then
-            AUTH="-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
+        SZ=$(stat -c%s '\(path)' 2>/dev/null || stat -f%z '\(path)' 2>/dev/null || echo 0)
+        if [ "$SZ" -le 100 ]; then
+            echo "ERR=Cannot restore: backup file is empty ($SZ bytes). Please delete this backup and create a valid one."
+            exit 1
         fi
 
-        NSMAP=""
-        if [ -n "\(db)" ]; then
-            NSMAP="--nsInclude='*.*'"
+        LOGFILE="/tmp/sctl_mongorestore_$$.log"
+
+        if ! docker exec '\(cid)' sh -c 'command -v mongorestore' >/dev/null 2>&1; then
+            echo "ERR=mongorestore is not installed inside container '\(cid)'. Please install mongodb-database-tools."
+            exit 1
         fi
 
         echo "Restoring database from backup archive..."
-        gunzip -c '\(path)' | docker exec -i '\(cid)' mongorestore $AUTH $NSMAP --archive --drop 2>&1
+        gunzip -c '\(path)' | docker exec -i \
+          -e SCTL_MONGO_USER='\(user)' \
+          -e SCTL_MONGO_PASS='\(pass)' \
+          -e SCTL_MONGO_AUTH='\(auth)' \
+          '\(cid)' sh -c '
+            AUTH=""
+            if [ -n "$SCTL_MONGO_USER" ]; then
+              AUTH="-u \"$SCTL_MONGO_USER\" -p \"$SCTL_MONGO_PASS\" --authenticationDatabase \"$SCTL_MONGO_AUTH\""
+            fi
+            mongorestore $AUTH \(nsMap) --archive --drop
+        ' > "$LOGFILE" 2>&1
         ST=$?
+
         if [ $ST -eq 0 ]; then
+            rm -f "$LOGFILE" 2>/dev/null
             echo "RESTORE_SUCCESS"
         else
-            echo "RESTORE_FAILED exit code $ST"
+            ERRMSG=$(cat "$LOGFILE" 2>/dev/null | grep -E "error|Failed|exception|requires authentication" | tail -n 2 | tr '\n' ' ')
+            if [ -z "$ERRMSG" ]; then
+                ERRMSG=$(cat "$LOGFILE" 2>/dev/null | tail -n 3 | tr '\n' ' ')
+            fi
+            rm -f "$LOGFILE" 2>/dev/null
+            echo "ERR=Restoration failed (code $ST): $ERRMSG"
             exit 1
         fi
         """
@@ -3980,6 +4098,10 @@ PY
         let res = try await exec(script, timeout: 180)
         if res.contains("RESTORE_SUCCESS") {
             return "Database restoration complete."
+        }
+        if res.contains("ERR=") {
+            let err = res.components(separatedBy: "ERR=").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? res
+            throw RemoteError.failed(err)
         }
         throw RemoteError.failed("Restoration failed: \(res)")
     }
@@ -4019,7 +4141,8 @@ PY
                     if fname.hasPrefix("dump_") {
                         let sub = fname.dropFirst(5)
                         if let firstUnderscore = sub.firstIndex(of: "_") {
-                            dbName = String(sub[..<firstUnderscore])
+                            let parsed = String(sub[..<firstUnderscore])
+                            dbName = (parsed.isEmpty || parsed == "all") ? "All Databases" : parsed
                         }
                     }
                     backups.append(MongoBackupItem(name: fname, databaseName: dbName, sizeBytes: sz, createdAt: mtime, fullPath: fullPath))
@@ -4038,58 +4161,45 @@ PY
     // MARK: - MongoDB Performance Investigation Operations
 
     func fetchMongoPerformanceStats(containerID: String, dbName: String, username: String, password: String, authDB: String) async throws -> MongoPerformanceStats {
-        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
-        let db = dbName.isEmpty ? "admin" : dbName.replacingOccurrences(of: "'", with: "'\\''")
-        let user = username.replacingOccurrences(of: "'", with: "'\\''")
-        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
-        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
-
-        let authFlags: String
-        if !user.isEmpty && !pass.isEmpty {
-            authFlags = "-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
-        } else {
-            authFlags = ""
+        let targetDB = dbName.isEmpty ? "admin" : dbName
+        let safeDB = targetDB.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let js = """
+        \(Self.mongoDumpJS)
+        var d = db.getSiblingDB('\(safeDB)');
+        var adminDB = db.getSiblingDB('admin');
+        var status = {};
+        try { status = adminDB.serverStatus() || {}; } catch(e) {
+            try { status = d.serverStatus() || {}; } catch(e2) {}
         }
-
-        let jsScript = """
-        const status = db.serverStatus();
-        const prof = db.getProfilingStatus();
-        const res = {
-            currentConnections: status.connections ? status.connections.current : 0,
-            availableConnections: status.connections ? status.connections.available : 0,
-            totalOps: status.opcounters ? (status.opcounters.insert + status.opcounters.query + status.opcounters.update + status.opcounters.delete) : 0,
-            memoryResidentMB: status.mem ? status.mem.resident : 0,
-            memoryVirtualMB: status.mem ? status.mem.virtual : 0,
-            profilingLevel: prof.was || 0,
-            slowms: prof.slowms || 100
+        var prof = {};
+        try { prof = d.getProfilingStatus() || {}; } catch(e) {}
+        var totalOps = 0;
+        if (status.opcounters) {
+            totalOps = (status.opcounters.insert || 0) + (status.opcounters.query || 0) + (status.opcounters.update || 0) + (status.opcounters.delete || 0);
+        }
+        var res = {
+            currentConnections: (status.connections && status.connections.current) ? status.connections.current : 0,
+            availableConnections: (status.connections && status.connections.available) ? status.connections.available : 0,
+            totalOps: totalOps,
+            memoryResidentMB: (status.mem && status.mem.resident) ? status.mem.resident : 0,
+            memoryVirtualMB: (status.mem && status.mem.virtual) ? status.mem.virtual : 0,
+            profilingLevel: (prof.was !== undefined) ? prof.was : 0,
+            slowms: (prof.slowms !== undefined) ? prof.slowms : 100
         };
-        print('===PERF_JSON=' + JSON.stringify(res));
-        """
-        let jsB64 = Data(jsScript.utf8).base64EncodedString()
-
-        let script = """
-        set +e
-        CMD="mongosh"
-        docker exec '\(cid)' command -v mongosh >/dev/null 2>&1 || CMD="mongo"
-        JS=$(echo '\(jsB64)' | base64 -d)
-        docker exec -i '\(cid)' $CMD \(authFlags) '\(db)' --quiet --eval "$JS" 2>&1
+        dump(res);
         """
 
-        let out = try await exec(script, timeout: 15)
+        let obj = try await mongoEval(container: containerID, javascript: js, username: username, password: password, authDB: authDB, timeout: 20)
         var perf = MongoPerformanceStats()
 
-        if let range = out.range(of: "===PERF_JSON=") {
-            let jsonLine = String(out[range.upperBound...]).components(separatedBy: "\n").first ?? ""
-            if let data = jsonLine.data(using: .utf8),
-               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                perf.currentConnections = dict["currentConnections"] as? Int ?? 0
-                perf.availableConnections = dict["availableConnections"] as? Int ?? 0
-                perf.totalOps = dict["totalOps"] as? Int ?? 0
-                perf.memoryResidentMB = dict["memoryResidentMB"] as? Int ?? 0
-                perf.memoryVirtualMB = dict["memoryVirtualMB"] as? Int ?? 0
-                perf.profilingLevel = dict["profilingLevel"] as? Int ?? 0
-                perf.slowms = dict["slowms"] as? Int ?? 100
-            }
+        if let dict = obj as? [String: Any] {
+            perf.currentConnections = dict["currentConnections"] as? Int ?? 0
+            perf.availableConnections = dict["availableConnections"] as? Int ?? 0
+            perf.totalOps = dict["totalOps"] as? Int ?? 0
+            perf.memoryResidentMB = dict["memoryResidentMB"] as? Int ?? 0
+            perf.memoryVirtualMB = dict["memoryVirtualMB"] as? Int ?? 0
+            perf.profilingLevel = dict["profilingLevel"] as? Int ?? 0
+            perf.slowms = dict["slowms"] as? Int ?? 100
         }
 
         // Fetch slow queries from system.profile & index usage stats
@@ -4100,155 +4210,110 @@ PY
     }
 
     func fetchMongoSlowQueries(containerID: String, dbName: String, username: String, password: String, authDB: String) async throws -> [MongoSlowQueryItem] {
-        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
-        let db = dbName.isEmpty ? "admin" : dbName.replacingOccurrences(of: "'", with: "'\\''")
-        let user = username.replacingOccurrences(of: "'", with: "'\\''")
-        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
-        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
-
-        let authFlags: String
-        if !user.isEmpty && !pass.isEmpty {
-            authFlags = "-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
-        } else {
-            authFlags = ""
-        }
-
-        let jsScript = """
-        if (db.getCollectionNames().includes('system.profile')) {
-            const docs = db.system.profile.find().sort({ ts: -1 }).limit(30).toArray();
-            const cleaned = docs.map(d => ({
-                op: d.op || 'query',
-                ns: d.ns || '',
-                command: JSON.stringify(d.command || d.query || {}),
-                millis: d.millis || 0,
-                docsExamined: d.docsExamined || 0,
-                keysExamined: d.keysExamined || 0,
-                planSummary: d.planSummary || '',
-                timestamp: d.ts ? d.ts.toISOString() : new Date().toISOString()
-            }));
-            print('===SLOW_JSON=' + JSON.stringify(cleaned));
-        } else {
-            print('===SLOW_JSON=[]');
-        }
-        """
-        let jsB64 = Data(jsScript.utf8).base64EncodedString()
-
-        let script = """
-        set +e
-        CMD="mongosh"
-        docker exec '\(cid)' command -v mongosh >/dev/null 2>&1 || CMD="mongo"
-        JS=$(echo '\(jsB64)' | base64 -d)
-        docker exec -i '\(cid)' $CMD \(authFlags) '\(db)' --quiet --eval "$JS" 2>&1
+        let targetDB = dbName.isEmpty ? "admin" : dbName
+        let safeDB = targetDB.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let js = """
+        \(Self.mongoDumpJS)
+        var d = db.getSiblingDB('\(safeDB)');
+        var cleaned = [];
+        try {
+            var colNames = d.getCollectionNames();
+            if (colNames.indexOf('system.profile') !== -1) {
+                var docs = d.getCollection('system.profile').find().sort({ ts: -1 }).limit(30).toArray();
+                cleaned = docs.map(function(d) {
+                    return {
+                        op: d.op || 'query',
+                        ns: d.ns || '',
+                        command: JSON.stringify(d.command || d.query || {}),
+                        millis: d.millis || 0,
+                        docsExamined: d.docsExamined || 0,
+                        keysExamined: d.keysExamined || 0,
+                        planSummary: d.planSummary || '',
+                        timestamp: d.ts ? (d.ts.toISOString ? d.ts.toISOString() : String(d.ts)) : new Date().toISOString()
+                    };
+                });
+            }
+        } catch(e) {}
+        dump(cleaned);
         """
 
-        let out = try await exec(script, timeout: 15)
+        let obj = try await mongoEval(container: containerID, javascript: js, username: username, password: password, authDB: authDB, timeout: 20)
         var items: [MongoSlowQueryItem] = []
-        if let range = out.range(of: "===SLOW_JSON=") {
-            let jsonLine = String(out[range.upperBound...]).components(separatedBy: "\n").first ?? ""
-            if let data = jsonLine.data(using: .utf8),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                for dict in arr {
-                    items.append(MongoSlowQueryItem(
-                        op: dict["op"] as? String ?? "query",
-                        ns: dict["ns"] as? String ?? "",
-                        command: dict["command"] as? String ?? "{}",
-                        millis: dict["millis"] as? Int ?? 0,
-                        docsExamined: dict["docsExamined"] as? Int ?? 0,
-                        keysExamined: dict["keysExamined"] as? Int ?? 0,
-                        planSummary: dict["planSummary"] as? String ?? "",
-                        timestamp: dict["timestamp"] as? String ?? ""
-                    ))
-                }
+        if let arr = obj as? [[String: Any]] {
+            for dict in arr {
+                items.append(MongoSlowQueryItem(
+                    op: dict["op"] as? String ?? "query",
+                    ns: dict["ns"] as? String ?? "",
+                    command: dict["command"] as? String ?? "{}",
+                    millis: dict["millis"] as? Int ?? 0,
+                    docsExamined: dict["docsExamined"] as? Int ?? 0,
+                    keysExamined: dict["keysExamined"] as? Int ?? 0,
+                    planSummary: dict["planSummary"] as? String ?? "",
+                    timestamp: dict["timestamp"] as? String ?? ""
+                ))
             }
         }
         return items
     }
 
     func setMongoProfiling(containerID: String, dbName: String, level: Int, slowms: Int, username: String, password: String, authDB: String) async throws -> String {
-        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
-        let db = dbName.isEmpty ? "admin" : dbName.replacingOccurrences(of: "'", with: "'\\''")
-        let user = username.replacingOccurrences(of: "'", with: "'\\''")
-        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
-        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
-
-        let authFlags: String
-        if !user.isEmpty && !pass.isEmpty {
-            authFlags = "-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
-        } else {
-            authFlags = ""
-        }
-
-        let jsScript = "print('===PROF_RES=' + JSON.stringify(db.setProfilingLevel(\(level), { slowms: \(slowms) })));"
-        let jsB64 = Data(jsScript.utf8).base64EncodedString()
-
-        let script = """
-        set +e
-        CMD="mongosh"
-        docker exec '\(cid)' command -v mongosh >/dev/null 2>&1 || CMD="mongo"
-        JS=$(echo '\(jsB64)' | base64 -d)
-        docker exec -i '\(cid)' $CMD \(authFlags) '\(db)' --quiet --eval "$JS" 2>&1
+        let targetDB = dbName.isEmpty ? "admin" : dbName
+        let safeDB = targetDB.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let js = """
+        \(Self.mongoDumpJS)
+        var d = db.getSiblingDB('\(safeDB)');
+        var res = d.setProfilingLevel(\(level), { slowms: \(slowms) });
+        dump(res);
         """
 
-        let out = try await exec(script, timeout: 15)
-        return out
+        let obj = try await mongoEval(container: containerID, javascript: js, username: username, password: password, authDB: authDB, timeout: 20)
+        if let dict = obj as? [String: Any],
+           let data = try? JSONSerialization.data(withJSONObject: dict, options: .prettyPrinted),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return String(describing: obj)
     }
 
     func fetchMongoIndexStats(containerID: String, dbName: String, username: String, password: String, authDB: String) async throws -> [MongoIndexInfo] {
-        let cid = containerID.replacingOccurrences(of: "'", with: "'\\''")
-        let db = dbName.isEmpty ? "admin" : dbName.replacingOccurrences(of: "'", with: "'\\''")
-        let user = username.replacingOccurrences(of: "'", with: "'\\''")
-        let pass = password.replacingOccurrences(of: "'", with: "'\\''")
-        let auth = authDB.replacingOccurrences(of: "'", with: "'\\''")
-
-        let authFlags: String
-        if !user.isEmpty && !pass.isEmpty {
-            authFlags = "-u '\(user)' -p '\(pass)' --authenticationDatabase '\(auth)'"
-        } else {
-            authFlags = ""
-        }
-
-        let jsScript = """
-        let res = [];
-        db.getCollectionNames().forEach(c => {
-            if (c.startsWith('system.')) return;
-            try {
-                const stats = db.getCollection(c).aggregate([{ $indexStats: {} }]).toArray();
-                stats.forEach(st => {
-                    res.push({
-                        name: c + '.' + st.name,
-                        keyPattern: JSON.stringify(st.key || {}),
-                        sizeBytes: 0,
-                        accesses: st.accesses ? (st.accesses.ops || 0) : 0
-                    });
-                });
-            } catch(e) {}
-        });
-        print('===IDX_JSON=' + JSON.stringify(res));
-        """
-        let jsB64 = Data(jsScript.utf8).base64EncodedString()
-
-        let script = """
-        set +e
-        CMD="mongosh"
-        docker exec '\(cid)' command -v mongosh >/dev/null 2>&1 || CMD="mongo"
-        JS=$(echo '\(jsB64)' | base64 -d)
-        docker exec -i '\(cid)' $CMD \(authFlags) '\(db)' --quiet --eval "$JS" 2>&1
+        let targetDB = dbName.isEmpty ? "admin" : dbName
+        let safeDB = targetDB.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let js = """
+        \(Self.mongoDumpJS)
+        var d = db.getSiblingDB('\(safeDB)');
+        var res = [];
+        try {
+            var colNames = d.getCollectionNames();
+            for (var i = 0; i < colNames.length; i++) {
+                var c = colNames[i];
+                if (c.indexOf('system.') === 0) continue;
+                try {
+                    var stats = d.getCollection(c).aggregate([{ $indexStats: {} }]).toArray();
+                    for (var j = 0; j < stats.length; j++) {
+                        var st = stats[j];
+                        res.push({
+                            name: c + '.' + (st.name || ''),
+                            keyPattern: JSON.stringify(st.key || {}),
+                            sizeBytes: 0,
+                            accesses: (st.accesses && st.accesses.ops) ? st.accesses.ops : 0
+                        });
+                    }
+                } catch(eInner) {}
+            }
+        } catch(eOuter) {}
+        dump(res);
         """
 
-        let out = try await exec(script, timeout: 15)
+        let obj = try await mongoEval(container: containerID, javascript: js, username: username, password: password, authDB: authDB, timeout: 20)
         var items: [MongoIndexInfo] = []
-        if let range = out.range(of: "===IDX_JSON=") {
-            let jsonLine = String(out[range.upperBound...]).components(separatedBy: "\n").first ?? ""
-            if let data = jsonLine.data(using: .utf8),
-               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                for dict in arr {
-                    items.append(MongoIndexInfo(
-                        name: dict["name"] as? String ?? "",
-                        keyPattern: dict["keyPattern"] as? String ?? "{}",
-                        sizeBytes: Int64(dict["sizeBytes"] as? Int ?? 0),
-                        accesses: dict["accesses"] as? Int ?? 0
-                    ))
-                }
+        if let arr = obj as? [[String: Any]] {
+            for dict in arr {
+                items.append(MongoIndexInfo(
+                    name: dict["name"] as? String ?? "",
+                    keyPattern: dict["keyPattern"] as? String ?? "{}",
+                    sizeBytes: Int64(dict["sizeBytes"] as? Int ?? 0),
+                    accesses: dict["accesses"] as? Int ?? 0
+                ))
             }
         }
         return items
@@ -4888,6 +4953,7 @@ PY
         let js = """
         \(Self.mongoDumpJS)
         let usersList = [];
+        let authErr = null;
         try {
           let res = db.adminCommand({ usersInfo: { forAllDBs: true } });
           if (res && res.users) { usersList = res.users; }
@@ -4900,6 +4966,7 @@ PY
               usersList = db.getSiblingDB("admin").getCollection("system.users").find({}).toArray();
             } catch(e3) {
               usersList = [];
+              authErr = (e1 && (e1.errmsg || e1.message)) ? (e1.errmsg || e1.message) : String(e1);
             }
           }
         }
@@ -4929,13 +4996,20 @@ PY
           }
         } catch(e) {}
 
-        dump({ users: usersList, inprog: activeOps });
+        dump({ users: usersList, inprog: activeOps, authError: authErr });
         """
 
         let obj = try await mongoEval(container: container, javascript: js, username: username, password: password, authDB: authDB)
         guard let map = obj as? [String: Any],
               let rawUsers = map["users"] as? [[String: Any]] else {
             return []
+        }
+
+        if rawUsers.isEmpty, let authErr = map["authError"] as? String, !authErr.isEmpty {
+            let lower = authErr.lowercased()
+            if lower.contains("requires authentication") || lower.contains("not authorized") || lower.contains("unauthorized") {
+                throw RemoteError.failed(authErr)
+            }
         }
 
         let rawInprog = map["inprog"] as? [[String: Any]] ?? []

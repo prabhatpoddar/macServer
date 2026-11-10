@@ -231,6 +231,26 @@ struct MongoView: View {
         "\(app.username)@\(app.host):\(app.port)"
     }
 
+    private var isAuthError: Bool {
+        guard let err = error else { return false }
+        let lower = err.lowercased()
+        return lower.contains("requires authentication") ||
+               lower.contains("authentication failed") ||
+               lower.contains("not authorized") ||
+               lower.contains("unauthorized")
+    }
+
+    private func friendlyErrorMessage(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("requires authentication") {
+            return "Authentication Required: Access control is enabled on this MongoDB instance. Please enter your database username and password above and click Connect."
+        }
+        if lower.contains("authentication failed") {
+            return "Authentication Failed: Check that the username, password, and authentication database ('\(authDB)') are correct."
+        }
+        return raw
+    }
+
     private var canRunBrowse: Bool {
         selectedCol != nil && !selectedID.isEmpty && !loadingDocs
     }
@@ -256,7 +276,33 @@ struct MongoView: View {
                     )
                 )
                 VStack(alignment: .leading, spacing: 10) {
-                    if let error { ErrorBanner(text: error) { Task { await reloadAll() } } }
+                    if isAuthError && username.isEmpty {
+                        HStack(spacing: 12) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(STT.amber)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Authentication Required")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(STT.amber)
+                                Text("Access control is enabled on this MongoDB instance. Please enter your database username and password below, then click Connect.")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc300)
+                            }
+                            Spacer()
+                            STTButton(title: "Connect", symbol: "bolt.fill", kind: .primary, enabled: !selectedID.isEmpty, loading: loadingDBs) {
+                                Task { await connect() }
+                            }
+                        }
+                        .padding(10)
+                        .background(Color(red: 45 / 255, green: 30 / 255, blue: 10 / 255))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.4), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    } else if let error {
+                        ErrorBanner(text: friendlyErrorMessage(error)) {
+                            Task { await connect() }
+                        }
+                    }
                     toolbar
                     tabs
                 }
@@ -286,6 +332,18 @@ struct MongoView: View {
                             databases: databases,
                             users: mongoUsers,
                             loading: loadingUsers,
+                            isAuthError: isAuthError,
+                            username: $username,
+                            password: $password,
+                            authDB: $authDB,
+                            onAuthenticate: {
+                                Task {
+                                    await connect()
+                                    if !isAuthError {
+                                        await reloadUsers()
+                                    }
+                                }
+                            },
                             onRefresh: { Task { await reloadUsers() } },
                             onAddUser: { showAddUserSheet = true },
                             onEditUser: { u in editingUser = u },
@@ -369,9 +427,35 @@ struct MongoView: View {
                 Task { await connect() }
             }
 
-            field("User", text: $username, width: 120)
-            secureField("Password", text: $password, width: 140)
-            field("Auth DB", text: $authDB, width: 90)
+            if !selectedID.isEmpty {
+                if !databases.isEmpty {
+                    HStack(spacing: 4) {
+                        Circle().fill(STT.emerald).frame(width: 6, height: 6)
+                        Text("Connected")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.emerald)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(STT.emerald.opacity(0.12))
+                    .clipShape(Capsule())
+                } else if isAuthError {
+                    HStack(spacing: 4) {
+                        Circle().fill(STT.amber).frame(width: 6, height: 6)
+                        Text("Auth Required")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.amber)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(STT.amber.opacity(0.12))
+                    .clipShape(Capsule())
+                }
+            }
+
+            field("User", text: $username, width: 120, placeholder: "Username", isHighlighted: isAuthError && username.isEmpty)
+            secureField("Password", text: $password, width: 140, placeholder: "Password", isHighlighted: isAuthError && password.isEmpty)
+            field("Auth DB", text: $authDB, width: 90, placeholder: "admin")
 
             STTButton(title: "Connect", symbol: "bolt.fill", kind: .primary, enabled: !selectedID.isEmpty, loading: loadingDBs) {
                 Task { await connect() }
@@ -429,9 +513,9 @@ struct MongoView: View {
             }
             .padding(12)
             if visibleDatabases.isEmpty && !loadingDBs {
-                Text(selectedID.isEmpty ? "Select a running MongoDB container" : "No databases")
+                Text(isAuthError ? "Authentication required" : (selectedID.isEmpty ? "Select a running MongoDB container" : "No databases"))
                     .font(STT.monoSm)
-                    .foregroundStyle(STT.zinc600)
+                    .foregroundStyle(isAuthError ? STT.amber : STT.zinc600)
                     .padding(12)
             }
             ScrollView {
@@ -529,7 +613,41 @@ struct MongoView: View {
     private var collectionWorkbench: some View {
         STTCard(padding: 0) {
             VStack(spacing: 0) {
-                if selectedCol == nil {
+                if isAuthError && databases.isEmpty {
+                    VStack(spacing: 16) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 40))
+                            .foregroundStyle(STT.amber)
+                        VStack(spacing: 6) {
+                            Text("MongoDB Authentication Required")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(STT.zinc100)
+                            Text("This MongoDB instance has access control enabled (`--auth`). Provide your database credentials to explore databases and collections.")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc400)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 420)
+                        }
+                        VStack(spacing: 10) {
+                            HStack(spacing: 10) {
+                                field("User", text: $username, width: 140, placeholder: "Username", isHighlighted: username.isEmpty)
+                                secureField("Password", text: $password, width: 140, placeholder: "Password", isHighlighted: password.isEmpty)
+                            }
+                            HStack(spacing: 10) {
+                                field("Auth DB", text: $authDB, width: 90, placeholder: "admin")
+                                STTButton(title: "Connect & Authenticate", symbol: "bolt.fill", kind: .primary, loading: loadingDBs) {
+                                    Task { await connect() }
+                                }
+                            }
+                        }
+                        .padding(16)
+                        .background(STT.zinc900)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.zinc800, lineWidth: 1))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(32)
+                } else if selectedCol == nil {
                     VStack(spacing: 12) {
                         Image(systemName: "square.stack.3d.up")
                             .font(.system(size: 36))
@@ -1866,6 +1984,16 @@ struct MongoView: View {
                         .tracking(0.6)
                         .foregroundStyle(STT.zinc400)
                     Spacer()
+
+                    Picker("Target DB", selection: $selectedBackupTargetDB) {
+                        Text("All Databases").tag("")
+                        ForEach(visibleDatabases) { db in
+                            Text(db.name).tag(db.name)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 160)
+
                     if let backupStatusMessage {
                         let isErr = backupStatusMessage.localizedCaseInsensitiveContains("error") || backupStatusMessage.localizedCaseInsensitiveContains("failed")
                         HStack(spacing: 4) {
@@ -1917,14 +2045,20 @@ struct MongoView: View {
     }
 
     private func backupRow(_ item: MongoBackupItem) -> some View {
-        HStack(spacing: 12) {
+        let isEmptyArchive = item.sizeBytes <= 100
+        return HStack(spacing: 12) {
             Image(systemName: "doc.zipper")
                 .font(.system(size: 16))
-                .foregroundStyle(STT.cyan)
+                .foregroundStyle(isEmptyArchive ? STT.amber : STT.cyan)
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.name)
-                    .font(STT.monoSm)
-                    .foregroundStyle(STT.zinc100)
+                HStack(spacing: 8) {
+                    Text(item.name)
+                        .font(STT.monoSm)
+                        .foregroundStyle(STT.zinc100)
+                    if isEmptyArchive {
+                        Badge(text: "Empty Archive", kind: .warning)
+                    }
+                }
                 HStack(spacing: 8) {
                     Text(item.databaseName)
                         .font(STT.monoXs)
@@ -1933,7 +2067,7 @@ struct MongoView: View {
                         .foregroundStyle(STT.zinc600)
                     Text(formatBytes(item.sizeBytes))
                         .font(STT.monoXs)
-                        .foregroundStyle(STT.zinc400)
+                        .foregroundStyle(isEmptyArchive ? STT.amber : STT.zinc400)
                     Text("·")
                         .foregroundStyle(STT.zinc600)
                     Text(item.createdAt)
@@ -1942,9 +2076,10 @@ struct MongoView: View {
                 }
             }
             Spacer()
-            STTButton(title: "Restore", symbol: "arrow.clockwise.circle", kind: .outline, enabled: !selectedID.isEmpty, loading: restoringBackup) {
+            STTButton(title: "Restore", symbol: "arrow.clockwise.circle", kind: .outline, enabled: !selectedID.isEmpty && !isEmptyArchive, loading: restoringBackup) {
                 Task { await runRestoreBackup(item) }
             }
+            .help(isEmptyArchive ? "Cannot restore: this backup archive is empty (failed dump)" : "Restore this backup")
             STTButton(title: "Delete", symbol: "trash", kind: .ghost) {
                 Task { await runDeleteBackup(item) }
             }
@@ -1984,7 +2119,32 @@ struct MongoView: View {
                 .padding(12)
                 .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
 
-                ScrollView {
+                if isAuthError && databases.isEmpty {
+                    VStack(spacing: 16) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(STT.amber)
+                        VStack(spacing: 6) {
+                            Text("Authentication Required for Diagnostics")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(STT.zinc100)
+                            Text("Accessing MongoDB serverStatus, operations profiler, and slow query diagnostics requires administrative privileges. Enter your credentials in the toolbar above and click Connect.")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc400)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 440)
+                        }
+                        STTButton(title: "Connect & Refresh", symbol: "bolt.fill", kind: .primary, loading: loadingPerf) {
+                            Task {
+                                await connect()
+                                await loadPerformanceStats()
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(32)
+                } else {
+                    ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         // Stat Cards Grid
                         HStack(spacing: 12) {
@@ -2175,6 +2335,7 @@ struct MongoView: View {
                     }
                     .padding(16)
                 }
+                }
             }
         }
         .task { await loadPerformanceStats() }
@@ -2264,7 +2425,8 @@ struct MongoView: View {
         creatingBackup = true
         backupStatusMessage = "Creating backup..."
         do {
-            let path = try await app.session.backupMongoDatabase(containerID: selectedID, dbName: selectedDB ?? "", username: username, password: password, authDB: authDB)
+            let targetDB = selectedBackupTargetDB.isEmpty ? (selectedDB ?? "") : selectedBackupTargetDB
+            let path = try await app.session.backupMongoDatabase(containerID: selectedID, dbName: targetDB, username: username, password: password, authDB: authDB)
             backupStatusMessage = "Backup saved to \(path)"
             await loadBackups()
         } catch {
@@ -2301,6 +2463,7 @@ struct MongoView: View {
         loadingPerf = true
         do {
             perfStats = try await app.session.fetchMongoPerformanceStats(containerID: selectedID, dbName: perfTargetDB, username: username, password: password, authDB: authDB)
+            error = nil
         } catch {
             self.error = "Performance stats error: \(error.localizedDescription)"
         }
@@ -2740,29 +2903,31 @@ struct MongoView: View {
         .help(help)
     }
 
-    private func field(_ label: String, text: Binding<String>, width: CGFloat) -> some View {
+    private func field(_ label: String, text: Binding<String>, width: CGFloat, placeholder: String = "", isHighlighted: Bool = false) -> some View {
         HStack(spacing: 6) {
-            Text(label).font(STT.monoXs).foregroundStyle(STT.zinc500)
-            TextField("", text: text)
+            Text(label).font(STT.monoXs).foregroundStyle(isHighlighted ? STT.amber : STT.zinc500)
+            TextField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(STT.monoSm)
                 .padding(.horizontal, 8)
                 .frame(width: width, height: 28)
                 .background(STT.zinc900)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(isHighlighted ? STT.amber.opacity(0.85) : STT.zinc800, lineWidth: 1))
+                .onSubmit { Task { await connect() } }
         }
     }
 
-    private func secureField(_ label: String, text: Binding<String>, width: CGFloat) -> some View {
+    private func secureField(_ label: String, text: Binding<String>, width: CGFloat, placeholder: String = "", isHighlighted: Bool = false) -> some View {
         HStack(spacing: 6) {
-            Text(label).font(STT.monoXs).foregroundStyle(STT.zinc500)
-            SecureField("", text: text)
+            Text(label).font(STT.monoXs).foregroundStyle(isHighlighted ? STT.amber : STT.zinc500)
+            SecureField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(STT.monoSm)
                 .padding(.horizontal, 8)
                 .frame(width: width, height: 28)
                 .background(STT.zinc900)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(isHighlighted ? STT.amber.opacity(0.85) : STT.zinc800, lineWidth: 1))
+                .onSubmit { Task { await connect() } }
         }
     }
 
@@ -2929,9 +3094,19 @@ struct MongoView: View {
 
     private func applyInstanceDefaults(keepCreds: Bool = false) {
         guard let inst = selected else { return }
-        if !keepCreds || username.isEmpty {
+        let srvKey = app.currentServerKey
+        if let saved = MongoCredentialStore.get(serverId: srvKey, instanceId: inst.id) {
+            username = saved.username
+            password = saved.password
+            authDB = saved.authDB.isEmpty ? (inst.authDB.isEmpty ? "admin" : inst.authDB) : saved.authDB
+        } else if !inst.username.isEmpty {
             username = inst.username
             password = inst.password
+            authDB = inst.authDB.isEmpty ? "admin" : inst.authDB
+            MongoCredentialStore.save(username: username, password: password, authDB: authDB, serverId: srvKey, instanceId: inst.id)
+        } else if !keepCreds {
+            username = ""
+            password = ""
             authDB = inst.authDB.isEmpty ? "admin" : inst.authDB
         }
     }
@@ -2953,11 +3128,25 @@ struct MongoView: View {
                 authDB: authDB
             )
             error = nil
+            if !username.isEmpty || !password.isEmpty {
+                MongoCredentialStore.save(
+                    username: username,
+                    password: password,
+                    authDB: authDB,
+                    serverId: app.currentServerKey,
+                    instanceId: selectedID
+                )
+            }
             app.log("Mongo connected \(selected?.name ?? selectedID)")
             if let first = visibleDatabases.first {
                 await openDB(first.name)
             } else {
                 shellDB = authDB.isEmpty ? "admin" : authDB
+            }
+            if pane == .users {
+                await reloadUsers()
+            } else if pane == .performance {
+                await loadPerformanceStats()
             }
         } catch {
             databases = []
@@ -3642,8 +3831,12 @@ struct MongoView: View {
                 password: password,
                 authDB: authDB
             )
+            error = nil
         } catch {
-            app.showToast("Failed to fetch users: \(error.localizedDescription)", isError: true)
+            self.error = error.localizedDescription
+            if !username.isEmpty {
+                app.showToast("Failed to fetch users: \(error.localizedDescription)", isError: true)
+            }
         }
     }
 

@@ -34,6 +34,11 @@ struct MongoUsersPane: View {
     let databases: [MongoDatabase]
     let users: [MongoUser]
     let loading: Bool
+    var isAuthError: Bool = false
+    @Binding var username: String
+    @Binding var password: String
+    @Binding var authDB: String
+    var onAuthenticate: (() -> Void)? = nil
 
     var onRefresh: () -> Void
     var onAddUser: () -> Void
@@ -70,129 +75,133 @@ struct MongoUsersPane: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            // Header bar
-            HStack(spacing: 12) {
-                HStack(spacing: 8) {
-                    Image(systemName: "person.2.badge.key.fill")
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(app.accent)
-                    Text("Database Users & Authentication")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(STT.zinc100)
+        if isAuthError && users.isEmpty {
+            authRequiredView
+        } else {
+            VStack(spacing: 12) {
+                // Header bar
+                HStack(spacing: 12) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "person.2.badge.key.fill")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(app.accent)
+                        Text("Database Users & Authentication")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(STT.zinc100)
 
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(activeUsersCount > 0 ? STT.emerald : STT.zinc500)
-                            .frame(width: 6, height: 6)
-                        Text("\(activeUsersCount) ACTIVE")
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(activeUsersCount > 0 ? STT.emerald : STT.zinc500)
+                                .frame(width: 6, height: 6)
+                            Text("\(activeUsersCount) ACTIVE")
+                                .font(STT.monoXs)
+                                .fontWeight(.bold)
+                                .foregroundStyle(activeUsersCount > 0 ? STT.emerald : STT.zinc400)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((activeUsersCount > 0 ? STT.emerald : STT.zinc700).opacity(0.14))
+                        .clipShape(Capsule())
+
+                        Text("\(users.count) TOTAL")
                             .font(STT.monoXs)
-                            .fontWeight(.bold)
-                            .foregroundStyle(activeUsersCount > 0 ? STT.emerald : STT.zinc400)
+                            .foregroundStyle(STT.zinc500)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background((activeUsersCount > 0 ? STT.emerald : STT.zinc700).opacity(0.14))
-                    .clipShape(Capsule())
 
-                    Text("\(users.count) TOTAL")
-                        .font(STT.monoXs)
-                        .foregroundStyle(STT.zinc500)
-                }
+                    Spacer()
 
-                Spacer()
-
-                // Actions
-                HStack(spacing: 8) {
-                    STTButton(title: "Audit & Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loading) {
-                        onRefresh()
-                    }
-                    STTButton(title: "+ Create DB User", symbol: "person.badge.plus", kind: .primary) {
-                        onAddUser()
-                    }
-                }
-            }
-            .padding(12)
-            .background(STT.card)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
-
-            // Filter Bar
-            HStack(spacing: 12) {
-                // Search
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundStyle(STT.zinc500)
-                    TextField("Search users by username, database, or role…", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .foregroundStyle(STT.zinc100)
-                    if !searchText.isEmpty {
-                        Button { searchText = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(STT.zinc500)
+                    // Actions
+                    HStack(spacing: 8) {
+                        STTButton(title: "Audit & Refresh", symbol: "arrow.clockwise", kind: .ghost, loading: loading) {
+                            onRefresh()
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(STT.zinc900)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.border, lineWidth: 1))
-                .frame(maxWidth: 320)
-
-                // Filter by Database
-                HStack(spacing: 6) {
-                    Text("Database:")
-                        .font(STT.monoXs)
-                        .foregroundStyle(STT.zinc500)
-                    Picker("", selection: $filterDB) {
-                        Text("All Databases").tag("ALL")
-                        ForEach(databases) { db in
-                            Text(db.name).tag(db.name)
+                        STTButton(title: "+ Create DB User", symbol: "person.badge.plus", kind: .primary) {
+                            onAddUser()
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 140)
                 }
+                .padding(12)
+                .background(STT.card)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
 
-                Toggle("Show System Users", isOn: $showSystemUsers)
-                    .font(STT.monoXs)
-                    .foregroundStyle(STT.zinc400)
-                    .toggleStyle(.checkbox)
+                // Filter Bar
+                HStack(spacing: 12) {
+                    // Search
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11))
+                            .foregroundStyle(STT.zinc500)
+                        TextField("Search users by username, database, or role…", text: $searchText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12))
+                            .foregroundStyle(STT.zinc100)
+                        if !searchText.isEmpty {
+                            Button { searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(STT.zinc500)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .background(STT.zinc900)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.border, lineWidth: 1))
+                    .frame(maxWidth: 320)
 
-                Spacer()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(STT.sidebar)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+                    // Filter by Database
+                    HStack(spacing: 6) {
+                        Text("Database:")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc500)
+                        Picker("", selection: $filterDB) {
+                            Text("All Databases").tag("ALL")
+                            ForEach(databases) { db in
+                                Text(db.name).tag(db.name)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 140)
+                    }
 
-            // Users List
-            if loading && users.isEmpty {
-                VStack(spacing: 12) {
-                    ProgressView().controlSize(.regular)
-                    Text("Querying MongoDB users and active sessions…")
+                    Toggle("Show System Users", isOn: $showSystemUsers)
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc400)
+                        .toggleStyle(.checkbox)
+
+                    Spacer()
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(40)
-            } else if filteredUsers.isEmpty {
-                emptyUsersState
-            } else {
-                ScrollView {
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(STT.sidebar)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+
+                // Users List
+                if loading && users.isEmpty {
                     VStack(spacing: 12) {
-                        ForEach(filteredUsers) { user in
-                            userCard(user)
-                        }
+                        ProgressView().controlSize(.regular)
+                        Text("Querying MongoDB users and active sessions…")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc400)
                     }
-                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(40)
+                } else if filteredUsers.isEmpty {
+                    emptyUsersState
+                } else {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            ForEach(filteredUsers) { user in
+                                userCard(user)
+                            }
+                        }
+                        .padding(.bottom, 20)
+                    }
                 }
             }
         }
@@ -457,6 +466,109 @@ struct MongoUsersPane: View {
         .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.border, lineWidth: 0.5))
     }
 
+    private var authRequiredView: some View {
+        VStack(spacing: 20) {
+            Spacer()
+
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .fill(STT.amber.opacity(0.12))
+                        .frame(width: 60, height: 60)
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(STT.amber)
+                }
+
+                VStack(spacing: 6) {
+                    Text("Authentication Required to View Users")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(STT.zinc100)
+                    Text("Accessing MongoDB user accounts requires administrative privileges (such as 'root' or 'userAdminAnyDatabase'). Enter your admin credentials below to authenticate and manage users.")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc400)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                }
+
+                VStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Admin User")
+                                .font(STT.monoXs)
+                                .foregroundStyle(username.isEmpty ? STT.amber : STT.zinc400)
+                            TextField("e.g. root or admin", text: $username)
+                                .textFieldStyle(.plain)
+                                .font(STT.monoSm)
+                                .padding(.horizontal, 8)
+                                .frame(width: 150, height: 30)
+                                .background(STT.zinc900)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(username.isEmpty ? STT.amber.opacity(0.7) : STT.zinc800, lineWidth: 1))
+                                .onSubmit { onAuthenticate?() }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Password")
+                                .font(STT.monoXs)
+                                .foregroundStyle(password.isEmpty ? STT.amber : STT.zinc400)
+                            SecureField("Admin password", text: $password)
+                                .textFieldStyle(.plain)
+                                .font(STT.monoSm)
+                                .padding(.horizontal, 8)
+                                .frame(width: 150, height: 30)
+                                .background(STT.zinc900)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(password.isEmpty ? STT.amber.opacity(0.7) : STT.zinc800, lineWidth: 1))
+                                .onSubmit { onAuthenticate?() }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Auth DB")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc400)
+                            TextField("admin", text: $authDB)
+                                .textFieldStyle(.plain)
+                                .font(STT.monoSm)
+                                .padding(.horizontal, 8)
+                                .frame(width: 80, height: 30)
+                                .background(STT.zinc900)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.zinc800, lineWidth: 1))
+                                .onSubmit { onAuthenticate?() }
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        STTButton(title: "Authenticate & View Users", symbol: "bolt.fill", kind: .primary, loading: loading) {
+                            onAuthenticate?()
+                        }
+                        STTButton(title: "Retry Audit", symbol: "arrow.clockwise", kind: .outline, loading: loading) {
+                            onRefresh()
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(18)
+                .background(STT.zinc900.opacity(0.6))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.border, lineWidth: 1))
+
+                Text("Credentials are remembered for this container.")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc600)
+            }
+            .padding(28)
+            .frame(maxWidth: 520)
+            .background(STT.card)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(STT.amber.opacity(0.35), lineWidth: 1))
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var emptyUsersState: some View {
         VStack(spacing: 14) {
             Image(systemName: "person.2.slash")
@@ -483,7 +595,7 @@ struct MongoUsersPane: View {
         .frame(maxWidth: .infinity)
         .background(STT.card)
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.border, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(STT.border, lineWidth: 0.5))
     }
 }
 

@@ -374,6 +374,39 @@ enum ValkeyPasswordStore {
     }
 }
 
+// MARK: - MongoDB Credential Store
+
+struct MongoSavedCredentials: Codable {
+    var username: String
+    var password: String
+    var authDB: String
+}
+
+enum MongoCredentialStore {
+    private static func storeKey(serverId: String, instanceId: String) -> String {
+        "mongo_creds_\(serverId)_\(instanceId)"
+    }
+
+    static func get(serverId: String, instanceId: String) -> MongoSavedCredentials? {
+        guard let data = UserDefaults.standard.data(forKey: storeKey(serverId: serverId, instanceId: instanceId)),
+              let creds = try? JSONDecoder().decode(MongoSavedCredentials.self, from: data) else {
+            return nil
+        }
+        return creds
+    }
+
+    static func save(username: String, password: String, authDB: String, serverId: String, instanceId: String) {
+        let creds = MongoSavedCredentials(username: username, password: password, authDB: authDB.isEmpty ? "admin" : authDB)
+        if let data = try? JSONEncoder().encode(creds) {
+            UserDefaults.standard.set(data, forKey: storeKey(serverId: serverId, instanceId: instanceId))
+        }
+    }
+
+    static func remove(serverId: String, instanceId: String) {
+        UserDefaults.standard.removeObject(forKey: storeKey(serverId: serverId, instanceId: instanceId))
+    }
+}
+
 struct ValkeyDBInfo: Identifiable, Hashable {
     var id: Int { index }
     var index: Int
