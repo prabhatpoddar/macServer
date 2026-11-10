@@ -37,7 +37,45 @@ struct ValkeyView: View {
 
     private var isPasswordSaved: Bool {
         guard let sel = selectedInstance else { return false }
-        return ValkeyPasswordStore.get(serverId: app.currentServerKey, instanceId: sel.id) != nil
+        if let saved = ValkeyPasswordStore.get(serverId: app.currentServerKey, instanceId: sel.id), !saved.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private var serverKey: String {
+        "\(app.username)@\(app.host):\(app.port)"
+    }
+
+    private var isAuthError: Bool {
+        guard let err = error else { return false }
+        let lower = err.lowercased()
+        return lower.contains("authentication required") ||
+               lower.contains("requires authentication") ||
+               lower.contains("noauth") ||
+               lower.contains("invalid password") ||
+               lower.contains("wrongpass") ||
+               lower.contains("authentication failed") ||
+               lower.contains("not authorized") ||
+               lower.contains("unauthorized")
+    }
+
+    private func friendlyErrorMessage(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("rejected the provided password") {
+            return "Authentication Failed: Valkey/Redis rejected the provided password. Please check your password in the toolbar."
+        }
+        if lower.contains("invalid password") || lower.contains("wrongpass") || lower.contains("authentication failed") {
+            return "Authentication Failed: Invalid password for Valkey/Redis instance. Please check your password in the toolbar."
+        }
+        if lower.contains("authentication required") || lower.contains("requires authentication") || lower.contains("noauth") {
+            if password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Authentication Required: Access control is enabled on this Valkey/Redis instance. Please enter password in toolbar."
+            } else {
+                return "Authentication Failed: Valkey/Redis rejected the provided password. Please check your password in the toolbar."
+            }
+        }
+        return raw
     }
 
     // Editing State
@@ -100,8 +138,32 @@ struct ValkeyView: View {
             VStack(spacing: 0) {
                 header
                 VStack(alignment: .leading, spacing: 10) {
-                    if let error {
-                        ErrorBanner(text: error) { Task { await reloadAll() } }
+                    if isAuthError && password.isEmpty {
+                        HStack(spacing: 12) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(STT.amber)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Authentication Required")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(STT.amber)
+                                Text("Authentication required. Please enter password in toolbar.")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc300)
+                            }
+                            Spacer()
+                            STTButton(title: "Connect", symbol: "bolt.fill", kind: .primary, enabled: !selectedID.isEmpty, loading: isConnecting) {
+                                Task { await connect() }
+                            }
+                        }
+                        .padding(10)
+                        .background(Color(red: 45 / 255, green: 30 / 255, blue: 10 / 255))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.4), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    } else if let error {
+                        ErrorBanner(text: friendlyErrorMessage(error)) {
+                            Task { await connect() }
+                        }
                     }
                     toolbar
                     tabs
@@ -166,6 +228,11 @@ struct ValkeyView: View {
                                     .font(STT.monoXs)
                                     .foregroundStyle(STT.zinc400)
                             }
+                        } else if isAuthError {
+                            Circle().fill(STT.amber).frame(width: 7, height: 7)
+                            Text("Auth Required")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.amber)
                         } else {
                             Circle().fill(STT.zinc500).frame(width: 7, height: 7)
                             Text("Disconnected")
@@ -179,7 +246,7 @@ struct ValkeyView: View {
                     .clipShape(Capsule())
                     .overlay(
                         Capsule()
-                            .stroke(isConnected ? STT.emerald.opacity(0.35) : (isConnecting ? STT.amber.opacity(0.35) : STT.border), lineWidth: 1)
+                            .stroke(isConnected ? STT.emerald.opacity(0.35) : ((isConnecting || isAuthError) ? STT.amber.opacity(0.35) : STT.border), lineWidth: 1)
                     )
 
                     STTButton(title: "SSH Tunnel", symbol: "arrow.triangle.swap", kind: .outline) {
@@ -216,9 +283,35 @@ struct ValkeyView: View {
                 Task { await connect() }
             }
 
+            if !selectedID.isEmpty {
+                if isConnected {
+                    HStack(spacing: 4) {
+                        Circle().fill(STT.emerald).frame(width: 6, height: 6)
+                        Text("Connected")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.emerald)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(STT.emerald.opacity(0.12))
+                    .clipShape(Capsule())
+                } else if isAuthError {
+                    HStack(spacing: 4) {
+                        Circle().fill(STT.amber).frame(width: 6, height: 6)
+                        Text("Auth Required")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.amber)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(STT.amber.opacity(0.12))
+                    .clipShape(Capsule())
+                }
+            }
+
             HStack(spacing: 5) {
-                secureField("Password", text: $password, width: 140)
-                if isPasswordSaved {
+                secureField("Password", text: $password, width: 140, placeholder: "Password", isHighlighted: isAuthError)
+                if isPasswordSaved && !password.isEmpty {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.system(size: 13))
                         .foregroundStyle(STT.emerald)
@@ -255,7 +348,7 @@ struct ValkeyView: View {
 
             Spacer()
 
-            STTButton(title: "+ Add Key", symbol: "plus", kind: .primary, enabled: !selectedID.isEmpty) {
+            STTButton(title: "+ Add Key", symbol: "plus", kind: .primary, enabled: !selectedID.isEmpty && isConnected) {
                 newKeyName = ""
                 newKeyType = "string"
                 newKeyValue = ""
@@ -263,7 +356,7 @@ struct ValkeyView: View {
                 showAddKeyModal = true
             }
 
-            STTButton(title: "Flush DB", symbol: "trash", kind: .destructive, enabled: !selectedID.isEmpty) {
+            STTButton(title: "Flush DB", symbol: "trash", kind: .destructive, enabled: !selectedID.isEmpty && isConnected) {
                 showFlushAlert = true
             }
         }
@@ -372,17 +465,26 @@ struct ValkeyView: View {
                 } else if filteredKeys.isEmpty {
                     Spacer()
                     VStack(spacing: 8) {
-                        Image(systemName: isConnected ? "tray" : "exclamationmark.triangle")
+                        Image(systemName: isAuthError ? "lock.shield.fill" : (isConnected ? "tray" : "exclamationmark.triangle"))
                             .font(.system(size: 26))
-                            .foregroundStyle(isConnected ? STT.zinc700 : STT.amber)
+                            .foregroundStyle(isAuthError ? STT.amber : (isConnected ? STT.zinc700 : STT.amber))
                         Text(
-                            !isConnected ? "Not connected to Valkey/Redis" :
-                            (keys.isEmpty ? "No keys in db\(selectedDB)" : "No matching keys")
+                            isAuthError ? "Authentication required" :
+                            (!isConnected ? "Not connected to Valkey/Redis" :
+                            (keys.isEmpty ? "No keys in db\(selectedDB)" : "No matching keys"))
                         )
                         .font(STT.monoSm)
-                        .foregroundStyle(STT.zinc400)
+                        .foregroundStyle(isAuthError ? STT.amber : STT.zinc400)
 
-                        if !isConnected {
+                        if isAuthError {
+                            Text("Please enter password in toolbar.")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc500)
+                            STTButton(title: "Connect", symbol: "bolt.fill", kind: .primary, loading: isConnecting) {
+                                Task { await connect() }
+                            }
+                            .padding(.top, 4)
+                        } else if !isConnected {
                             STTButton(title: "Connect Now", symbol: "bolt.fill", kind: .primary, loading: isConnecting) {
                                 Task { await connect() }
                             }
@@ -485,7 +587,9 @@ struct ValkeyView: View {
 
     private var keyWorkbench: some View {
         STTCard(padding: 0) {
-            if loadingDetail {
+            if isAuthError && !isConnected {
+                authRequiredWorkbench
+            } else if loadingDetail {
                 VStack(spacing: 8) {
                     Spacer()
                     ProgressView().controlSize(.small)
@@ -502,6 +606,46 @@ struct ValkeyView: View {
                 emptyWorkbench
             }
         }
+    }
+
+    private var authRequiredWorkbench: some View {
+        VStack(spacing: 16) {
+            Spacer()
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(STT.amber)
+            VStack(spacing: 6) {
+                Text("Valkey / Redis Authentication Required")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(STT.zinc100)
+                Text("This Valkey / Redis instance has access control enabled (`requirepass`). Please enter password in toolbar.")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc400)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
+
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    secureField("Password", text: $password, width: 180, placeholder: "Enter password", isHighlighted: password.isEmpty)
+                    STTButton(title: "Connect & Authenticate", symbol: "bolt.fill", kind: .primary, enabled: !selectedID.isEmpty, loading: isConnecting) {
+                        Task { await connect() }
+                    }
+                }
+            }
+            .padding(16)
+            .background(STT.zinc900)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.border, lineWidth: 1))
+
+            Text("Password will be saved securely for this server so you won't need to re-enter it.")
+                .font(STT.monoXs)
+                .foregroundStyle(STT.zinc600)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(32)
     }
 
     private var emptyWorkbench: some View {
@@ -1057,7 +1201,30 @@ struct ValkeyView: View {
     private var telemetryPane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let info = serverInfo {
+                if isAuthError && !isConnected {
+                    VStack(spacing: 16) {
+                        Spacer().frame(height: 40)
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 36))
+                            .foregroundStyle(STT.amber)
+                        VStack(spacing: 6) {
+                            Text("Authentication Required for Telemetry")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(STT.zinc100)
+                            Text("Accessing Valkey / Redis server INFO and telemetry requires authentication. Please enter password in toolbar.")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc400)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 440)
+                        }
+                        STTButton(title: "Connect & Refresh", symbol: "bolt.fill", kind: .primary, loading: isConnecting) {
+                            Task { await connect() }
+                        }
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(32)
+                } else if let info = serverInfo {
                     // Metric cards
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 180))], spacing: 10) {
                         telemetryCard(title: "Engine & Version", value: info.version.isEmpty ? "Valkey / Redis" : info.version, icon: "bolt.fill", tint: STT.red)
@@ -1397,15 +1564,16 @@ struct ValkeyView: View {
         }
     }
 
-    private func applyInstanceDefaults() {
+    private func applyInstanceDefaults(keepCreds: Bool = false) {
         guard let sel = selectedInstance else { return }
         let srvKey = app.currentServerKey
         if let saved = ValkeyPasswordStore.get(serverId: srvKey, instanceId: sel.id), !saved.isEmpty {
-            password = saved
+            password = parseRedisPassword(from: saved)
         } else if !sel.password.isEmpty {
-            password = sel.password
-            ValkeyPasswordStore.save(password: sel.password, serverId: srvKey, instanceId: sel.id)
-        } else {
+            let clean = parseRedisPassword(from: sel.password)
+            password = clean
+            ValkeyPasswordStore.save(password: clean, serverId: srvKey, instanceId: sel.id)
+        } else if !keepCreds {
             password = ""
         }
     }
@@ -1416,8 +1584,12 @@ struct ValkeyView: View {
 
     private func connect() async {
         guard let inst = selectedInstance else { return }
+        let cleanPass = parseRedisPassword(from: password)
+        if cleanPass != password {
+            password = cleanPass
+        }
         var currentInst = inst
-        currentInst.password = password
+        currentInst.password = cleanPass
         let targetInst = currentInst
         error = nil
         isConnecting = true
@@ -1430,10 +1602,11 @@ struct ValkeyView: View {
             databases = try await dbTask
             serverInfo = try await infoTask
             isConnected = true
+            error = nil
 
             // Save password in persistent store so the user is never asked again
-            if !password.isEmpty {
-                ValkeyPasswordStore.save(password: password, serverId: app.currentServerKey, instanceId: inst.id)
+            if !cleanPass.isEmpty {
+                ValkeyPasswordStore.save(password: cleanPass, serverId: app.currentServerKey, instanceId: inst.id)
             }
 
             // Auto-select first database that contains keys if currently selected DB has 0 keys
@@ -1446,6 +1619,10 @@ struct ValkeyView: View {
             await loadKeysForDB(resetCursor: true)
         } catch {
             isConnected = false
+            databases = []
+            keys = []
+            keyDetail = nil
+            serverInfo = nil
             self.error = error.localizedDescription
         }
     }
@@ -1453,7 +1630,7 @@ struct ValkeyView: View {
     private func loadKeysForDB(resetCursor: Bool = false) async {
         guard let inst = selectedInstance else { return }
         var currentInst = inst
-        currentInst.password = password
+        currentInst.password = parseRedisPassword(from: password)
         loadingKeys = true
         defer { loadingKeys = false }
 
@@ -1483,7 +1660,7 @@ struct ValkeyView: View {
             error = nil
         } catch {
             self.error = error.localizedDescription
-            if error.localizedDescription.contains("Authentication") || error.localizedDescription.contains("password") {
+            if error.localizedDescription.contains("Authentication") || error.localizedDescription.contains("password") || error.localizedDescription.contains("NOAUTH") {
                 isConnected = false
             }
         }
@@ -1739,29 +1916,58 @@ struct ValkeyView: View {
         cliBusy = true
         defer { cliBusy = false }
 
+        // Support direct AUTH <pass> command in CLI
+        let parts = cmd.split(separator: " ", maxSplits: 1)
+        if parts.first?.uppercased() == "AUTH", parts.count > 1 {
+            let authPass = parseRedisPassword(from: String(parts[1]))
+            self.password = authPass
+            currentInst.password = authPass
+            ValkeyPasswordStore.save(password: authPass, serverId: app.currentServerKey, instanceId: inst.id)
+            Task { await connect() }
+        }
+
         cliOutput += "\ndb\(selectedDB)> \(cmd)\n"
         cliInput = ""
 
         do {
             let res = try await app.session.valkeyRawCLI(instance: currentInst, db: selectedDB, command: cmd)
             cliOutput += res.isEmpty ? "(empty output)\n" : "\(res)\n"
+            if isAuthError {
+                error = nil
+                isConnected = true
+            }
         } catch {
-            cliOutput += "(error) \(error.localizedDescription)\n"
+            let msg = error.localizedDescription
+            cliOutput += "(error) \(msg)\n"
+            if msg.contains("Authentication") || msg.contains("password") || msg.contains("NOAUTH") {
+                self.error = msg
+                isConnected = false
+            }
         }
     }
 
     // MARK: - Helpers
 
-    private func secureField(_ label: String, text: Binding<String>, width: CGFloat) -> some View {
+    private func secureField(
+        _ label: String,
+        text: Binding<String>,
+        width: CGFloat,
+        placeholder: String = "Password",
+        isHighlighted: Bool = false
+    ) -> some View {
         HStack(spacing: 6) {
-            Text(label).font(STT.monoXs).foregroundStyle(STT.zinc500)
-            SecureField("", text: text)
+            Text(label).font(STT.monoXs).foregroundStyle(isHighlighted ? STT.amber : STT.zinc500)
+            SecureField(placeholder, text: text)
                 .textFieldStyle(.plain)
                 .font(STT.monoSm)
                 .padding(.horizontal, 8)
                 .frame(width: width, height: 28)
                 .background(STT.zinc900)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(isHighlighted ? STT.amber.opacity(0.85) : STT.zinc800, lineWidth: 1)
+                )
+                .onSubmit { Task { await connect() } }
         }
     }
 

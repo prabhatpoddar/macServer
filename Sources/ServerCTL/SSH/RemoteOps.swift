@@ -6237,15 +6237,25 @@ PY
         let containers = (try? await fetchDocker()) ?? []
         for c in containers where c.isValkey && c.status == "running" {
             let env = await inspectContainerEnv(id: c.id)
-            var pass = env["VALKEY_PASSWORD"]
-                ?? env["REDIS_PASSWORD"]
-                ?? env["VALKEY_AUTH"]
-                ?? env["REDIS_AUTH"]
-                ?? env["REQUIREPASS"]
-                ?? ""
+            var pass = parseRedisPassword(from: env["VALKEY_URL"] ?? "")
+            if pass.isEmpty { pass = parseRedisPassword(from: env["REDIS_URL"] ?? "") }
+            if pass.isEmpty { pass = parseRedisPassword(from: env["REDIS_CACHE_URL"] ?? "") }
+            if pass.isEmpty { pass = parseRedisPassword(from: env["CACHE_URL"] ?? "") }
             if pass.isEmpty {
-                // Also inspect container args/command for --requirepass
-                let inspectRaw = await execAllowFail("docker inspect --format '{{json .Config.Cmd}}' '\(c.id)' 2>/dev/null", timeout: 6)
+                pass = env["VALKEY_PASSWORD"]
+                    ?? env["REDIS_PASSWORD"]
+                    ?? env["VALKEY_AUTH"]
+                    ?? env["REDIS_AUTH"]
+                    ?? env["REQUIREPASS"]
+                    ?? env["REDIS_PASS"]
+                    ?? env["VALKEY_PASS"]
+                    ?? env["REDISCLI_AUTH"]
+                    ?? env["VALKEYCLI_AUTH"]
+                    ?? ""
+            }
+            if pass.isEmpty {
+                // Also inspect container args/entrypoint/cmd for --requirepass
+                let inspectRaw = await execAllowFail("docker inspect --format '{{json .Config.Cmd}} {{json .Config.Entrypoint}} {{json .Args}}' '\(c.id)' 2>/dev/null", timeout: 6)
                 if inspectRaw.status == 0 && inspectRaw.stdout.contains("--requirepass") {
                     let parts = inspectRaw.stdout.components(separatedBy: "--requirepass")
                     if parts.count > 1 {
@@ -6255,13 +6265,58 @@ PY
                     }
                 }
             }
+            if pass.isEmpty {
+                let wd = c.labels["com.docker.compose.project.working_dir"] ?? c.projectPath ?? ""
+                if !wd.isEmpty {
+                    let safeWd = wd.replacingOccurrences(of: "'", with: "'\\''")
+                    let res = await execAllowFail("cat '\(safeWd)/.env' 2>/dev/null", timeout: 4)
+                    if res.status == 0 && !res.stdout.isEmpty {
+                        var envMap: [String: String] = [:]
+                        for line in res.stdout.split(separator: "\n") {
+                            let trimmed = line.trimmingCharacters(in: .whitespaces)
+                            if trimmed.hasPrefix("#") { continue }
+                            let parts = trimmed.split(separator: "=", maxSplits: 1)
+                            if parts.count == 2 {
+                                let k = String(parts[0]).trimmingCharacters(in: .whitespaces)
+                                let v = String(parts[1]).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                                envMap[k] = v
+                            }
+                        }
+                        var foundPass = parseRedisPassword(from: envMap["VALKEY_URL"] ?? "")
+                        if foundPass.isEmpty { foundPass = parseRedisPassword(from: envMap["REDIS_URL"] ?? "") }
+                        if foundPass.isEmpty { foundPass = parseRedisPassword(from: envMap["REDIS_CACHE_URL"] ?? "") }
+                        if foundPass.isEmpty { foundPass = parseRedisPassword(from: envMap["CACHE_URL"] ?? "") }
+                        if foundPass.isEmpty {
+                            foundPass = envMap["VALKEY_PASSWORD"]
+                                ?? envMap["REDIS_PASSWORD"]
+                                ?? envMap["VALKEY_AUTH"]
+                                ?? envMap["REDIS_AUTH"]
+                                ?? envMap["REQUIREPASS"]
+                                ?? envMap["REDIS_PASS"]
+                                ?? envMap["VALKEY_PASS"]
+                                ?? envMap["REDISCLI_AUTH"]
+                                ?? envMap["VALKEYCLI_AUTH"]
+                                ?? ""
+                        }
+                        pass = foundPass
+                    }
+                }
+            }
+            if pass.isEmpty {
+                let confCmd = "docker exec -i '\(c.id)' sh -c 'grep -h -E \"^\\\\s*(requirepass|masterauth)\\\\s+\" /etc/redis/redis.conf /etc/redis/*.conf /etc/valkey/valkey.conf /etc/valkey/*.conf /etc/redis.conf /etc/valkey.conf /usr/local/etc/redis/redis.conf 2>/dev/null' 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d '\"\\r\\n'"
+                let confRes = await execAllowFail(confCmd, timeout: 5)
+                let foundPass = confRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !foundPass.isEmpty {
+                    pass = foundPass
+                }
+            }
             instances.append(ValkeyInstance(
                 id: c.id,
                 name: c.name,
                 image: c.image,
                 status: c.status,
                 ports: c.ports,
-                password: pass,
+                password: parseRedisPassword(from: pass),
                 isDocker: true
             ))
         }
@@ -6270,10 +6325,28 @@ PY
         if hostCheck.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
             // Auto-discover host requirepass / masterauth from configuration files
             let hostPassCmd = """
-            grep -h -E "^\\s*(requirepass|masterauth)\\s+" /etc/redis/redis.conf /etc/redis/*.conf /etc/valkey/valkey.conf /etc/valkey/*.conf /etc/redis.conf /etc/valkey.conf 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d '"\\r\\n'
+            grep -h -E "^\\s*(requirepass|masterauth)\\s+" /etc/redis/redis.conf /etc/redis/*.conf /etc/valkey/valkey.conf /etc/valkey/*.conf /etc/redis.conf /etc/valkey.conf /usr/local/etc/redis/redis.conf /etc/redis/redis-server.conf 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d '"\\r\\n'
             """
             let hostPassRes = await execAllowFail(hostPassCmd, timeout: 6)
-            let hostPass = hostPassRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            var hostPass = hostPassRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if hostPass.isEmpty {
+                // Also check environment and compose .env on host
+                let hostEnvCmd = """
+                grep -h -E "(VALKEY_URL|REDIS_URL|VALKEY_PASSWORD|REDIS_PASSWORD|REDIS_AUTH|VALKEY_AUTH|REQUIREPASS)=" /etc/environment ~/.env /var/www/*/.env /home/*/.env 2>/dev/null | head -n 5
+                """
+                let hostEnvRes = await execAllowFail(hostEnvCmd, timeout: 4)
+                let rawEnv = hostEnvRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawEnv.isEmpty {
+                    for line in rawEnv.split(separator: "\n") {
+                        let parsed = parseRedisPassword(from: String(line))
+                        if !parsed.isEmpty {
+                            hostPass = parsed
+                            break
+                        }
+                    }
+                }
+            }
 
             instances.append(ValkeyInstance(
                 id: "host-service",
@@ -6281,7 +6354,7 @@ PY
                 image: "native service",
                 status: "running",
                 ports: ["6379"],
-                password: hostPass,
+                password: parseRedisPassword(from: hostPass),
                 isDocker: false
             ))
         }
@@ -6289,7 +6362,8 @@ PY
     }
 
     private func valkeyScriptHeader(pass: String) -> String {
-        let safePass = pass.replacingOccurrences(of: "'", with: "'\\''")
+        let cleanPass = parseRedisPassword(from: pass)
+        let safePass = cleanPass.replacingOccurrences(of: "'", with: "'\\''")
         return """
         set +e
         export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/snap/bin:$PATH"
@@ -6299,7 +6373,17 @@ PY
         if [ -n "$PASS" ]; then
             export REDISCLI_AUTH="$PASS"
             export VALKEYCLI_AUTH="$PASS"
-            EXEC_CLI() { "$CLI" -a "$PASS" --no-auth-warning "$@"; }
+            if "$CLI" --no-auth-warning -a "$PASS" ping >/dev/null 2>&1; then
+                EXEC_CLI() { "$CLI" --no-auth-warning -a "$PASS" "$@"; }
+            elif "$CLI" -a "$PASS" ping >/dev/null 2>&1; then
+                EXEC_CLI() { "$CLI" -a "$PASS" "$@"; }
+            elif "$CLI" ping >/dev/null 2>&1; then
+                EXEC_CLI() { "$CLI" "$@"; }
+            elif "$CLI" --user default -a "$PASS" ping >/dev/null 2>&1; then
+                EXEC_CLI() { "$CLI" --user default -a "$PASS" "$@"; }
+            else
+                EXEC_CLI() { "$CLI" -a "$PASS" "$@"; }
+            fi
         else
             EXEC_CLI() { "$CLI" "$@"; }
         fi
@@ -6317,11 +6401,16 @@ PY
         }
         let res = await execAllowFail(runner, timeout: timeout)
         let combined = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
-        if combined.contains("NOAUTH") || combined.contains("ERR=NOAUTH") {
-            throw RemoteError.failed("Authentication required. Please enter password in toolbar.")
+        if combined.contains("NOAUTH") || combined.contains("ERR=NOAUTH") || combined.localizedCaseInsensitiveContains("authentication required") {
+            let pass = instance.password.trimmingCharacters(in: .whitespacesAndNewlines)
+            if pass.isEmpty {
+                throw RemoteError.failed("Authentication required. Please enter password in toolbar.")
+            } else {
+                throw RemoteError.failed("Authentication failed: Valkey/Redis rejected the provided password. Please check your password in the toolbar.")
+            }
         }
-        if combined.contains("WRONGPASS") || combined.contains("ERR=WRONGPASS") {
-            throw RemoteError.failed("Invalid password for Valkey/Redis instance.")
+        if combined.contains("WRONGPASS") || combined.contains("ERR=WRONGPASS") || combined.localizedCaseInsensitiveContains("invalid username-password") {
+            throw RemoteError.failed("Authentication failed: Invalid password for Valkey/Redis instance. Please check your password in the toolbar.")
         }
         if res.status != 0 && !res.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && res.stdout.isEmpty {
             throw RemoteError.failed(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -6484,13 +6573,17 @@ PY
             SCAN_RAW=$(EXEC_CLI --raw -n \(db) SCAN "$CUR" MATCH "\(safePat)" COUNT \(count) 2>&1)
             SCAN_STATUS=$?
             
-            if [ "$SCAN_STATUS" -ne 0 ] || echo "$SCAN_RAW" | grep -qi "NOAUTH"; then
+            if echo "$SCAN_RAW" | grep -qiE "NOAUTH|Authentication required"; then
                 echo "ERR=NOAUTH"
                 exit 1
             fi
-            if echo "$SCAN_RAW" | grep -qi "WRONGPASS"; then
+            if echo "$SCAN_RAW" | grep -qiE "WRONGPASS|invalid username-password"; then
                 echo "ERR=WRONGPASS"
                 exit 1
+            fi
+            if [ "$SCAN_STATUS" -ne 0 ]; then
+                echo "$SCAN_RAW"
+                exit "$SCAN_STATUS"
             fi
             
             NEXT_CUR=$(echo "$SCAN_RAW" | head -n 1)

@@ -354,23 +354,66 @@ enum WindowOpener {
     }
 }
 
-// MARK: - Valkey Password Store
+// MARK: - Valkey / Redis Password Utilities & Store
+
+func parseRedisPassword(from raw: String) -> String {
+    var trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t\r\n"))
+    guard !trimmed.isEmpty else { return "" }
+
+    // Check if it's prefixed by an assignment, e.g. "VALKEY_URL=..." or "REDIS_PASSWORD=..."
+    if trimmed.contains("=") && !trimmed.hasPrefix("redis://") && !trimmed.hasPrefix("valkey://") && !trimmed.hasPrefix("rediss://") {
+        let parts = trimmed.split(separator: "=", maxSplits: 1)
+        if parts.count == 2 {
+            trimmed = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t\r\n"))
+        }
+    }
+
+    // Check if it's a URI like redis://:password@host:port or valkey://user:password@host:port
+    if trimmed.contains("://") {
+        if let atIdx = trimmed.range(of: "@") {
+            let userPart = String(trimmed[..<atIdx.lowerBound])
+            if let schemeIdx = userPart.range(of: "://") {
+                let creds = String(userPart[schemeIdx.upperBound...])
+                if let colonIdx = creds.firstIndex(of: ":") {
+                    let pass = String(creds[creds.index(after: colonIdx)...])
+                    if let decoded = pass.removingPercentEncoding, !decoded.isEmpty {
+                        return decoded
+                    }
+                    return pass
+                }
+            }
+        }
+    }
+
+    return trimmed
+}
 
 enum ValkeyPasswordStore {
     private static func storeKey(serverId: String, instanceId: String) -> String {
         "valkey_pass_\(serverId)_\(instanceId)"
     }
 
+    private static func fallbackServerKey(serverId: String) -> String {
+        "valkey_pass_\(serverId)_default"
+    }
+
     static func get(serverId: String, instanceId: String) -> String? {
-        UserDefaults.standard.string(forKey: storeKey(serverId: serverId, instanceId: instanceId))
+        if let pass = UserDefaults.standard.string(forKey: storeKey(serverId: serverId, instanceId: instanceId)), !pass.isEmpty {
+            return pass
+        }
+        return UserDefaults.standard.string(forKey: fallbackServerKey(serverId: serverId))
     }
 
     static func save(password: String, serverId: String, instanceId: String) {
         UserDefaults.standard.set(password, forKey: storeKey(serverId: serverId, instanceId: instanceId))
+        if !password.isEmpty {
+            UserDefaults.standard.set(password, forKey: fallbackServerKey(serverId: serverId))
+        }
     }
 
     static func remove(serverId: String, instanceId: String) {
         UserDefaults.standard.removeObject(forKey: storeKey(serverId: serverId, instanceId: instanceId))
+        UserDefaults.standard.removeObject(forKey: fallbackServerKey(serverId: serverId))
     }
 }
 
