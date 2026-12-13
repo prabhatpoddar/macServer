@@ -5,6 +5,8 @@ build_user/
 *.app
 *.dmg
 *.pkg
+*.zip
+*.sha256
 .dmg_staging/
 .pkg_staging/
 DerivedData/

@@ -29,6 +29,27 @@ ServerCTL uses `/usr/bin/ssh` with ControlMaster sockets, so host aliases in `~/
 | Username | `ubuntu` or `root` |
 | Auth | Password, PEM key file, or blank for SSH agent/keys |
 
+## Install with Homebrew (macOS)
+
+Requires **macOS 14.0 (Sonoma)+** on Apple Silicon (`arm64`).
+
+```bash
+brew tap prabhatpoddar/tap
+brew install --cask serverctl
+```
+
+Or in one command:
+
+```bash
+brew install --cask prabhatpoddar/tap/serverctl
+```
+
+> **Note:** ServerCTL is currently ad-hoc signed (not notarized with an Apple Developer ID). If macOS Gatekeeper blocks the first launch, run:
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/ServerCTL.app
+> ```
+
 ## Build & Run (macOS)
 
 Requires **macOS 14.0+** and **Xcode 15+** (or Apple Command Line Tools with Swift 5.9+).
