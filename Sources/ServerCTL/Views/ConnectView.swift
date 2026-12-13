@@ -230,13 +230,13 @@ struct ConnectView: View {
                     STTField(label: "Server name", text: $app.serverName, placeholder: "RnD / Production")
                         .focused($focused, equals: .name)
                     HStack(spacing: 10) {
-                        STTField(label: "Host", text: $app.host, placeholder: "010-p")
+                        STTField(label: "Host", text: $app.host, placeholder: "example.com or 192.0.2.10")
                             .focused($focused, equals: .host)
-                        STTField(label: "Port", text: $app.port, placeholder: "49779")
+                        STTField(label: "Port", text: $app.port, placeholder: "22")
                             .frame(width: 110)
                             .focused($focused, equals: .port)
                     }
-                    STTField(label: "Username", text: $app.username, placeholder: "prabhat_stt")
+                    STTField(label: "Username", text: $app.username, placeholder: "ubuntu or root")
                         .focused($focused, equals: .user)
 
                     serverColorSelector

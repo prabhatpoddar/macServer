@@ -4,7 +4,7 @@ APP_BUNDLE = $(APP_NAME).app
 ICON_PNG = Resources/AppIcon.png
 ICON_ICNS = Resources/AppIcon.icns
 
-.PHONY: build icon app run clean apk dmg pkg
+.PHONY: build icon app run clean dmg pkg
 
 export SDKROOT ?= $(shell if [ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]; then echo /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk; else xcrun --show-sdk-path; fi)
 
@@ -36,19 +36,11 @@ app: build
 	cp "$(ICON_ICNS)" "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"
 	cp Resources/LoginBackground.png "$(APP_BUNDLE)/Contents/Resources/LoginBackground.png"
 	cp -R Resources/terminal "$(APP_BUNDLE)/Contents/Resources/terminal"
-	@if [ -f .env ]; then cp .env "$(APP_BUNDLE)/Contents/Resources/.env"; fi
+	@if [ "$(BUNDLE_ENV)" = "1" ] && [ -f .env ]; then cp .env "$(APP_BUNDLE)/Contents/Resources/.env"; fi
 	chmod +x "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)"
 	codesign --force --deep --sign - "$(APP_BUNDLE)"
 	touch "$(APP_BUNDLE)"
 	@echo "Built $(APP_BUNDLE)"
-
-apk:
-	@export ANDROID_HOME=$${ANDROID_HOME:-/Users/prabhatpoddar/Library/Android/sdk}; \
-	export JAVA_HOME=$${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}; \
-	export PATH="$$JAVA_HOME/bin:$$PATH"; \
-	cd android && /opt/homebrew/bin/gradle assembleDebug
-	cp android/app/build/outputs/apk/debug/app-debug.apk ServerCTL-v1.0.0.apk
-	@echo "Built ServerCTL-v1.0.0.apk successfully!"
 
 dmg: app
 	chmod +x scripts/create_dmg.sh
@@ -63,4 +55,4 @@ run: app
 	open -n "$(APP_BUNDLE)"
 
 clean:
-	rm -rf .build build_user "$(APP_BUNDLE)" $(APP_NAME).dmg $(APP_NAME).pkg .dmg_staging .pkg_staging ServerCTL-v1.0.0.apk android/build android/app/build
+	rm -rf .build build_user "$(APP_BUNDLE)" $(APP_NAME).dmg $(APP_NAME).pkg .dmg_staging .pkg_staging

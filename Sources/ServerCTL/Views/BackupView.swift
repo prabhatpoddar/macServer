@@ -241,15 +241,21 @@ struct BackupView: View {
 
                         HStack(spacing: 12) {
                             STTButton(
-                                title: driveService.isAuthenticating ? "Connecting to Google..." : "Sign In with Google Drive",
+                                title: driveService.isAuthenticating ? "Connecting to Google..." : (driveService.hasConfiguredClientId ? "Sign In with Google Drive" : "Configure Google Drive..."),
                                 symbol: driveService.isAuthenticating ? "arrow.triangle.2.circlepath" : "arrow.up.right.square",
                                 kind: .primary
                             ) {
-                                Task {
-                                    do {
-                                        try await driveService.startGoogleSignIn()
-                                    } catch {
-                                        app.showToast("Google sign in failed: \(error.localizedDescription)", isError: true)
+                                if !driveService.hasConfiguredClientId {
+                                    customClientIdInput = driveService.customClientId
+                                    customClientSecretInput = driveService.customClientSecret
+                                    showManualTokenModal = true
+                                } else {
+                                    Task {
+                                        do {
+                                            try await driveService.startGoogleSignIn()
+                                        } catch {
+                                            app.showToast("Google sign in failed: \(error.localizedDescription)", isError: true)
+                                        }
                                     }
                                 }
                             }

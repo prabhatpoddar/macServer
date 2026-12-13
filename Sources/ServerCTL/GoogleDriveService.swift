@@ -87,7 +87,7 @@ final class GoogleDriveService: ObservableObject {
     private static let clientIdKey = "stt.googleDriveClientId"
     private static let folderName = "OpsDeck Server Backups"
 
-    // Built-in Google OAuth Desktop Client Credentials provided for seamless sign-in:
+    // Configure via Settings > Cloud & Backup, ./.env, or ~/.opsdeck.env
     static let defaultClientId = ""
     static let defaultClientSecret = ""
 
@@ -109,7 +109,10 @@ final class GoogleDriveService: ObservableObject {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), let eqIdx = trimmed.firstIndex(of: "=") else { continue }
                 let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let val = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                var val = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")), val.count >= 2 {
+                    val = String(val.dropFirst().dropLast())
+                }
                 if getenv(key) == nil {
                     setenv(key, val, 1)
                 }
@@ -127,7 +130,7 @@ final class GoogleDriveService: ObservableObject {
     }
 
     var hasConfiguredClientId: Bool {
-        return true
+        return !activeClientId.isEmpty
     }
 
     var activeClientId: String {

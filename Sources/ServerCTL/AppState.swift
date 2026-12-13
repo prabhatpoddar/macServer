@@ -141,9 +141,9 @@ final class AppState: ObservableObject {
     @Published var loadingServerSetup: Bool = false
     @Published var lastSetupScanDate: Date? = nil
 
-    @Published var host = UserDefaults.standard.string(forKey: "stt.host") ?? "010-p"
-    @Published var port = UserDefaults.standard.string(forKey: "stt.port") ?? "49779"
-    @Published var username = UserDefaults.standard.string(forKey: "stt.user") ?? "prabhat_stt"
+    @Published var host = UserDefaults.standard.string(forKey: "stt.host") ?? ""
+    @Published var port = UserDefaults.standard.string(forKey: "stt.port") ?? "22"
+    @Published var username = UserDefaults.standard.string(forKey: "stt.user") ?? ""
     @Published var serverName = UserDefaults.standard.string(forKey: "stt.serverName") ?? ""
     @Published var serverColor: ServerColor = .slate
     @Published var authMethod: SSHAuthMethod = {

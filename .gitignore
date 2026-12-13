@@ -10,18 +10,15 @@ build_user/
 DerivedData/
 .DS_Store
 
-# Android & Gradle build output
-*.apk
-*.aab
-android/.gradle/
-android/build/
-android/app/build/
-android/captures/
-android/.idea/
-android/*.iml
-android/app/*.iml
-local.properties
-.gradle/
-
-# Secrets
+# Secrets & local config
 .env
+.env.*
+!.env.example
+*.vault
+*.pem
+*.key
+.opsdeck.env
+
+# Editor / OS
+.vscode/
+.idea/

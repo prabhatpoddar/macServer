@@ -15,7 +15,7 @@ The first fix pass is in the tree:
 
 Fleet view, alerts, deploy history, and the other feature ideas below are still open.
 
-The pass connected to the saved **butru** dev server with the stored sudo session, opened every sidebar screen, and only read what was on screen. Nothing was cleaned, restarted, deleted, deployed, or upgraded. The session was disconnected afterward so the one-second refresh would not keep running as root.
+The pass connected to a saved **dev-server** host with the stored sudo session, opened every sidebar screen, and only read what was on screen. Nothing was cleaned, restarted, deleted, deployed, or upgraded. The session was disconnected afterward so the one-second refresh would not keep running as root.
 
 Settings tabs that can change the machine (package upgrades, user management, cron edits, server setup installs, firewall changes) were reviewed in code and left unclicked.
 
@@ -46,7 +46,7 @@ These showed up on the live server or in the code path that screen uses.
 
 ### 1. PM2 “crash loop” is a false alarm
 
-On butru every process was **online (4/4)** and the page still said **4 processes errored or in crash loop**, naming `BUTRU_BACKEND`, `BUTRU_WEB`, `dev_website`, and `dev_server`. Lifetime restarts were 2146.
+On `dev-server` every process was **online (4/4)** and the page still said **4 processes errored or in crash loop**, naming `api-backend`, `web-frontend`, `staging-site`, and `worker-service`. Lifetime restarts were 2146.
 
 `PM2Process.isRestartingLoop` treats any process with `restarts >= 5` as crashing, including a healthy online process. After a few weeks every real app trips that banner, so the warning stops meaning anything.
 
@@ -54,7 +54,7 @@ Count restarts in a recent window (for example the last 10 minutes), or compare 
 
 ### 2. Recent activity mixes servers
 
-On the butru dashboard, Recent Activity included deploy failures for `vendor-barcode` and `Vendor-QR-FE` run by another server user, plus “SSH connected” for butru. `AppState.activity` is one in-memory list. `disconnect()` does not clear it, and entries have no server id.
+On the `dev-server` dashboard, Recent Activity included deploy failures for `example-api` and `example-web` run by another server user, plus “SSH connected” for `dev-server`. `AppState.activity` is one in-memory list. `disconnect()` does not clear it, and entries have no server id.
 
 Tag every entry with server id and name. Show only the connected server. Clear or swap the list when the session changes. Persist it per server if the history is worth keeping after quit.
 
@@ -71,7 +71,7 @@ Show an em dash or “Waiting for sample” until a real point arrives. Drive co
 
 ### 4. The app’s own refresh is the heaviest process
 
-Default refresh is 1 second. On butru the top CPU process was `sudo` at about 66% while the dashboard was open. Root is on for this saved server, and each tick re-reads health, processes, PM2, Docker, and projects over SSH.
+Default refresh is 1 second. On `dev-server` the top CPU process was `sudo` at about 66% while the dashboard was open. Root is on for this saved server, and each tick re-reads health, processes, PM2, Docker, and projects over SSH.
 
 - Default to 5 seconds. Keep 1 second as an explicit “Live” choice.
 - Pause the timer when the window is hidden or the Mac is asleep.
@@ -177,7 +177,7 @@ Saved servers, key paths, and “Clear Saved Passwords” are one click away on 
 
 ### Per-server notes and owners
 
-Each saved server needs a one-line note (“barcode API, do not prune”) and an owner. The color tag is doing that job today and it is not enough once two people share a laptop full of Prod rows.
+Each saved server needs a one-line note (“production API, do not prune”) and an owner. The color tag is doing that job today and it is not enough once two people share a laptop full of Prod rows.
 
 ### Log hub
 
@@ -185,7 +185,7 @@ PM2 logs, nginx access and error logs, and Docker logs are separate screens. One
 
 ### Background refresh that respects the machine
 
-When the user is in Terminal or editing a file, stop the dashboard poll. When they come back, refresh once. This is the same change as item 4 in the fix list, and it is also the feature that makes the app feel calm on a 2-core dev box like butru.
+When the user is in Terminal or editing a file, stop the dashboard poll. When they come back, refresh once. This is the same change as item 4 in the fix list, and it is also the feature that makes the app feel calm on a 2-core dev box.
 
 ## Leave for later
 
