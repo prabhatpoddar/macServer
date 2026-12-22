@@ -1302,6 +1302,22 @@ final class AiChatController: ObservableObject {
         return (dir, displayDir, "\(dir)/history.json", "\(dir)/chat.log", "\(displayDir)/chat.log")
     }
 
+    private func storeKey(app: AppState) -> String {
+        "\(serverKey(app: app))::\(activeUsername(app: app))"
+    }
+
+    private func localHistoryDefaultsKey(for storeKey: String) -> String {
+        if storeKey == "__disconnected__::local" {
+            return Self.prefLocalHistory
+        }
+        let safe = storeKey.replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
+        return "stt.aichat.history.\(safe)"
+    }
+
+    func prepareStore(app: AppState) {
+        _ = ensureStoreKey(app: app)
+    }
+
     private func ensureStoreKey(app: AppState) -> String {
         let sKey = serverKey(app: app)
         let uName = activeUsername(app: app)
@@ -1317,19 +1333,32 @@ final class AiChatController: ObservableObject {
                 conversations: [first],
                 activeConversationId: first.id
             )
-            if sKey == "__disconnected__" {
-                hydrateLocalStore(&store)
-            }
+            hydrateLocalStore(&store)
             userStores[fullKey] = store
         }
         return fullKey
     }
 
     func currentStore(app: AppState) -> AiUserStore {
-        let key = ensureStoreKey(app: app)
-        var store = userStores[key]!
-        store.recalculateTotals()
-        return store
+        let sKey = serverKey(app: app)
+        let uName = activeUsername(app: app)
+        let fullKey = "\(sKey)::\(uName)"
+        if var existing = userStores[fullKey] {
+            existing.recalculateTotals()
+            return existing
+        }
+        let first = AiConversation.empty()
+        var fallback = AiUserStore(
+            storeKey: fullKey,
+            serverKey: sKey,
+            username: uName,
+            loadedFromServer: false,
+            syncStatus: app.isConnected ? .pending : .local,
+            conversations: [first],
+            activeConversationId: first.id
+        )
+        hydrateLocalStore(&fallback)
+        return fallback
     }
 
     func currentConversation(app: AppState) -> AiConversation {
@@ -1394,6 +1423,24 @@ final class AiChatController: ObservableObject {
         store.activeConversationId = id
         userStores[key] = store
         Task { await saveToServer(storeKey: key, app: app, turnLogBlock: nil) }
+    }
+
+    func deleteConversation(id: String, app: AppState) {
+        let key = ensureStoreKey(app: app)
+        var store = userStores[key]!
+        guard let idx = store.conversations.firstIndex(where: { $0.id == id }) else { return }
+        store.conversations.remove(at: idx)
+        if store.conversations.isEmpty {
+            let fresh = AiConversation.empty()
+            store.conversations = [fresh]
+            store.activeConversationId = fresh.id
+        } else if store.activeConversationId == id {
+            store.activeConversationId = store.conversations.last!.id
+        }
+        store.recalculateTotals()
+        userStores[key] = store
+        Task { await saveToServer(storeKey: key, app: app, turnLogBlock: nil) }
+        app.showToast("Conversation removed from history")
     }
 
     // MARK: - Context Snapshot Builder
@@ -1686,9 +1733,11 @@ final class AiChatController: ObservableObject {
             let raw = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             if !raw.isEmpty, let data = raw.data(using: .utf8),
                let parsed = try? JSONDecoder().decode(AiUserHistoryFile.self, from: data) {
-                let isEmpty = freshStore.conversations.count == 1 && (freshStore.conversations.first?.messages.isEmpty ?? true)
-                if isEmpty || force {
+                let localMsgCount = freshStore.conversations.reduce(0) { $0 + $1.messages.count }
+                let localLatest = freshStore.conversations.map(\.updatedAt).max() ?? 0
+                if localMsgCount == 0 || force || parsed.updatedAt >= localLatest {
                     applyHistoryFile(parsed, to: &freshStore)
+                    UserDefaults.standard.set(data, forKey: localHistoryDefaultsKey(for: key))
                 }
             }
             freshStore.loadedFromServer = true
@@ -1711,10 +1760,12 @@ final class AiChatController: ObservableObject {
         guard let data = try? encoder.encode(historyFile),
               let jsonString = String(data: data, encoding: .utf8) else { return }
 
+        // Always persist locally first so chat history & costs survive restarts and SSH drops
+        UserDefaults.standard.set(data, forKey: localHistoryDefaultsKey(for: storeKey))
+
         if !app.isConnected {
             store.syncStatus = .local
             userStores[storeKey] = store
-            UserDefaults.standard.set(data, forKey: Self.prefLocalHistory)
             return
         }
 
@@ -1843,7 +1894,8 @@ final class AiChatController: ObservableObject {
     }
 
     private func hydrateLocalStore(_ store: inout AiUserStore) {
-        guard let data = UserDefaults.standard.data(forKey: Self.prefLocalHistory),
+        let key = localHistoryDefaultsKey(for: store.storeKey)
+        guard let data = UserDefaults.standard.data(forKey: key),
               let parsed = try? JSONDecoder().decode(AiUserHistoryFile.self, from: data) else { return }
         applyHistoryFile(parsed, to: &store)
     }

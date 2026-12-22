@@ -7,6 +7,7 @@ struct AiChatView: View {
 
     @State private var showExecConfirm = false
     @State private var showUsageSheet = false
+    @State private var showHistorySidebar = true
     @State private var viewingLogTitle: String?
     @State private var viewingLogPath: String?
     @State private var viewingLogContent: String = ""
@@ -19,16 +20,35 @@ struct AiChatView: View {
     private var username: String { chat.activeUsername(app: app) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            contextBar
-            statsBar
-            messageList
-            composerFooter
+        HStack(spacing: 0) {
+            if showHistorySidebar {
+                AiConversationSidebar(
+                    store: store,
+                    onSelect: { id in
+                        chat.switchConversation(id: id, app: app)
+                    },
+                    onNewChat: {
+                        chat.startNewConversation(app: app)
+                    },
+                    onDelete: { id in
+                        chat.deleteConversation(id: id, app: app)
+                    }
+                )
+            }
+
+            VStack(spacing: 0) {
+                headerBar
+                contextBar
+                statsBar
+                messageList
+                composerFooter
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(STT.bg)
         .task {
             chat.refreshSavedKeyFlags()
+            chat.prepareStore(app: app)
             if app.isConnected {
                 await chat.loadHistoryFromServer(app: app)
                 if chat.lastHealthFetch == nil || Date().timeIntervalSince(chat.lastHealthFetch!) > 10 {
@@ -83,6 +103,20 @@ struct AiChatView: View {
 
     private var headerBar: some View {
         HStack(spacing: 12) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { showHistorySidebar.toggle() }
+            } label: {
+                Image(systemName: showHistorySidebar ? "sidebar.left" : "sidebar.right")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(STT.zinc400)
+                    .frame(width: 28, height: 28)
+                    .background(STT.zinc900)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.zinc800, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            .buttonStyle(.plain)
+            .help(showHistorySidebar ? "Hide chat history sidebar" : "Show chat history sidebar")
+
             ZStack {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(isExec ? STT.amber.opacity(0.18) : STT.cyan.opacity(0.16))
@@ -239,8 +273,8 @@ struct AiChatView: View {
         } label: {
             HStack(spacing: 8) {
                 statPill("Ctx: ~\(AiChatService.formatCompactTokens(ctxTok)) tok", color: STT.zinc400)
-                statPill("Conv: \(AiChatService.formatCostUsd(conv.totalCostUsd)) (\(AiChatService.formatCompactTokens(conv.totalTokens)))", color: STT.cyan)
-                statPill("User Total: \(AiChatService.formatCostUsd(st.totals.totalCostUsd))", color: STT.violet)
+                statPill("Conv Cost: \(AiChatService.formatCostUsd(conv.totalCostUsd)) · \(conv.turnCount) chat\(conv.turnCount == 1 ? "" : "s") · \(AiChatService.formatCompactTokens(conv.totalTokens)) tok", color: STT.cyan)
+                statPill("All Convs: \(AiChatService.formatCostUsd(st.totals.totalCostUsd))", color: STT.violet)
                 Spacer()
                 logSyncPill(st.syncStatus)
             }
@@ -602,13 +636,23 @@ private struct AiMessageRow: View {
 
                     if let u = msg.usage {
                         HStack(spacing: 8) {
-                            Text("\(u.inputTokens) in · \(u.outputTokens) out (\(u.totalTokens) tok\(u.estimated ? " est." : ""))")
+                            HStack(spacing: 4) {
+                                Image(systemName: "dollarsign.circle.fill")
+                                    .font(.system(size: 9))
+                                Text("Chat: \(AiChatService.formatCostUsd(u.approxCostUsd))")
+                                    .font(STT.monoXs)
+                                    .fontWeight(.semibold)
+                            }
+                            .foregroundStyle(STT.cyan)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(STT.cyan.opacity(0.10))
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.cyan.opacity(0.28), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                            Text("\(u.inputTokens) in · \(u.outputTokens) out · \(u.totalTokens) tok\(u.estimated ? " est." : "")")
                                 .font(STT.monoXs)
                                 .foregroundStyle(STT.zinc500)
-                            Text("~\(AiChatService.formatCostUsd(u.approxCostUsd))")
-                                .font(STT.monoXs)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(STT.cyan)
                             Spacer()
                             STTCopyButton(text: msg.content, label: "Copy")
                         }
@@ -976,28 +1020,49 @@ private struct AiUsageAndLogsSheet: View {
                             .foregroundStyle(STT.zinc400)
                         ForEach(Array(store.conversations.reversed())) { c in
                             let active = c.id == store.activeConversationId
-                            Button {
-                                chat.switchConversation(id: c.id, app: app)
-                                dismiss()
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(c.title)\(active ? " · Active" : "")")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(active ? STT.cyan : STT.zinc200)
-                                            .lineLimit(1)
-                                        Text("\(c.turnCount) replies · \(c.totalTokens) tok · \(AiChatService.formatCostUsd(c.totalCostUsd))")
-                                            .font(STT.monoXs)
-                                            .foregroundStyle(STT.zinc500)
+                            HStack(spacing: 8) {
+                                Button {
+                                    chat.switchConversation(id: c.id, app: app)
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("\(c.title)\(active ? " · Active" : "")")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(active ? STT.cyan : STT.zinc200)
+                                                .lineLimit(1)
+                                            Text("\(c.turnCount) chat\(c.turnCount == 1 ? "" : "s") · \(c.totalTokens) tok · \(AiChatService.formatCostUsd(c.totalCostUsd))")
+                                                .font(STT.monoXs)
+                                                .foregroundStyle(STT.zinc500)
+                                        }
+                                        Spacer()
+                                        Text(AiChatService.formatCostUsd(c.totalCostUsd))
+                                            .font(STT.monoSmBold)
+                                            .foregroundStyle(active ? STT.cyan : STT.emerald)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background((active ? STT.cyan : STT.emerald).opacity(0.12))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
                                     }
-                                    Spacer()
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(10)
-                                .background(active ? STT.cyan.opacity(0.08) : STT.zinc900)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(active ? STT.cyan.opacity(0.4) : STT.zinc800, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    chat.deleteConversation(id: c.id, app: app)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(STT.zinc500)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Delete conversation")
                             }
-                            .buttonStyle(.plain)
+                            .padding(10)
+                            .background(active ? STT.cyan.opacity(0.08) : STT.zinc900)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(active ? STT.cyan.opacity(0.4) : STT.zinc800, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
                     }
 
@@ -1135,6 +1200,172 @@ private struct AiServerLogViewerSheet: View {
         }
         .frame(width: 780, height: 540)
         .background(STT.card)
+    }
+}
+
+// MARK: - Conversation History Sidebar
+
+private struct AiConversationSidebar: View {
+    let store: AiUserStore
+    let onSelect: (String) -> Void
+    let onNewChat: () -> Void
+    let onDelete: (String) -> Void
+
+    @State private var hoveredId: String?
+
+    private var sortedConversations: [AiConversation] {
+        store.conversations.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("HISTORY")
+                    .font(STT.monoXs)
+                    .tracking(0.8)
+                    .foregroundStyle(STT.zinc400)
+                Text("(\(store.conversations.count))")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc600)
+                Spacer()
+                Button(action: onNewChat) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("New")
+                            .font(STT.monoXs)
+                            .fontWeight(.semibold)
+                    }
+                    .foregroundStyle(STT.cyan)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(STT.cyan.opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.cyan.opacity(0.3), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help("Start a new conversation")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 54)
+            .overlay(alignment: .bottom) { STT.border.frame(height: 1) }
+
+            ScrollView {
+                LazyVStack(spacing: 5) {
+                    ForEach(sortedConversations) { conv in
+                        let isActive = conv.id == store.activeConversationId
+                        let isHovered = hoveredId == conv.id
+                        HStack(spacing: 4) {
+                            Button {
+                                onSelect(conv.id)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text(conv.title.isEmpty ? "New Chat" : conv.title)
+                                            .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                                            .foregroundStyle(isActive ? STT.zinc100 : STT.zinc300)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        Spacer(minLength: 2)
+                                        Text(AiChatService.formatCostUsd(conv.totalCostUsd))
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(conv.totalCostUsd > 0 ? (isActive ? STT.cyan : STT.emerald) : STT.zinc600)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background((conv.totalCostUsd > 0 ? (isActive ? STT.cyan : STT.emerald) : STT.zinc700).opacity(0.14))
+                                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                                    }
+
+                                    HStack(spacing: 5) {
+                                        Text("\(conv.turnCount) chat\(conv.turnCount == 1 ? "" : "s")")
+                                            .font(.system(size: 9, design: .monospaced))
+                                            .foregroundStyle(STT.zinc500)
+                                        Text("·")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(STT.zinc700)
+                                        Text("\(AiChatService.formatCompactTokens(conv.totalTokens)) tok")
+                                            .font(.system(size: 9, design: .monospaced))
+                                            .foregroundStyle(STT.zinc500)
+                                        Spacer(minLength: 2)
+                                        Text(Self.shortDate(conv.updatedAt))
+                                            .font(.system(size: 9, design: .monospaced))
+                                            .foregroundStyle(STT.zinc600)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if isHovered && (store.conversations.count > 1 || !conv.messages.isEmpty) {
+                                Button {
+                                    onDelete(conv.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(STT.red.opacity(0.85))
+                                        .frame(width: 20, height: 20)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Delete conversation")
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                        .background(isActive ? STT.cyan.opacity(0.10) : (isHovered ? STT.zinc900 : Color.clear))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(isActive ? STT.cyan.opacity(0.42) : (isHovered ? STT.zinc800 : Color.clear), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .onHover { hovering in
+                            hoveredId = hovering ? conv.id : (hoveredId == conv.id ? nil : hoveredId)
+                        }
+                    }
+                }
+                .padding(8)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("TOTAL CHARGES")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundStyle(STT.zinc500)
+                    Spacer()
+                    Text(AiChatService.formatCostUsd(store.totals.totalCostUsd))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundStyle(STT.violet)
+                }
+                Text("\(store.totals.totalChats) chat\(store.totals.totalChats == 1 ? "" : "s") · \(AiChatService.formatCompactTokens(store.totals.totalTokens)) tok · user: \(store.username)")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(STT.zinc500)
+                    .lineLimit(1)
+            }
+            .padding(10)
+            .background(Color(red: 15 / 255, green: 15 / 255, blue: 19 / 255))
+            .overlay(alignment: .top) { STT.border.frame(height: 1) }
+        }
+        .frame(width: 248)
+        .background(Color(red: 11 / 255, green: 11 / 255, blue: 14 / 255))
+        .overlay(alignment: .trailing) { STT.border.frame(width: 1) }
+    }
+
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let dayFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    private static func shortDate(_ tsMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0)
+        if Calendar.current.isDateInToday(date) {
+            return timeFmt.string(from: date)
+        }
+        return dayFmt.string(from: date)
     }
 }
 
