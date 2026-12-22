@@ -588,13 +588,9 @@ private struct AiMessageRow: View {
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc500)
 
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 8) {
                         if let cmds = msg.executedCommands, !cmds.isEmpty {
-                            VStack(spacing: 6) {
-                                ForEach(cmds) { cmd in
-                                    AiExecutedCommandCard(record: cmd)
-                                }
-                            }
+                            AiExecutedCommandsGroup(records: cmds)
                         }
 
                         AiMarkdownContent(text: msg.content)
@@ -645,11 +641,85 @@ private struct AiMessageRow: View {
     }
 }
 
+// MARK: - Compact Collapsible Executed Commands Group
+
+private struct AiExecutedCommandsGroup: View {
+    let records: [AiExecutedCommandRecord]
+    @State private var groupExpanded = false
+
+    private var okCount: Int { records.filter(\.success).count }
+    private var failCount: Int { records.count - okCount }
+    private var totalDurationMs: Int64 { records.reduce(0) { $0 + $1.durationMs } }
+
+    private var durationLabel: String {
+        if totalDurationMs >= 1000 {
+            return String(format: "%.1fs", Double(totalDurationMs) / 1000.0)
+        }
+        return "\(totalDurationMs)ms"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { groupExpanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: groupExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(STT.zinc500)
+                    Image(systemName: "terminal")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(failCount > 0 ? STT.amber : STT.emerald)
+                    Text("Ran \(records.count) command\(records.count == 1 ? "" : "s")")
+                        .font(STT.monoXs)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(STT.zinc300)
+                    if okCount > 0 {
+                        Text("\(okCount) ok")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.emerald)
+                    }
+                    if failCount > 0 {
+                        Text("· \(failCount) failed")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.red)
+                    }
+                    if totalDurationMs > 0 {
+                        Text("· \(durationLabel)")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc500)
+                    }
+                    Spacer(minLength: 8)
+                    Text(groupExpanded ? "Hide" : "Show")
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc500)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(STT.zinc950)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(STT.zinc800, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if groupExpanded {
+                VStack(spacing: 4) {
+                    ForEach(records) { cmd in
+                        AiExecutedCommandCard(record: cmd)
+                    }
+                }
+                .padding(.leading, 10)
+            }
+        }
+    }
+}
+
 // MARK: - Executed Command Card
 
 private struct AiExecutedCommandCard: View {
     let record: AiExecutedCommandRecord
-    @State private var expanded = true
+    @State private var expanded = false
 
     private var combinedOutput: String {
         [record.stdout, record.stderr, record.error]
@@ -660,55 +730,56 @@ private struct AiExecutedCommandCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(STT.zinc500)
-                    Text("$ \(record.command)")
-                        .font(STT.monoSm)
-                        .foregroundStyle(STT.zinc100)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer()
-                    Text("exit \(record.exitCode)\(record.durationMs > 0 ? " · \(record.durationMs)ms" : "")")
-                        .font(STT.monoXs)
-                        .fontWeight(.semibold)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .foregroundStyle(record.success ? STT.emerald : STT.red)
-                        .background((record.success ? STT.emerald : STT.red).opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(STT.zinc500)
+                        Text("$ \(record.command)")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc200)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Text("exit \(record.exitCode)\(record.durationMs > 0 ? " · \(record.durationMs)ms" : "")")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .foregroundStyle(record.success ? STT.emerald : STT.red)
+                            .background((record.success ? STT.emerald : STT.red).opacity(0.14))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(STT.zinc950)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                if !combinedOutput.isEmpty {
+                    STTCopyButton(text: combinedOutput, label: "Copy")
+                }
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(STT.zinc950)
 
             if expanded && !combinedOutput.isEmpty {
-                ScrollView {
+                ScrollView([.vertical, .horizontal]) {
                     Text(combinedOutput)
                         .font(STT.monoXs)
                         .foregroundStyle(STT.zinc300)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
+                        .padding(8)
                 }
-                .frame(maxHeight: 200)
+                .frame(maxHeight: 180)
                 .background(Color.black.opacity(0.45))
-                .overlay(alignment: .topTrailing) {
-                    STTCopyButton(text: combinedOutput, label: "Copy")
-                        .padding(6)
-                }
                 .overlay(alignment: .top) { STT.border.frame(height: 1) }
             }
         }
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(record.success ? STT.zinc700 : STT.red.opacity(0.45), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(record.success ? STT.zinc800 : STT.red.opacity(0.4), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 5))
     }
 }
 
