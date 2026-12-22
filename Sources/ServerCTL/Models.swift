@@ -1639,15 +1639,21 @@ struct UFWRuleInfo: Identifiable, Hashable {
 }
 
 struct SSLCertInfo: Identifiable, Hashable {
-    var id: String { domain }
+    var id: String { certPath.isEmpty ? domain : certPath }
     var domain: String
+    var certName: String = ""
+    var domains: [String] = []
     var issuer: String
     var expiryDate: Date
     var daysRemaining: Int
     var certPath: String
+    var realPath: String = ""
+    var isFree: Bool = false
+    var isCertbotManaged: Bool = false
 
     var isExpired: Bool { daysRemaining <= 0 }
     var isWarning: Bool { daysRemaining > 0 && daysRemaining <= 14 }
+    var canAutoRenew: Bool { isFree && isCertbotManaged }
 }
 
 struct ServerSSLCertPair: Identifiable, Hashable {

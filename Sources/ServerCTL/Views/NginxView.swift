@@ -27,7 +27,14 @@ struct NginxView: View {
     @State private var showSSLSheet = false
     @State private var sslDomain = ""
     @State private var sslEmail = ""
+    @State private var sslRedirectHTTPS = true
+    @State private var sslAutoInstallCertbot = true
+    @State private var sslError: String? = nil
     @State private var sslLoading = false
+    @State private var sslCerts: [SSLCertInfo] = []
+    @State private var loadingCerts = false
+    @State private var renewingAllSSL = false
+    @State private var renewOutput: String? = nil
 
     // Logs
     @State private var accessLog = ""
@@ -105,6 +112,15 @@ struct NginxView: View {
                         }
                     }
 
+                    if !allExpiredFreeCerts.isEmpty && selectedFileExpiredFreeCerts.isEmpty && selectedFileExpiredNonFreeCerts.isEmpty {
+                        expiredFreeCertsBanner(
+                            title: allExpiredFreeCerts.count == 1
+                                ? "1 free SSL certificate has expired"
+                                : "\(allExpiredFreeCerts.count) free SSL certificates have expired",
+                            detail: allExpiredFreeCerts.map(\.domain).joined(separator: ", ")
+                        )
+                    }
+
                     HStack(alignment: .top, spacing: 14) {
                         // SITES LIST SIDEBAR
                         STTCard(padding: 0) {
@@ -135,6 +151,14 @@ struct NginxView: View {
                                                 .font(STT.monoSm)
                                                 .foregroundStyle(selected == site.name ? STT.cyan : STT.zinc200)
                                                 .lineLimit(1)
+                                            if let expiredSiteCert = expiredCertForSite(site) {
+                                                Image(systemName: "lock.trianglebadge.exclamationmark.fill")
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(expiredSiteCert.canAutoRenew ? STT.red : STT.amber)
+                                                    .help(expiredSiteCert.canAutoRenew
+                                                          ? "SSL certificate expired (free — renewable via Certbot)"
+                                                          : "SSL certificate expired (paid/custom — manual renewal required)")
+                                            }
                                             Spacer()
                                         }
                                         .contentShape(Rectangle())
@@ -155,9 +179,13 @@ struct NginxView: View {
 
                                         // Context menu for Delete/SSL
                                         Menu {
-                                            Button("Request SSL (Certbot)") {
-                                                sslDomain = site.name
-                                                showSSLSheet = true
+                                            Button("Issue SSL (Certbot)") {
+                                                Task {
+                                                    if selected != site.name {
+                                                        await open(site.name, path: site.path)
+                                                    }
+                                                    openIssueSSLSheet(fallbackDomain: site.name)
+                                                }
                                             }
                                             Button("Duplicate Site") {
                                                 duplicateSite(site)
@@ -241,6 +269,17 @@ struct NginxView: View {
 
                                 Divider().background(STT.zinc800)
 
+                                if !selectedFileExpiredFreeCerts.isEmpty {
+                                    expiredFreeCertsBanner(
+                                        title: selectedFileExpiredFreeCerts.count == 1
+                                            ? "SSL certificate expired for \(selectedFileExpiredFreeCerts[0].domain) (Free · \(selectedFileExpiredFreeCerts[0].issuer))"
+                                            : "\(selectedFileExpiredFreeCerts.count) free SSL certificates expired for this site",
+                                        detail: expiredSummary(for: selectedFileExpiredFreeCerts)
+                                    )
+                                } else if !selectedFileExpiredNonFreeCerts.isEmpty {
+                                    expiredNonFreeCertsBanner(certs: selectedFileExpiredNonFreeCerts)
+                                }
+
                                 switch activeTab {
                                 case .editor:
                                     CodeEditorView(
@@ -286,19 +325,176 @@ struct NginxView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Active Site Domain: \(selected ?? "None")").font(.system(size: 13, weight: .medium)).foregroundStyle(STT.zinc100)
-                            Text("Auto-configures HTTPS listen 443 & Let's Encrypt certificates").font(STT.monoXs).foregroundStyle(STT.zinc400)
+                            let detected = extractServerNames(from: editor)
+                            let label = !detected.isEmpty ? detected.joined(separator: ", ") : (selected ?? "None")
+                            Text("Active Site Domain(s): \(label)").font(.system(size: 13, weight: .medium)).foregroundStyle(STT.zinc100)
+                            Text("Issues a free Let's Encrypt certificate via Certbot and auto-configures HTTPS on port 443").font(STT.monoXs).foregroundStyle(STT.zinc400)
                         }
                         Spacer()
                         STTButton(title: "Issue Certificate", symbol: "lock.shield", kind: .primary) {
-                            sslDomain = selected ?? ""
-                            showSSLSheet = true
+                            openIssueSSLSheet(fallbackDomain: selected ?? "")
+                        }
+                    }
+                }
+            }
+
+            STTCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Installed SSL Certificates (\(sslCerts.count))")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(STT.zinc100)
+                            if !allExpiredFreeCerts.isEmpty {
+                                Text("\(allExpiredFreeCerts.count) expired free certificate(s) can be renewed at once with Certbot.")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.red)
+                            } else {
+                                Text("Renewal button only appears when a free Let's Encrypt / Certbot certificate expires.")
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc500)
+                            }
+                        }
+                        Spacer()
+                        if !allExpiredFreeCerts.isEmpty {
+                            STTButton(
+                                title: allExpiredFreeCerts.count > 1
+                                    ? "Renew All Free Certs (\(allExpiredFreeCerts.count))"
+                                    : "Renew All Free Certs",
+                                symbol: "arrow.triangle.2.circlepath",
+                                kind: .primary,
+                                loading: renewingAllSSL
+                            ) {
+                                Task { await renewAllFreeCerts() }
+                            }
+                        }
+                        STTButton(title: "Refresh", symbol: "arrow.clockwise", kind: .outline, loading: loadingCerts) {
+                            Task { await loadSSLCerts(extraPaths: extractSSLCertPaths(from: editor)) }
+                        }
+                    }
+
+                    if sslCerts.isEmpty {
+                        Text(loadingCerts ? "Scanning SSL certificates..." : "No SSL certificates detected on this server.")
+                            .font(STT.monoXs)
+                            .foregroundStyle(STT.zinc500)
+                            .padding(.vertical, 8)
+                    } else {
+                        VStack(spacing: 8) {
+                            ForEach(sslCerts) { cert in
+                                HStack(spacing: 12) {
+                                    Image(systemName: cert.isExpired ? "lock.trianglebadge.exclamationmark.fill" : "lock.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(cert.isExpired ? STT.red : (cert.isWarning ? STT.amber : STT.emerald))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(cert.domain)
+                                                .font(STT.monoSm)
+                                                .fontWeight(.semibold)
+                                                .foregroundStyle(STT.zinc100)
+                                            Badge(
+                                                text: cert.canAutoRenew ? "Free" : "Paid / Custom",
+                                                kind: cert.canAutoRenew ? .success : .muted
+                                            )
+                                        }
+                                        Text("Issuer: \(cert.issuer) · \(cert.certPath)")
+                                            .font(STT.monoXs)
+                                            .foregroundStyle(STT.zinc500)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(certStatusText(cert))
+                                        .font(STT.monoXs)
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(cert.isExpired ? STT.red : (cert.isWarning ? STT.amber : STT.emerald))
+                                }
+                                .padding(10)
+                                .background(STT.zinc900)
+                                .cornerRadius(6)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(cert.isExpired ? STT.red.opacity(0.4) : STT.zinc800, lineWidth: 1))
+                            }
+                        }
+                    }
+
+                    if let renewOutput, !renewOutput.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Last Renewal Output")
+                                .font(STT.monoXs)
+                                .foregroundStyle(STT.zinc400)
+                            ScrollView {
+                                Text(renewOutput)
+                                    .font(STT.monoXs)
+                                    .foregroundStyle(STT.zinc300)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                            }
+                            .frame(maxHeight: 140)
+                            .background(STT.zinc950)
+                            .cornerRadius(4)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
                         }
                     }
                 }
             }
         }
         .padding(.vertical, 8)
+    }
+
+    private func expiredFreeCertsBanner(title: String, detail: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(STT.red)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(STT.zinc100)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(STT.monoXs)
+                        .foregroundStyle(STT.zinc300)
+                        .lineLimit(2)
+                }
+            }
+            Spacer()
+            STTButton(
+                title: allExpiredFreeCerts.count > 1
+                    ? "Renew All Free Certs (\(allExpiredFreeCerts.count))"
+                    : "Renew All Free Certs",
+                symbol: "arrow.triangle.2.circlepath",
+                kind: .primary,
+                loading: renewingAllSSL
+            ) {
+                Task { await renewAllFreeCerts() }
+            }
+        }
+        .padding(12)
+        .background(STT.red.opacity(0.12))
+        .cornerRadius(6)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.red.opacity(0.45), lineWidth: 1))
+    }
+
+    private func expiredNonFreeCertsBanner(certs: [SSLCertInfo]) -> some View {
+        let names = certs.map { "\($0.domain) (\($0.issuer))" }.joined(separator: ", ")
+        return HStack(spacing: 12) {
+            Image(systemName: "lock.trianglebadge.exclamationmark.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(STT.amber)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(certs.count == 1
+                     ? "SSL certificate expired (Paid / Custom)"
+                     : "\(certs.count) paid / custom SSL certificates expired")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(STT.zinc100)
+                Text("\(names) — Manual renewal required. One-click renewal is only available for free Let's Encrypt / Certbot certificates.")
+                    .font(STT.monoXs)
+                    .foregroundStyle(STT.zinc300)
+            }
+            Spacer()
+        }
+        .padding(12)
+        .background(STT.amber.opacity(0.10))
+        .cornerRadius(6)
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(STT.amber.opacity(0.4), lineWidth: 1))
     }
 
     private var logsView: some View {
@@ -398,12 +594,16 @@ struct NginxView: View {
             Text("Issue Let's Encrypt SSL").font(.system(size: 15, weight: .bold)).foregroundStyle(STT.zinc100)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("Domain Name").font(STT.monoXs).foregroundStyle(STT.zinc400)
-                TextField("domain.com", text: $sslDomain)
+                Text("Domain Name(s)").font(STT.monoXs).foregroundStyle(STT.zinc400)
+                TextField("domain.com, www.domain.com", text: $sslDomain)
                     .textFieldStyle(.plain)
                     .padding(8)
                     .background(STT.zinc900)
                     .cornerRadius(4)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+                Text("Separate multiple domains with commas or spaces. Point DNS A record(s) to this server first.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.zinc500)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -413,21 +613,44 @@ struct NginxView: View {
                     .padding(8)
                     .background(STT.zinc900)
                     .cornerRadius(4)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(STT.zinc800, lineWidth: 1))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Redirect HTTP (80) to HTTPS (443)", isOn: $sslRedirectHTTPS)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12))
+                    .foregroundStyle(STT.zinc300)
+                Toggle("Auto-install Certbot if missing (Debian/Ubuntu)", isOn: $sslAutoInstallCertbot)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12))
+                    .foregroundStyle(STT.zinc300)
+            }
+
+            if let sslError, !sslError.isEmpty {
+                ErrorBanner(text: sslError)
             }
 
             HStack {
                 Spacer()
                 STTButton(title: "Cancel", kind: .outline) {
+                    sslError = nil
                     showSSLSheet = false
                 }
-                STTButton(title: "Issue SSL", symbol: "lock.shield", kind: .primary, enabled: !sslDomain.isEmpty, loading: sslLoading) {
+                STTButton(
+                    title: "Issue SSL",
+                    symbol: "lock.shield",
+                    kind: .primary,
+                    enabled: !sslDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    loading: sslLoading
+                ) {
                     Task { await runCertbot() }
                 }
             }
-            .padding(.top, 12)
+            .padding(.top, 8)
         }
         .padding(24)
-        .frame(width: 420)
+        .frame(width: 460)
         .background(STT.zinc950)
     }
 
@@ -452,6 +675,7 @@ struct NginxView: View {
             } else if let selected, let current = sites.first(where: { $0.name == selected }) {
                 if filePath.isEmpty { filePath = current.path }
             }
+            await loadSSLCerts(extraPaths: extractSSLCertPaths(from: editor))
         } catch {
             self.error = error.localizedDescription
         }
@@ -464,7 +688,117 @@ struct NginxView: View {
             editor = file.content
             saved = file.content
             filePath = file.path
+            let referencedPaths = extractSSLCertPaths(from: file.content)
+            let knownPaths = Set(sslCerts.flatMap { [$0.certPath, $0.realPath] })
+            if referencedPaths.contains(where: { !knownPaths.contains($0) }) {
+                await loadSSLCerts(extraPaths: referencedPaths)
+            }
         } catch {
+            app.showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private var selectedFileCerts: [SSLCertInfo] {
+        let paths = Set(extractSSLCertPaths(from: editor))
+        guard !paths.isEmpty else { return [] }
+        return sslCerts.filter { cert in
+            paths.contains(cert.certPath) || (!cert.realPath.isEmpty && paths.contains(cert.realPath))
+        }
+    }
+
+    private var selectedFileExpiredFreeCerts: [SSLCertInfo] {
+        selectedFileCerts.filter { $0.isExpired && $0.canAutoRenew }
+    }
+
+    private var selectedFileExpiredNonFreeCerts: [SSLCertInfo] {
+        selectedFileCerts.filter { $0.isExpired && !$0.canAutoRenew }
+    }
+
+    private var allExpiredFreeCerts: [SSLCertInfo] {
+        sslCerts.filter { $0.isExpired && $0.canAutoRenew }
+    }
+
+    private func expiredCertForSite(_ site: NginxSite) -> SSLCertInfo? {
+        guard site.name != "nginx.conf" else { return nil }
+        let siteLower = site.name.lowercased()
+        let baseName = siteLower.hasSuffix(".conf") ? String(siteLower.dropLast(5)) : siteLower
+        return sslCerts.first { cert in
+            guard cert.isExpired else { return false }
+            let candidates = ([cert.domain, cert.certName] + cert.domains)
+                .map { $0.lowercased() }
+                .filter { !$0.isEmpty }
+            return candidates.contains(siteLower) || candidates.contains(baseName)
+        }
+    }
+
+    private func certStatusText(_ cert: SSLCertInfo) -> String {
+        if cert.isExpired {
+            if cert.daysRemaining < 0 {
+                let ago = abs(cert.daysRemaining)
+                return "EXPIRED (\(ago)d ago)"
+            }
+            return "EXPIRED"
+        }
+        return "Valid (\(cert.daysRemaining) days left)"
+    }
+
+    private func expiredSummary(for certs: [SSLCertInfo]) -> String {
+        let parts = certs.map { "\($0.domain) — \(certStatusText($0))" }
+        if allExpiredFreeCerts.count > certs.count {
+            return parts.joined(separator: ", ") + " · Renews all \(allExpiredFreeCerts.count) free Certbot certs at once and reloads Nginx."
+        }
+        return parts.joined(separator: ", ") + " · Renews all free Certbot certs at once and reloads Nginx."
+    }
+
+    private func extractSSLCertPaths(from content: String) -> [String] {
+        var found: [String] = []
+        for rawLine in content.components(separatedBy: .newlines) {
+            let line = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            guard let range = line.range(of: #"\bssl_certificate\s+([^;\s]+)\s*;"#, options: .regularExpression) else {
+                continue
+            }
+            let match = String(line[range])
+            let afterDirective = match
+                .replacingOccurrences(of: #"^\s*ssl_certificate\s+"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\s*;$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t"))
+            if afterDirective.hasPrefix("/") && !afterDirective.contains("$") && !found.contains(afterDirective) {
+                found.append(afterDirective)
+            }
+        }
+        return found
+    }
+
+    private func loadSSLCerts(extraPaths: [String] = []) async {
+        loadingCerts = true
+        defer { loadingCerts = false }
+        let fetched = await app.session.fetchDetailedSSLCerts(extraCertPaths: extraPaths)
+        sslCerts = fetched
+        app.sslCerts = fetched
+    }
+
+    private func renewAllFreeCerts() async {
+        let freeCertbot = sslCerts.filter { $0.canAutoRenew }
+        guard !freeCertbot.isEmpty else {
+            app.showToast("No free Certbot-managed certificates available to renew.", isError: true)
+            return
+        }
+        renewingAllSSL = true
+        defer { renewingAllSSL = false }
+        do {
+            let managedCerts = sslCerts.filter { $0.isCertbotManaged }
+            let allManagedAreFree = managedCerts.allSatisfy { $0.isFree }
+            let targetNames: [String]? = allManagedAreFree
+                ? nil
+                : Array(Set(freeCertbot.map(\.certName).filter { !$0.isEmpty })).sorted()
+            let msg = try await app.session.renewFreeSSLCerts(certNames: targetNames)
+            renewOutput = msg
+            app.log("Renewed all free SSL certificates")
+            app.showToast("Free SSL certificates renewed and Nginx reloaded!")
+            await loadSSLCerts(extraPaths: extractSSLCertPaths(from: editor))
+        } catch {
+            renewOutput = error.localizedDescription
+            app.log("Renew free SSL certificates", status: .failure)
             app.showToast(error.localizedDescription, isError: true)
         }
     }
@@ -569,16 +903,68 @@ struct NginxView: View {
         }
     }
 
+    private func openIssueSSLSheet(fallbackDomain: String = "") {
+        sslError = nil
+        let detected = extractServerNames(from: editor)
+        if !detected.isEmpty {
+            sslDomain = detected.joined(separator: ", ")
+        } else {
+            let trimmed = fallbackDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "nginx.conf" || trimmed == "default" {
+                sslDomain = ""
+            } else {
+                sslDomain = trimmed.hasSuffix(".conf") ? String(trimmed.dropLast(5)) : trimmed
+            }
+        }
+        showSSLSheet = true
+    }
+
+    private func extractServerNames(from content: String) -> [String] {
+        var names: [String] = []
+        for rawLine in content.components(separatedBy: .newlines) {
+            let line = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            guard let range = line.range(of: #"\bserver_name\s+([^;]+)\s*;"#, options: .regularExpression) else {
+                continue
+            }
+            let stmt = String(line[range])
+                .replacingOccurrences(of: #"^\s*server_name\s+"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\s*;$"#, with: "", options: .regularExpression)
+            for token in stmt.components(separatedBy: .whitespacesAndNewlines) {
+                let dom = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                guard !dom.isEmpty,
+                      dom != "_",
+                      dom.lowercased() != "localhost",
+                      !dom.hasPrefix("~"),
+                      !dom.contains("*"),
+                      dom.contains("."),
+                      !names.contains(dom) else { continue }
+                names.append(dom)
+            }
+        }
+        return names
+    }
+
     private func runCertbot() async {
         sslLoading = true
+        sslError = nil
         defer { sslLoading = false }
         do {
-            let msg = try await app.session.issueNginxSSL(domain: sslDomain, email: sslEmail)
-            app.showToast("SSL Issued successfully!")
+            let msg = try await app.session.issueNginxSSL(
+                domain: sslDomain,
+                email: sslEmail,
+                redirectHTTPS: sslRedirectHTTPS,
+                autoInstallCertbot: sslAutoInstallCertbot
+            )
+            renewOutput = msg
+            app.showToast("SSL issued successfully and Nginx reloaded!")
             app.log("Certbot SSL \(sslDomain): \(msg)")
             showSSLSheet = false
             await load()
+            if let current = selected {
+                await open(current, path: filePath.isEmpty ? nil : filePath)
+            }
         } catch {
+            sslError = error.localizedDescription
             app.showToast(error.localizedDescription, isError: true)
         }
     }

@@ -15,7 +15,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case storage = "Storage & Services"
     case packages = "System Packages (APT)"
     case github = "GitHub Integration"
-    case gemini = "Gemini AI"
+    case gemini = "AI Chatbot & Models"
     case appPrefs = "App & Terminal"
 
     var id: String { rawValue }
@@ -40,7 +40,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case dashboard, files, projects, pm2, benchmark, docker, mongo, valkey, nginx, terminal, sessions, tunnels, settings
+    case dashboard, files, projects, pm2, benchmark, docker, mongo, valkey, nginx, terminal, aiChat, sessions, tunnels, settings
     var id: String { rawValue }
 
     var title: String {
@@ -55,6 +55,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .valkey: return "Valkey / Redis"
         case .nginx: return "Nginx"
         case .terminal: return "Terminal"
+        case .aiChat: return "AI Assistant"
         case .sessions: return "Sessions"
         case .tunnels: return "SSH Tunnels"
         case .settings: return "Settings"
@@ -73,6 +74,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .valkey: return "Browse data in Valkey & Redis"
         case .nginx: return "Web server & reverse proxy"
         case .terminal: return "Interactive SSH shell"
+        case .aiChat: return "AI server chatbot (Read-Only / Full Access)"
         case .sessions: return "Live users, SSH logins & session control"
         case .tunnels: return "Port forwarding between server and PC"
         case .settings: return "Connection & paths"
@@ -91,6 +93,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .valkey: return "bolt.horizontal.fill"
         case .nginx: return "globe"
         case .terminal: return "chevron.left.forwardslash.chevron.right"
+        case .aiChat: return "sparkles"
         case .sessions: return "person.2.fill"
         case .tunnels: return "arrow.triangle.swap"
         case .settings: return "gearshape"
@@ -221,6 +224,7 @@ final class AppState: ObservableObject {
     let dockerTasks = DockerTaskCenter()
     let terminalJobs = TerminalJobCenter()
     let tunnelManager = SSHTunnelManager()
+    let aiChat = AiChatController()
     private var cancellables = Set<AnyCancellable>()
     private var toastTask: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
@@ -365,6 +369,13 @@ final class AppState: ObservableObject {
             .store(in: &cancellables)
 
         dockerTasks.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        aiChat.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
@@ -1923,36 +1934,8 @@ final class AppState: ObservableObject {
             self.ufwStatusText = "UFW not active / available"
         }
 
-        // 3. Fetch SSL Certificates
-        do {
-            let certCmd = sudoActive ? "sudo certbot certificates 2>/dev/null || ls -la /etc/letsencrypt/live 2>/dev/null" : "certbot certificates 2>/dev/null"
-            let output = try await session.exec(certCmd)
-            var certs: [SSLCertInfo] = []
-            var currentDomain = ""
-            var days = 60
-
-            let lines = output.components(separatedBy: CharacterSet.newlines)
-            for line in lines {
-                if line.contains("Certificate Name:") || line.contains("Domains:") {
-                    let parts = line.components(separatedBy: ":")
-                    if parts.count > 1 {
-                        currentDomain = parts[1].trimmingCharacters(in: CharacterSet.whitespaces)
-                    }
-                } else if line.contains("Expiry Date:") || line.contains("VALID:") {
-                    if line.contains("VALID:") {
-                        let parts = line.components(separatedBy: "VALID:")
-                        if parts.count > 1, let d = Int(parts[1].components(separatedBy: " ").first(where: { Int($0) != nil }) ?? "") {
-                            days = d
-                        }
-                    }
-                    if !currentDomain.isEmpty {
-                        certs.append(SSLCertInfo(domain: currentDomain, issuer: "Let's Encrypt", expiryDate: Date().addingTimeInterval(Double(days * 86400)), daysRemaining: days, certPath: "/etc/letsencrypt/live/\(currentDomain)"))
-                        currentDomain = ""
-                    }
-                }
-            }
-            self.sslCerts = certs
-        } catch {}
+        // 3. Fetch SSL Certificates (accurate expiry + free vs paid classification)
+        self.sslCerts = await session.fetchDetailedSSLCerts()
     }
 
     func toggleUFWRule(addPort: String, action: String) async {

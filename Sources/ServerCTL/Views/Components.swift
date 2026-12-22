@@ -114,6 +114,187 @@ struct STTField: View {
     }
 }
 
+/// Password input with macOS user-authenticated reveal and one-click clipboard copy.
+struct ProtectedPasswordField: View {
+    var label: String
+    @Binding var text: String
+    var placeholder: String = ""
+    var authReasonSubject: String = "server password"
+    var resetTrigger: Int = 0
+    var hint: String = ""
+    var onCopy: ((String) -> Void)? = nil
+    var onAuthError: ((String) -> Void)? = nil
+
+    @State private var isRevealed = false
+    @State private var isAuthenticating = false
+    @State private var copied = false
+    @State private var copiedResetTask: Task<Void, Never>? = nil
+    @FocusState private var fieldFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(STT.zinc400)
+                Spacer()
+                if isRevealed && !text.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "lock.open.fill")
+                            .font(.system(size: 9))
+                        Text("Visible")
+                            .font(STT.monoXs)
+                    }
+                    .foregroundStyle(STT.amber)
+                }
+            }
+
+            HStack(spacing: 4) {
+                Group {
+                    if isRevealed {
+                        TextField(placeholder, text: $text)
+                    } else {
+                        SecureField(placeholder, text: $text)
+                    }
+                }
+                .textFieldStyle(.plain)
+                .font(STT.mono)
+                .focused($fieldFocused)
+
+                HStack(spacing: 2) {
+                    Button(action: toggleReveal) {
+                        Group {
+                            if isAuthenticating {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                            } else {
+                                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(isRevealed ? STT.cyan : STT.zinc400)
+                            }
+                        }
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isAuthenticating)
+                    .help(isRevealed ? "Hide \(label.lowercased())" : (text.isEmpty ? "Show \(label.lowercased())" : "Show \(label.lowercased()) (requires Mac password or Touch ID)"))
+
+                    Button(action: copySecret) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: copied ? .semibold : .regular))
+                            .foregroundStyle(copied ? STT.emerald : (text.isEmpty ? STT.zinc700 : STT.zinc400))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(text.isEmpty || isAuthenticating)
+                    .help(text.isEmpty ? "Nothing to copy" : (isRevealed ? "Copy \(label.lowercased())" : "Copy \(label.lowercased()) (requires Mac password or Touch ID)"))
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .frame(height: 32)
+            .background(STT.zinc900)
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(fieldFocused ? STT.cyan : STT.zinc800, lineWidth: 1))
+            .onChange(of: resetTrigger) { _, _ in
+                resetState()
+            }
+            .onDisappear {
+                resetState()
+            }
+
+            if !hint.isEmpty {
+                Text(hint)
+                    .font(.system(size: 11))
+                    .foregroundStyle(STT.zinc500)
+            }
+        }
+    }
+
+    private func resetState() {
+        isRevealed = false
+        copied = false
+        copiedResetTask?.cancel()
+    }
+
+    private func setRevealedPreservingFocus(_ revealed: Bool) {
+        let wasFocused = fieldFocused
+        isRevealed = revealed
+        if wasFocused {
+            Task { @MainActor in
+                fieldFocused = true
+            }
+        }
+    }
+
+    private func runAfterAuth(reason: String, action: @escaping @MainActor () -> Void) {
+        guard !isAuthenticating else { return }
+        isAuthenticating = true
+        Task {
+            let result = await DeviceAuth.authenticate(reason: reason)
+            await MainActor.run {
+                isAuthenticating = false
+                switch result {
+                case .authenticated:
+                    action()
+                case .cancelled:
+                    break
+                case .failed(let message):
+                    onAuthError?(message)
+                }
+            }
+        }
+    }
+
+    private func toggleReveal() {
+        if isRevealed {
+            setRevealedPreservingFocus(false)
+            return
+        }
+        if text.isEmpty {
+            setRevealedPreservingFocus(true)
+            return
+        }
+        runAfterAuth(reason: "reveal your \(authReasonSubject)") {
+            setRevealedPreservingFocus(true)
+        }
+    }
+
+    private func copySecret() {
+        guard !text.isEmpty else { return }
+        if isRevealed {
+            performCopy(text)
+            return
+        }
+        runAfterAuth(reason: "copy your \(authReasonSubject)") {
+            performCopy(text)
+        }
+    }
+
+    @MainActor
+    private func performCopy(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copied = true
+        }
+        copiedResetTask?.cancel()
+        copiedResetTask = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if !Task.isCancelled {
+                await MainActor.run {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        copied = false
+                    }
+                }
+            }
+        }
+        onCopy?(label)
+    }
+}
+
 struct WizardStepper: View {
     var steps: [String]
     var current: Int

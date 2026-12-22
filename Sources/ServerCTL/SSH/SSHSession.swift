@@ -220,6 +220,21 @@ final class SSHSession: @unchecked Sendable {
         }
     }
 
+    func execAllowFailNoSudo(_ command: String, timeout: TimeInterval = 30) async -> (stdout: String, stderr: String, status: Int32) {
+        do {
+            let (path, host, port, user) = connection()
+            guard let path else { return ("", "not connected", 1) }
+            let cmdB64 = Data(command.utf8).base64EncodedString()
+            let remote = "echo \(cmdB64) | base64 -d | bash"
+            var args = optionArgs(controlPath: path, master: false, port: port)
+            args += ["-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "\(user)@\(host)", remote]
+            let result = try await ProcessRunner.run("/usr/bin/ssh", arguments: args, timeout: timeout)
+            return (result.stdout, result.stderr, result.status)
+        } catch {
+            return ("", error.localizedDescription, 1)
+        }
+    }
+
     func startStream(
         _ command: String,
         onLine: @escaping @Sendable (String, Bool) -> Void,

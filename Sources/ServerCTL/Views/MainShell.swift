@@ -22,6 +22,7 @@ struct MainShell: View {
                         case .valkey: ValkeyView()
                         case .nginx: NginxView()
                         case .terminal: TerminalScreen()
+                        case .aiChat: AiChatView(chat: app.aiChat)
                         case .sessions: SessionsView()
                         case .tunnels: TunnelsView()
                         case .settings: SettingsView()
@@ -326,6 +327,15 @@ struct SidebarView: View {
                         .fill(STT.amber)
                         .frame(width: 6, height: 6)
                         .shadow(color: STT.amber.opacity(0.85), radius: 3)
+                }
+                if page == .aiChat, app.aiChat.executionMode == .executable {
+                    Text("EXEC")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(STT.amber)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(STT.amber.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
                 }
                 if page == .sessions && !app.activeSessions.isEmpty {
                     HStack(spacing: 3) {

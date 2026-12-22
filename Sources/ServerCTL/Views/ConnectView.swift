@@ -10,6 +10,7 @@ struct ConnectView: View {
     @State private var copiedSsh: Bool = false
     @State private var copiedResetTask: Task<Void, Never>? = nil
     @State private var pendingRemove: SavedServer? = nil
+    @State private var passwordResetEpoch: Int = 0
 
     enum Field { case name, host, port, user, password, sudoPassword, keyPath }
 
@@ -35,6 +36,10 @@ struct ConnectView: View {
         .onChange(of: app.host) { _, _ in app.connectError = "" }
         .onChange(of: app.port) { _, _ in app.connectError = "" }
         .onChange(of: app.username) { _, _ in app.connectError = "" }
+        .onChange(of: app.selectedServerID) { _, _ in passwordResetEpoch += 1 }
+        .onChange(of: app.authMethod) { _, _ in passwordResetEpoch += 1 }
+        .onChange(of: app.useSudo) { _, _ in passwordResetEpoch += 1 }
+        .onDisappear { passwordResetEpoch += 1 }
         .confirmationDialog(
             "Remove saved server?",
             isPresented: Binding(
@@ -103,6 +108,7 @@ struct ConnectView: View {
                     .foregroundStyle(STT.zinc300)
                 Spacer()
                 Button {
+                    passwordResetEpoch += 1
                     app.clearForm()
                     focused = .name
                 } label: {
@@ -244,8 +250,16 @@ struct ConnectView: View {
                     authSelector
 
                     if app.authMethod == .password {
-                        STTField(label: "Password", text: $app.password, placeholder: "leave blank for SSH key / agent", secure: true)
-                            .focused($focused, equals: .password)
+                        ProtectedPasswordField(
+                            label: "Password",
+                            text: $app.password,
+                            placeholder: "leave blank for SSH key / agent",
+                            authReasonSubject: "server password",
+                            resetTrigger: passwordResetEpoch,
+                            onCopy: { label in app.showToast("\(label) copied to clipboard") },
+                            onAuthError: { msg in app.showToast(msg, isError: true) }
+                        )
+                        .focused($focused, equals: .password)
                     } else {
                         pemKeySection
                     }
@@ -261,11 +275,14 @@ struct ConnectView: View {
                     .toggleStyle(.checkbox)
 
                     if app.useSudo {
-                        STTField(
+                        ProtectedPasswordField(
                             label: "Sudo password",
                             text: $app.sudoPassword,
                             placeholder: "blank = SSH password / NOPASSWD",
-                            secure: true
+                            authReasonSubject: "sudo password",
+                            resetTrigger: passwordResetEpoch,
+                            onCopy: { label in app.showToast("\(label) copied to clipboard") },
+                            onAuthError: { msg in app.showToast(msg, isError: true) }
                         )
                         .focused($focused, equals: .sudoPassword)
                     }
@@ -493,11 +510,14 @@ struct ConnectView: View {
                 }
             }
 
-            STTField(
+            ProtectedPasswordField(
                 label: "Key Passphrase (optional)",
                 text: $app.password,
                 placeholder: "leave blank if key has no passphrase",
-                secure: true
+                authReasonSubject: "key passphrase",
+                resetTrigger: passwordResetEpoch,
+                onCopy: { _ in app.showToast("Key passphrase copied to clipboard") },
+                onAuthError: { msg in app.showToast(msg, isError: true) }
             )
             .focused($focused, equals: .password)
         }
@@ -618,14 +638,58 @@ struct ConnectView: View {
         )
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
-        .onTapGesture { app.apply(server: server) }
+        .onTapGesture {
+            passwordResetEpoch += 1
+            app.apply(server: server)
+        }
         .contextMenu {
-            Button("Fill details") { app.apply(server: server) }
+            Button("Fill details") {
+                passwordResetEpoch += 1
+                app.apply(server: server)
+            }
             Button("Copy SSH Command") { copySshCommand(server.sshCommand) }
+            Button(server.authMethod == .pemKey ? "Copy Key Passphrase" : "Copy Password") {
+                copySavedCredential(
+                    account: server.account,
+                    label: server.authMethod == .pemKey ? "Key passphrase" : "Password",
+                    serverName: server.displayName
+                )
+            }
+            if server.useSudo {
+                Button("Copy Sudo Password") {
+                    copySavedCredential(
+                        account: "sudo:\(server.account)",
+                        label: "Sudo password",
+                        serverName: server.displayName
+                    )
+                }
+            }
             Button("Connect") { Task { await app.connect(to: server) } }
             Button("Connect in New Window") { openWindow(value: WindowOpener.token(for: server.id)) }
             Divider()
             Button("Remove", role: .destructive) { pendingRemove = server }
+        }
+    }
+
+    private func copySavedCredential(account: String, label: String, serverName: String) {
+        guard let secret = Keychain.password(account: account), !secret.isEmpty else {
+            app.showToast("No saved \(label.lowercased()) in Keychain for \(serverName)", isError: true)
+            return
+        }
+        Task {
+            let result = await DeviceAuth.authenticate(reason: "copy the saved \(label.lowercased()) for \(serverName)")
+            await MainActor.run {
+                switch result {
+                case .authenticated:
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(secret, forType: .string)
+                    app.showToast("\(label) copied to clipboard")
+                case .cancelled:
+                    break
+                case .failed(let message):
+                    app.showToast(message, isError: true)
+                }
+            }
         }
     }
 }

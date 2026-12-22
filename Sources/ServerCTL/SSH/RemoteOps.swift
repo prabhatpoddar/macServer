@@ -2266,17 +2266,93 @@ extension SSHSession {
         return "Deleted site \(name)"
     }
 
-    func issueNginxSSL(domain: String, email: String) async throws -> String {
-        let safeDom = domain.replacingOccurrences(of: "'", with: "'\\''")
-        let safeMail = email.replacingOccurrences(of: "'", with: "'\\''")
+    func issueNginxSSL(
+        domain: String,
+        email: String,
+        redirectHTTPS: Bool = true,
+        autoInstallCertbot: Bool = true
+    ) async throws -> String {
+        let domains = domain
+            .components(separatedBy: CharacterSet(charactersIn: ", \t\r\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var uniqueDomains: [String] = []
+        for d in domains where !uniqueDomains.contains(d) {
+            uniqueDomains.append(d)
+        }
+        guard !uniqueDomains.isEmpty else {
+            throw RemoteError.failed("Enter at least one valid domain name.")
+        }
+        if uniqueDomains.contains(where: { $0.contains("*") }) {
+            throw RemoteError.failed("Wildcard domains (*.example.com) require DNS-01 verification and cannot be issued with Certbot's Nginx plugin.")
+        }
+        let validPattern = #"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$"#
+        for d in uniqueDomains {
+            if d.range(of: validPattern, options: .regularExpression) == nil {
+                throw RemoteError.failed("Invalid domain name: \(d)")
+            }
+        }
+
+        let dFlags = uniqueDomains
+            .map { "-d '\($0.replacingOccurrences(of: "'", with: "'\\''"))'" }
+            .joined(separator: " ")
+        let safeMail = email.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "'", with: "'\\''")
         let mailFlag = safeMail.isEmpty ? "--register-unsafely-without-email" : "-m '\(safeMail)'"
-        let script = """
-        certbot --nginx -d '\(safeDom)' \(mailFlag) --non-interactive --agree-tos 2>&1 || sudo -n certbot --nginx -d '\(safeDom)' \(mailFlag) --non-interactive --agree-tos 2>&1
+        let redirFlag = redirectHTTPS ? "--redirect" : "--no-redirect"
+        let expandFlag = uniqueDomains.count > 1 ? "--expand" : ""
+
+        let installBlock = autoInstallCertbot ? """
+        if command -v apt-get >/dev/null 2>&1; then
+          echo "Certbot not found — installing certbot and python3-certbot-nginx..."
+          if [ "$USE_SUDO" = "1" ]; then
+            sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y certbot python3-certbot-nginx
+          else
+            apt-get update && env DEBIAN_FRONTEND=noninteractive apt-get install -y certbot python3-certbot-nginx
+          fi
+          if ! command -v certbot >/dev/null 2>&1; then
+            echo "Failed to install Certbot automatically. Install certbot and python3-certbot-nginx manually and retry."
+            exit 1
+          fi
+        else
+          echo "Certbot is not installed and apt-get is unavailable. Install certbot and python3-certbot-nginx first."
+          exit 1
+        fi
+        """ : """
+        echo "Certbot is not installed on this server. Enable auto-install or install certbot from Server Setup."
+        exit 1
         """
-        let result = await execAllowFail(script, timeout: 60)
+
+        let script = """
+        set +e
+        USE_SUDO=0
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+          USE_SUDO=1
+        fi
+        if ! command -v certbot >/dev/null 2>&1; then
+        \(installBlock)
+        fi
+        if [ "$USE_SUDO" = "1" ]; then
+          out=$(sudo -n certbot --nginx \(dFlags) \(mailFlag) \(redirFlag) \(expandFlag) --non-interactive --agree-tos --keep-until-expiring 2>&1)
+        else
+          out=$(certbot --nginx \(dFlags) \(mailFlag) \(redirFlag) \(expandFlag) --non-interactive --agree-tos --keep-until-expiring 2>&1)
+        fi
+        st=$?
+        echo "$out"
+        if [ $st -ne 0 ]; then
+          exit $st
+        fi
+        test_out=$(nginx -t 2>&1 || sudo -n nginx -t 2>&1)
+        if [ $? -eq 0 ]; then
+          nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1 || systemctl reload nginx 2>&1 || sudo -n systemctl reload nginx 2>&1 || true
+        else
+          echo "WARNING: Certificate issued, but nginx -t reported an issue: $test_out"
+        fi
+        exit 0
+        """
+        let result = await execAllowFail(script, timeout: 120)
         let msg = [result.stdout, result.stderr].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         if result.status != 0 { throw RemoteError.failed(msg.isEmpty ? "Certbot execution failed" : msg) }
-        return msg
+        return msg.isEmpty ? "SSL certificate issued successfully." : msg
     }
 
     func fetchWebStackStatus() async -> (nginxInstalled: Bool, nginxRunning: Bool, certbotInstalled: Bool) {
@@ -2345,6 +2421,385 @@ extension SSHSession {
             let src = (row["source"] as? String) ?? "nginx"
             return ServerSSLCertPair(domain: dom, source: src, certPath: cert, keyPath: key)
         }
+    }
+
+    func fetchDetailedSSLCerts(extraCertPaths: [String] = []) async -> [SSLCertInfo] {
+        let filteredPaths = Array(Set(
+            extraCertPaths
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.hasPrefix("/") && !$0.contains("$") }
+        )).sorted()
+        let pathsJSON = (try? JSONSerialization.data(withJSONObject: filteredPaths))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let pathsB64 = Data(pathsJSON.utf8).base64EncodedString()
+
+        let script = """
+        PY_TMP=$(mktemp /tmp/sctl_ssl_XXXXXX.py)
+        trap 'rm -f "$PY_TMP"' EXIT
+        cat <<'PY' > "$PY_TMP"
+        import base64, datetime, json, math, os, re, subprocess, sys
+
+        extra_paths = []
+        try:
+            extra_paths = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+        except Exception:
+            extra_paths = []
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def run_cmd(args):
+            try:
+                p = subprocess.run(args, capture_output=True, text=True, timeout=15)
+                return p.returncode, (p.stdout or "") + ("\\n" + p.stderr if p.stderr else "")
+            except Exception:
+                return 1, ""
+
+        def parse_issuer_label(raw):
+            if not raw:
+                return "Unknown"
+            m_o = re.search(r'(?:^|[,/])\\s*O\\s*=\\s*([^,/]+)', raw)
+            if m_o:
+                return m_o.group(1).strip().strip('"')
+            m_cn = re.search(r'(?:^|[,/])\\s*CN\\s*=\\s*([^,/]+)', raw)
+            if m_cn:
+                return m_cn.group(1).strip().strip('"')
+            return raw.replace("issuer=", "").strip()
+
+        def is_free_cert(raw_issuer, raw_subject, certbot_managed, cert_name):
+            low_iss = (raw_issuer or "").lower()
+            low_sub = (raw_subject or "").lower()
+            paid_markers = (
+                "digicert", "sectigo", "comodo", "globalsign", "godaddy",
+                "geotrust", "rapidssl", "thawte", "entrust", "amazon",
+                "cloudflare", "starfield", "network solutions", "affirmtrust",
+                "certum", "trustwave", "quovadis", "swisssign"
+            )
+            if any(m in low_iss for m in paid_markers):
+                return False
+            # Self-signed check
+            iss_clean = re.sub(r'^issuer=\\s*', '', low_iss).strip()
+            sub_clean = re.sub(r'^subject=\\s*', '', low_sub).strip()
+            if iss_clean and sub_clean and iss_clean == sub_clean:
+                return False
+
+            free_markers = ("let's encrypt", "lets encrypt", "isrg", "zerossl", "buypass")
+            if any(m in low_iss for m in free_markers):
+                return True
+
+            if certbot_managed:
+                if "google trust services" in low_iss:
+                    return True
+                # Inspect renewal config ACME server URL if present
+                if cert_name:
+                    conf = os.path.join("/etc/letsencrypt/renewal", cert_name + ".conf")
+                    if os.path.isfile(conf):
+                        try:
+                            txt = open(conf, "r", errors="ignore").read().lower()
+                            if any(s in txt for s in ("letsencrypt.org", "zerossl.com", "buypass.com")):
+                                return True
+                            if "server =" in txt and not any(m in low_iss for m in paid_markers):
+                                return False
+                        except Exception:
+                            pass
+            return False
+
+        def inspect_x509(path):
+            info = {"issuerRaw": "", "subjectRaw": "", "issuer": "Unknown", "expiryTs": None, "domains": []}
+            if not path or not os.path.isfile(path):
+                return info
+            rc, out = run_cmd(["openssl", "x509", "-noout", "-issuer", "-subject", "-enddate", "-in", path])
+            if rc != 0:
+                return info
+            for line in out.splitlines():
+                ls = line.strip()
+                if ls.startswith("issuer="):
+                    info["issuerRaw"] = ls
+                    info["issuer"] = parse_issuer_label(ls)
+                elif ls.startswith("subject="):
+                    info["subjectRaw"] = ls
+                    m_cn = re.search(r'(?:^|[,/])\\s*CN\\s*=\\s*([^,/]+)', ls)
+                    if m_cn:
+                        cn = m_cn.group(1).strip().strip('"')
+                        if cn and cn not in info["domains"]:
+                            info["domains"].append(cn)
+                elif ls.startswith("notAfter="):
+                    val = ls.split("=", 1)[1].strip()
+                    for fmt in ("%b %d %H:%M:%S %Y %Z", "%b  %d %H:%M:%S %Y %Z"):
+                        try:
+                            dt = datetime.datetime.strptime(val, fmt).replace(tzinfo=datetime.timezone.utc)
+                            info["expiryTs"] = dt.timestamp()
+                            break
+                        except Exception:
+                            pass
+            rc_san, out_san = run_cmd(["openssl", "x509", "-noout", "-ext", "subjectAltName", "-in", path])
+            if rc_san == 0:
+                for m in re.findall(r'DNS:([^,\\s]+)', out_san):
+                    if m not in info["domains"]:
+                        info["domains"].append(m)
+            return info
+
+        results = {}
+
+        def upsert_cert(domain, cert_name, domains, cert_path, certbot_managed, fallback_expiry_str="", fallback_expired=False):
+            if not cert_path:
+                return
+            real_path = os.path.realpath(cert_path) if os.path.exists(cert_path) else cert_path
+            key = real_path
+            x = inspect_x509(cert_path)
+            all_domains = list(domains) if domains else []
+            for d in x["domains"]:
+                if d not in all_domains:
+                    all_domains.append(d)
+            primary_domain = domain or cert_name or (all_domains[0] if all_domains else os.path.basename(os.path.dirname(cert_path)))
+
+            expiry_ts = x["expiryTs"]
+            if expiry_ts is None and fallback_expiry_str:
+                try:
+                    iso = fallback_expiry_str.replace("+00:00", "+0000").strip()
+                    dt = datetime.datetime.strptime(iso, "%Y-%m-%d %H:%M:%S%z")
+                    expiry_ts = dt.timestamp()
+                except Exception:
+                    expiry_ts = None
+
+            now_ts = now.timestamp()
+            if expiry_ts is not None:
+                diff = expiry_ts - now_ts
+                if diff <= 0:
+                    days_rem = min(0, int(math.floor(diff / 86400.0)))
+                else:
+                    days_rem = max(1, int(math.ceil(diff / 86400.0)))
+            elif fallback_expired:
+                expiry_ts = now_ts - 86400
+                days_rem = 0
+            else:
+                # Unknown expiry; don't fabricate expired status
+                return
+
+            free_flag = is_free_cert(x["issuerRaw"], x["subjectRaw"], certbot_managed, cert_name)
+            issuer_label = x["issuer"]
+            if issuer_label == "Unknown" and certbot_managed and free_flag:
+                issuer_label = "Let's Encrypt"
+
+            entry = {
+                "domain": primary_domain,
+                "certName": cert_name or "",
+                "domains": all_domains,
+                "issuer": issuer_label,
+                "expiryTs": expiry_ts,
+                "daysRemaining": days_rem,
+                "certPath": cert_path,
+                "realPath": real_path,
+                "isFree": free_flag,
+                "isCertbotManaged": certbot_managed,
+            }
+            if key in results:
+                existing = results[key]
+                if certbot_managed and not existing["isCertbotManaged"]:
+                    results[key] = entry
+                else:
+                    for d in all_domains:
+                        if d not in existing["domains"]:
+                            existing["domains"].append(d)
+            else:
+                results[key] = entry
+
+        # 1. Parse `certbot certificates`
+        rc_cb, cb_out = run_cmd(["certbot", "certificates"])
+        if rc_cb == 0 and cb_out:
+            cur_name = ""
+            cur_domains = []
+            cur_expiry = ""
+            cur_expired = False
+            cur_path = ""
+            def flush():
+                if cur_name or cur_path:
+                    cp = cur_path or (f"/etc/letsencrypt/live/{cur_name}/fullchain.pem" if cur_name else "")
+                    upsert_cert(
+                        cur_name or (cur_domains[0] if cur_domains else ""),
+                        cur_name,
+                        cur_domains,
+                        cp,
+                        True,
+                        cur_expiry,
+                        cur_expired,
+                    )
+            for line in cb_out.splitlines():
+                ls = line.strip()
+                if ls.startswith("Certificate Name:"):
+                    flush()
+                    cur_name = ls.split(":", 1)[1].strip()
+                    cur_domains = []
+                    cur_expiry = ""
+                    cur_expired = False
+                    cur_path = ""
+                elif ls.startswith("Domains:"):
+                    cur_domains = [d for d in ls.split(":", 1)[1].strip().split() if d]
+                elif ls.startswith("Expiry Date:"):
+                    rest = ls.split(":", 1)[1].strip()
+                    m = re.match(r'^(\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}[+-]\\d{2}:\\d{2})', rest)
+                    if m:
+                        cur_expiry = m.group(1)
+                    if "EXPIRED" in rest.upper() or "INVALID" in rest.upper():
+                        cur_expired = True
+                elif ls.startswith("Certificate Path:"):
+                    cur_path = ls.split(":", 1)[1].strip()
+            flush()
+
+        # 2. Fallback scan of /etc/letsencrypt/live
+        le_root = "/etc/letsencrypt/live"
+        if os.path.isdir(le_root):
+            try:
+                for d in sorted(os.listdir(le_root)):
+                    dp = os.path.join(le_root, d)
+                    if not os.path.isdir(dp):
+                        continue
+                    cert = os.path.join(dp, "fullchain.pem")
+                    if os.path.isfile(cert):
+                        has_renewal = os.path.isfile(os.path.join("/etc/letsencrypt/renewal", d + ".conf"))
+                        upsert_cert(d, d if has_renewal else "", [d], cert, has_renewal)
+            except Exception:
+                pass
+
+        # 3. Inspect any extra ssl_certificate paths referenced by Nginx configs
+        nginx_paths = list(extra_paths)
+        for cfg_dir in ("/etc/nginx/sites-enabled", "/etc/nginx/conf.d"):
+            if os.path.isdir(cfg_dir):
+                try:
+                    for fn in os.listdir(cfg_dir):
+                        fp = os.path.join(cfg_dir, fn)
+                        if os.path.isfile(fp):
+                            with open(fp, "r", errors="ignore") as f:
+                                for ln in f:
+                                    ln = ln.split("#", 1)[0]
+                                    m = re.search(r'\\bssl_certificate\\s+([^;\\s]+)\\s*;', ln)
+                                    if m:
+                                        p = m.group(1).strip().strip('"').strip("'")
+                                        if p.startswith("/") and "$" not in p and p not in nginx_paths:
+                                            nginx_paths.append(p)
+                except Exception:
+                    pass
+
+        for p in nginx_paths:
+            real_p = os.path.realpath(p) if os.path.exists(p) else p
+            if real_p in results:
+                continue
+            is_le_managed = False
+            cb_name = ""
+            if "/etc/letsencrypt/live/" in p:
+                parts = p.split("/etc/letsencrypt/live/", 1)[1].split("/")
+                if parts:
+                    cb_name = parts[0]
+                    is_le_managed = os.path.isfile(os.path.join("/etc/letsencrypt/renewal", cb_name + ".conf"))
+            upsert_cert("", cb_name, [], p, is_le_managed)
+
+        out_list = sorted(results.values(), key=lambda c: (c["daysRemaining"], c["domain"].lower()))
+        print(json.dumps(out_list))
+        PY
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+          sudo -n python3 "$PY_TMP" "\(pathsB64)" 2>/dev/null
+        else
+          python3 "$PY_TMP" "\(pathsB64)" 2>/dev/null
+        fi
+        """
+        let res = await execAllowFail(script, timeout: 25)
+        guard let line = res.stdout.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("[") }),
+              let data = String(line).data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return arr.compactMap { row in
+            guard let domain = row["domain"] as? String,
+                  let certPath = row["certPath"] as? String,
+                  let expiryTs = row["expiryTs"] as? Double else { return nil }
+            let certName = (row["certName"] as? String) ?? ""
+            let domains = (row["domains"] as? [String]) ?? []
+            let issuer = (row["issuer"] as? String) ?? "Unknown"
+            let daysRemaining = (row["daysRemaining"] as? Int) ?? 0
+            let realPath = (row["realPath"] as? String) ?? certPath
+            let isFree = (row["isFree"] as? Bool) ?? false
+            let isCertbotManaged = (row["isCertbotManaged"] as? Bool) ?? false
+            return SSLCertInfo(
+                domain: domain,
+                certName: certName,
+                domains: domains,
+                issuer: issuer,
+                expiryDate: Date(timeIntervalSince1970: expiryTs),
+                daysRemaining: daysRemaining,
+                certPath: certPath,
+                realPath: realPath,
+                isFree: isFree,
+                isCertbotManaged: isCertbotManaged
+            )
+        }
+    }
+
+    func renewFreeSSLCerts(certNames: [String]? = nil) async throws -> String {
+        let names = (certNames ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let safeNames = names.map { "'\($0.replacingOccurrences(of: "'", with: "'\\''"))'" }.joined(separator: " ")
+
+        let renewBlock: String
+        if let certNames, certNames.isEmpty {
+            throw RemoteError.failed("No free Certbot-managed certificates found to renew.")
+        } else if !names.isEmpty {
+            renewBlock = """
+            overall_st=0
+            combined=""
+            for name in \(safeNames); do
+              if [ "$USE_SUDO" = "1" ]; then
+                out=$(sudo -n certbot renew --non-interactive --cert-name "$name" 2>&1)
+              else
+                out=$(certbot renew --non-interactive --cert-name "$name" 2>&1)
+              fi
+              st=$?
+              combined="${combined}"$'\n'"=== $name ==="$'\n'"$out"
+              if [ $st -ne 0 ]; then
+                overall_st=$st
+              fi
+            done
+            out="$combined"
+            st=$overall_st
+            """
+        } else {
+            renewBlock = """
+            if [ "$USE_SUDO" = "1" ]; then
+              out=$(sudo -n certbot renew --non-interactive 2>&1)
+            else
+              out=$(certbot renew --non-interactive 2>&1)
+            fi
+            st=$?
+            """
+        }
+
+        let script = """
+        set +e
+        if ! command -v certbot >/dev/null 2>&1; then
+          echo "Certbot is not installed on this server."
+          exit 1
+        fi
+        USE_SUDO=0
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+          USE_SUDO=1
+        fi
+        \(renewBlock)
+        echo "$out"
+        test_out=$(nginx -t 2>&1 || sudo -n nginx -t 2>&1)
+        if [ $? -eq 0 ]; then
+          nginx -s reload 2>&1 || sudo -n nginx -s reload 2>&1 || systemctl reload nginx 2>&1 || sudo -n systemctl reload nginx 2>&1 || true
+        else
+          echo "WARNING: nginx -t reported an issue after renewal: $test_out"
+        fi
+        exit $st
+        """
+        let result = await execAllowFail(script, timeout: 120)
+        let msg = [result.stdout, result.stderr]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status != 0 {
+            throw RemoteError.failed(msg.isEmpty ? "Certbot renew failed" : msg)
+        }
+        return msg.isEmpty ? "Free SSL certificates renewed successfully." : msg
     }
 
     func fetchNginxLogs(lines: Int = 100) async throws -> (access: String, error: String) {
