@@ -60,7 +60,7 @@ enum AiChatProvider: String, CaseIterable, Identifiable, Codable {
 
     var defaultModel: String {
         switch self {
-        case .gemini: return "gemini-2.5-flash"
+        case .gemini: return "gemini-3.5-flash-lite"
         case .openai: return "gpt-4o-mini"
         case .claude: return "claude-sonnet-4-20250514"
         }
@@ -70,9 +70,12 @@ enum AiChatProvider: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .gemini:
             return [
-                ("gemini-2.5-flash", "Gemini 2.5 Flash (Recommended)"),
-                ("gemini-2.5-pro", "Gemini 2.5 Pro"),
-                ("gemini-2.0-flash", "Gemini 2.0 Flash")
+                ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite (Recommended)"),
+                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+                ("gemini-3.6-flash", "Gemini 3.6 Flash"),
+                ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
+                ("gemini-2.5-flash", "Gemini 2.5 Flash (Legacy)"),
+                ("gemini-2.5-pro", "Gemini 2.5 Pro (Legacy)")
             ]
         case .openai:
             return [
@@ -422,6 +425,7 @@ final class AiChatService {
             if m.contains("opus") { return AiModelPricing(inputPer1M: 15.00, outputPer1M: 75.00) }
             return AiModelPricing(inputPer1M: 3.00, outputPer1M: 15.00)
         case .gemini:
+            if m.contains("3.5-flash-lite") { return AiModelPricing(inputPer1M: 0.30, outputPer1M: 2.50) }
             if m.contains("2.5-pro") || m.contains("1.5-pro") || m.contains("-pro") { return AiModelPricing(inputPer1M: 1.25, outputPer1M: 10.00) }
             if m.contains("2.5-flash-lite") || m.contains("flash-lite") { return AiModelPricing(inputPer1M: 0.10, outputPer1M: 0.40) }
             if m.contains("2.0-flash") { return AiModelPricing(inputPer1M: 0.10, outputPer1M: 0.40) }
@@ -1187,6 +1191,15 @@ final class AiChatController: ObservableObject {
     }
 
     @Published var models: [AiChatProvider: String] = {
+        let migratedKey = "stt.aichat.gemini_model_migrated_v2"
+        if !UserDefaults.standard.bool(forKey: migratedKey) {
+            let current = UserDefaults.standard.string(forKey: prefModelPrefix + AiChatProvider.gemini.rawValue)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if current.isEmpty || current == "gemini-2.5-flash" {
+                UserDefaults.standard.set(AiChatProvider.gemini.defaultModel, forKey: prefModelPrefix + AiChatProvider.gemini.rawValue)
+            }
+            UserDefaults.standard.set(true, forKey: migratedKey)
+        }
         var map: [AiChatProvider: String] = [:]
         for p in AiChatProvider.allCases {
             let saved = UserDefaults.standard.string(forKey: prefModelPrefix + p.rawValue)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

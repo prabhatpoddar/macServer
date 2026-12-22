@@ -135,7 +135,7 @@ final class GeminiService {
             ]
         ]
 
-        let models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+        let models = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
         var lastErrorText = ""
 
         for model in models {
@@ -225,7 +225,7 @@ final class GeminiService {
             ]
         ]
 
-        let models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+        let models = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
         var data: Data?
 
         for model in models {
@@ -399,7 +399,7 @@ final class GeminiService {
             ]
         ]
         
-        let models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+        let models = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
         var data: Data?
         
         for model in models {
@@ -410,7 +410,7 @@ final class GeminiService {
         }
         
         if data == nil {
-            let (d, resp) = try await postContent(model: "gemini-2.0-flash", key: trimmedKey, payload: payload)
+            let (d, resp) = try await postContent(model: "gemini-3.5-flash-lite", key: trimmedKey, payload: payload)
             if resp.statusCode != 200 {
                 let errorText = String(data: d, encoding: .utf8) ?? "HTTP status \(resp.statusCode)"
                 throw GeminiError.apiError("API request failed: \(errorText)")
